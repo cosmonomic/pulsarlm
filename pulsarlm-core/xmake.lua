@@ -89,6 +89,7 @@ if has_config("tests") then
             set_group("tests")
             set_languages("c++23")
             add_files(file)
+            add_includedirs("tests")
             add_deps("pulsarlm_core")
             add_packages("catch2")
             add_tests("default")

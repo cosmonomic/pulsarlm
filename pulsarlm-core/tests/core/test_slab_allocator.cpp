@@ -1,10 +1,10 @@
 #include "pulsarlm/core/slab_allocator.hpp"
 
+#include "pulsarlm/core/testing/cuda_fixtures.hpp"
+
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>
-#include <c10/cuda/driver_api.h>
 #include <catch2/catch_test_macros.hpp>
-#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <bit>
@@ -15,32 +15,9 @@
 
 namespace {
 
+using namespace pulsarlm::core::testing;
 using pulsarlm::core::slab_allocator;
 using ptr_type = slab_allocator::ptr_type;
-
-const at::Device device(at::kCUDA, 0);
-
-std::size_t slab_bytes() {
-    at::empty({1}, at::device(device));
-    CUmemAllocationProp properties{};
-    properties.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    properties.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    properties.location.id = device.index();
-    std::size_t granularity = 0;
-    REQUIRE(
-        c10::cuda::DriverAPI::get()->cuMemGetAllocationGranularity_(
-            &granularity, &properties, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
-        ) == CUDA_SUCCESS
-    );
-    return granularity;
-}
-
-std::size_t free_device_bytes() {
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    REQUIRE(cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess);
-    return free_bytes;
-}
 
 std::vector<ptr_type> sorted(const std::vector<slab_allocator::ptr_range_type>& ranges) {
     std::vector<ptr_type> blocks;
@@ -84,61 +61,6 @@ std::vector<ptr_type> quarters_of(ptr_type slab_start, std::size_t slab) {
 bool in_pool(const slab_allocator& slabs, std::size_t size_class_id, std::size_t pool_bytes, ptr_type ptr) {
     ptr_type start = slabs.pool_ptr(size_class_id);
     return ptr >= start && ptr < start + std::bit_ceil(pool_bytes);
-}
-
-void fill(ptr_type ptr, std::size_t bytes, std::int64_t value) {
-    at::Tensor tensor = at::from_blob(
-        reinterpret_cast<void*>(ptr), {static_cast<std::int64_t>(bytes)}, at::device(device).dtype(at::kByte)
-    );
-    tensor.fill_(value);
-    REQUIRE(at::all(tensor.cpu() == value).item<bool>());
-}
-
-template <typename function_type>
-class replaced_driver_function {
-  public:
-    replaced_driver_function(function_type& slot, function_type replacement) : slot(slot), original(slot) {
-        slot = replacement;
-    }
-    replaced_driver_function(const replaced_driver_function&) = delete;
-    replaced_driver_function& operator=(const replaced_driver_function&) = delete;
-    ~replaced_driver_function() {
-        slot = original;
-    }
-
-  private:
-    function_type& slot;
-    function_type original;
-};
-
-using map_function = decltype(&cuMemMap);
-using set_access_function = decltype(&cuMemSetAccess);
-
-map_function original_map = nullptr;
-std::size_t maps_before_failure = 0;
-
-CUresult map_failing_after_count(
-    CUdeviceptr ptr,
-    std::size_t bytes,
-    std::size_t offset,
-    CUmemGenericAllocationHandle handle,
-    unsigned long long flags
-) {
-    if (maps_before_failure == 0) {
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
-    maps_before_failure--;
-    return original_map(ptr, bytes, offset, handle, flags);
-}
-
-CUresult failing_set_access(CUdeviceptr, std::size_t, const CUmemAccessDesc*, std::size_t) {
-    return CUDA_ERROR_INVALID_VALUE;
-}
-
-replaced_driver_function<map_function> fail_map_after(std::size_t successful_maps) {
-    original_map = c10::cuda::DriverAPI::get()->cuMemMap_;
-    maps_before_failure = successful_maps;
-    return replaced_driver_function<map_function>(c10::cuda::DriverAPI::get()->cuMemMap_, map_failing_after_count);
 }
 
 slab_allocator::allocation_error require_driver_error(slab_allocator& slabs, std::size_t size, CUresult expected) {
@@ -953,9 +875,7 @@ TEST_CASE("a failed access grant unmaps the slab and leaves it for the next allo
     const std::vector<std::size_t> size_classes{slab};
     slab_allocator slabs(device, size_classes, slab);
     {
-        replaced_driver_function<set_access_function> failing(
-            c10::cuda::DriverAPI::get()->cuMemSetAccess_, failing_set_access
-        );
+        auto failing = fail_set_access();
         REQUIRE(sorted(require_driver_error(slabs, slab, CUDA_ERROR_INVALID_VALUE).evicted_blocks).empty());
     }
     REQUIRE(allocate(slabs, slab) == slabs.pool_ptr(0));
