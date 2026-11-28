@@ -55,7 +55,7 @@ class slab_allocator {
     ~slab_allocator();
 
     struct allocation {
-        ptr_type address;
+        ptr_type ptr;
         /*!
          * @brief The blocks whose content the allocation destroyed, one range per contiguous run of such blocks in
          * one pool: every block that overlapped a slab the allocation took from a pool and was on that pool's free
@@ -114,21 +114,21 @@ class slab_allocator {
     allocation_result allocate(std::size_t size, std::size_t count);
 
     /*!
-     * @brief Takes block_address back from its pool's free list, so that its content stays in place.
+     * @brief Takes block_ptr back from its pool's free list, so that its content stays in place.
      *
-     * @pre block_address was freed, and no evicted_blocks reported it since.
-     * @return true when block_address is on its pool's free list; false when an allocation took it.
+     * @pre block_ptr was freed, and no evicted_blocks reported it since.
+     * @return true when block_ptr is on its pool's free list; false when an allocation took it.
      */
-    bool reclaim(ptr_type block_address);
+    bool reclaim(ptr_type block_ptr);
 
     /*!
-     * Add block_address to the free list, free'd and reused when an allocation needs it.
-     * @param block_address the address to free.
+     * Add block_ptr to the free list, free'd and reused when an allocation needs it.
+     * @param block_ptr the pointer to free.
      */
-    void free(ptr_type block_address);
+    void free(ptr_type block_ptr);
 
     /*!
-     * @return The start address of size_class_id's pool.
+     * @return The start pointer of size_class_id's pool.
      */
     ptr_type pool_ptr(std::size_t size_class_id) const;
 
@@ -212,7 +212,7 @@ class slab_allocator {
 
     /*!
      * @brief The start of the reserved range; the constructor passes 2^pool_shift as the alignment to
-     * cuMemAddressReserve, so that masking a block address with pool_mask or slab_mask gives the start of its pool
+     * cuMemAddressReserve, so that masking a block pointer with pool_mask or slab_mask gives the start of its pool
      * or slab.
      */
     const ptr_type base_ptr;

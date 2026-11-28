@@ -66,7 +66,7 @@ ptr_type allocate(slab_allocator& slabs, std::size_t size) {
     slab_allocator::allocation_result result = slabs.allocate(size);
     REQUIRE(result.has_value());
     REQUIRE(sorted(result->evicted_blocks).empty());
-    return result->address;
+    return result->ptr;
 }
 
 void require_no_free_slab(slab_allocator& slabs, std::size_t size) {
@@ -81,14 +81,14 @@ std::vector<ptr_type> quarters_of(ptr_type slab_start, std::size_t slab) {
     return {slab_start, slab_start + slab / 4, slab_start + slab / 2, slab_start + 3 * slab / 4};
 }
 
-bool in_pool(const slab_allocator& slabs, std::size_t size_class_id, std::size_t pool_bytes, ptr_type address) {
+bool in_pool(const slab_allocator& slabs, std::size_t size_class_id, std::size_t pool_bytes, ptr_type ptr) {
     ptr_type start = slabs.pool_ptr(size_class_id);
-    return address >= start && address < start + std::bit_ceil(pool_bytes);
+    return ptr >= start && ptr < start + std::bit_ceil(pool_bytes);
 }
 
-void fill(ptr_type address, std::size_t bytes, std::int64_t value) {
+void fill(ptr_type ptr, std::size_t bytes, std::int64_t value) {
     at::Tensor tensor = at::from_blob(
-        reinterpret_cast<void*>(address), {static_cast<std::int64_t>(bytes)}, at::device(device).dtype(at::kByte)
+        reinterpret_cast<void*>(ptr), {static_cast<std::int64_t>(bytes)}, at::device(device).dtype(at::kByte)
     );
     tensor.fill_(value);
     REQUIRE(at::all(tensor.cpu() == value).item<bool>());
@@ -118,7 +118,7 @@ map_function original_map = nullptr;
 std::size_t maps_before_failure = 0;
 
 CUresult map_failing_after_count(
-    CUdeviceptr address,
+    CUdeviceptr ptr,
     std::size_t bytes,
     std::size_t offset,
     CUmemGenericAllocationHandle handle,
@@ -128,7 +128,7 @@ CUresult map_failing_after_count(
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     maps_before_failure--;
-    return original_map(address, bytes, offset, handle, flags);
+    return original_map(ptr, bytes, offset, handle, flags);
 }
 
 CUresult failing_set_access(CUdeviceptr, std::size_t, const CUmemAccessDesc*, std::size_t) {
@@ -201,15 +201,15 @@ TEST_CASE("blocks start at multiples of their size class, including one that bec
     const std::size_t block = 3 * slab / 8;
     const std::vector<std::size_t> size_classes{block};
     slab_allocator slabs(device, size_classes, 2 * slab);
-    std::set<ptr_type> addresses;
+    std::set<ptr_type> ptrs;
     for (std::size_t i = 0; i < 5; i++) {
-        addresses.insert(allocate(slabs, block));
+        ptrs.insert(allocate(slabs, block));
     }
     std::set<ptr_type> expected;
     for (std::size_t i = 0; i < 5; i++) {
         expected.insert(slabs.pool_ptr(0) + i * block);
     }
-    REQUIRE(addresses == expected);
+    REQUIRE(ptrs == expected);
     require_no_free_slab(slabs, block);
 }
 
@@ -220,11 +220,11 @@ TEST_CASE("one slab of quarter-slab blocks hands out its four blocks lowest firs
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4};
     slab_allocator slabs(device, size_classes, slab);
-    std::vector<ptr_type> addresses;
+    std::vector<ptr_type> ptrs;
     for (std::size_t i = 0; i < 4; i++) {
-        addresses.push_back(allocate(slabs, slab / 4));
+        ptrs.push_back(allocate(slabs, slab / 4));
     }
-    REQUIRE(addresses == quarters_of(slabs.pool_ptr(0), slab));
+    REQUIRE(ptrs == quarters_of(slabs.pool_ptr(0), slab));
     require_no_free_slab(slabs, slab / 4);
 }
 
@@ -278,8 +278,8 @@ TEST_CASE("two slabs of three-quarter-slab blocks hold two blocks, one of them a
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block};
     slab_allocator slabs(device, size_classes, 2 * slab);
-    std::set<ptr_type> addresses{allocate(slabs, block), allocate(slabs, block)};
-    REQUIRE((addresses == std::set<ptr_type>{slabs.pool_ptr(0), slabs.pool_ptr(0) + block}));
+    std::set<ptr_type> ptrs{allocate(slabs, block), allocate(slabs, block)};
+    REQUIRE((ptrs == std::set<ptr_type>{slabs.pool_ptr(0), slabs.pool_ptr(0) + block}));
     require_no_free_slab(slabs, block);
 }
 
@@ -323,7 +323,7 @@ TEST_CASE("a slab taken from another pool reports every free block of that slab 
     slabs.free(allocate(slabs, slab / 4));
     slab_allocator::allocation_result result = slabs.allocate(slab);
     REQUIRE(result.has_value());
-    REQUIRE(in_pool(slabs, 1, pool_bytes, result->address));
+    REQUIRE(in_pool(slabs, 1, pool_bytes, result->ptr));
     REQUIRE((runs(result->evicted_blocks) == block_runs{quarters_of(slabs.pool_ptr(0), slab)}));
 }
 
@@ -356,7 +356,7 @@ TEST_CASE("a block larger than a slab can take several slabs, and every one of t
     }
     slab_allocator::allocation_result result = slabs.allocate(2 * slab);
     REQUIRE(result.has_value());
-    REQUIRE(result->address == slabs.pool_ptr(1));
+    REQUIRE(result->ptr == slabs.pool_ptr(1));
     std::vector<ptr_type> expected = quarters_of(slabs.pool_ptr(0), slab);
     std::vector<ptr_type> second_slab = quarters_of(slabs.pool_ptr(0) + slab, slab);
     expected.insert(expected.end(), second_slab.begin(), second_slab.end());
@@ -488,7 +488,7 @@ TEST_CASE("a slab taken from another pool reports the block that straddles into 
 
     slab_allocator::allocation_result second = slabs.allocate(slab);
     REQUIRE(second.has_value());
-    REQUIRE(in_pool(slabs, 1, pool_bytes, second->address));
+    REQUIRE(in_pool(slabs, 1, pool_bytes, second->ptr));
     REQUIRE((runs(second->evicted_blocks) == block_runs{{straddling}}));
 
     slabs.free(inside);
@@ -519,7 +519,7 @@ TEST_CASE("allocate takes the least recently freed slab when every slab is mappe
     }
     slab_allocator::allocation_result result = slabs.allocate(slab);
     REQUIRE(result.has_value());
-    REQUIRE(in_pool(slabs, 2, pool_bytes, result->address));
+    REQUIRE(in_pool(slabs, 2, pool_bytes, result->ptr));
     std::ranges::sort(quarters);
     REQUIRE((runs(result->evicted_blocks) == block_runs{quarters}));
 }
@@ -574,16 +574,16 @@ TEST_CASE("a pool maps a returning slab at the position another pool emptied, be
     slab_allocator::allocation_result whole = slabs.allocate(slab);
     REQUIRE(whole.has_value());
     REQUIRE((runs(whole->evicted_blocks) == block_runs{{start, start + slab / 2}}));
-    slabs.free(whole->address);
+    slabs.free(whole->ptr);
 
     ptr_type fourth = allocate(slabs, slab / 2);
     REQUIRE(fourth >= start + slab);
     REQUIRE(fourth < start + 2 * slab);
     slab_allocator::allocation_result returning = slabs.allocate(slab / 2);
     REQUIRE(returning.has_value());
-    REQUIRE(returning->address >= start);
-    REQUIRE(returning->address < start + slab);
-    REQUIRE((runs(returning->evicted_blocks) == block_runs{{whole->address}}));
+    REQUIRE(returning->ptr >= start);
+    REQUIRE(returning->ptr < start + slab);
+    REQUIRE((runs(returning->evicted_blocks) == block_runs{{whole->ptr}}));
 }
 
 TEST_CASE("reclaim takes back a freed block that no allocation reused") {
@@ -635,7 +635,7 @@ TEST_CASE("a straddling block takes one free slab for the position it lacks, nex
 
     slab_allocator::allocation_result straddling = slabs.allocate(block);
     REQUIRE(straddling.has_value());
-    REQUIRE(straddling->address == start + block);
+    REQUIRE(straddling->ptr == start + block);
     REQUIRE((runs(straddling->evicted_blocks) == block_runs{{whole}}));
     require_no_free_slab(slabs, block);
 }
@@ -666,9 +666,9 @@ TEST_CASE("a block larger than a slab fills the position another pool emptied an
     slabs.free(unmapped);
     slab_allocator::allocation_result returning = slabs.allocate(block);
     REQUIRE(returning.has_value());
-    REQUIRE(returning->address == first);
+    REQUIRE(returning->ptr == first);
     REQUIRE((runs(returning->evicted_blocks) == block_runs{{unmapped}}));
-    fill(returning->address, block, 5);
+    fill(returning->ptr, block, 5);
 }
 
 TEST_CASE("a pool takes its own free slab that holds no whole block, moving it to the lowest empty position") {
@@ -715,13 +715,13 @@ TEST_CASE("a slab entering a pool takes the lowest empty position, not the most 
     slab_allocator::allocation_result third_half = slabs.allocate(slab / 2);
     REQUIRE(third_half.has_value());
     REQUIRE((runs(third_half->evicted_blocks) == block_runs{{wholes[2]}}));
-    slabs.free(first_half->address);
+    slabs.free(first_half->ptr);
     slabs.free(second_half);
 
     slab_allocator::allocation_result returning = slabs.allocate(slab);
     REQUIRE(returning.has_value());
-    REQUIRE(returning->address == start);
-    REQUIRE((runs(returning->evicted_blocks) == block_runs{{first_half->address, second_half}}));
+    REQUIRE(returning->ptr == start);
+    REQUIRE((runs(returning->evicted_blocks) == block_runs{{first_half->ptr, second_half}}));
 }
 
 TEST_CASE("a pool hands out every block once while it maps slabs that share a block with their neighbours") {
@@ -732,13 +732,13 @@ TEST_CASE("a pool hands out every block once while it maps slabs that share a bl
     const std::size_t block = 3 * slab / 8;
     const std::vector<std::size_t> size_classes{block};
     slab_allocator slabs(device, size_classes, 8 * slab);
-    std::set<ptr_type> addresses;
+    std::set<ptr_type> ptrs;
     const std::size_t block_count = 8 * slab / block;
     for (std::size_t i = 0; i < block_count; i++) {
-        addresses.insert(allocate(slabs, block));
+        ptrs.insert(allocate(slabs, block));
     }
-    REQUIRE(addresses.size() == block_count);
-    REQUIRE(*addresses.rbegin() + block <= slabs.pool_ptr(0) + 8 * slab);
+    REQUIRE(ptrs.size() == block_count);
+    REQUIRE(*ptrs.rbegin() + block <= slabs.pool_ptr(0) + 8 * slab);
     require_no_free_slab(slabs, block);
 }
 
@@ -768,7 +768,7 @@ TEST_CASE("a free slab inside the target block is kept in place, never used as a
     slabs.free(unmapped);
     slab_allocator::allocation_result returning = slabs.allocate(block);
     REQUIRE(returning.has_value());
-    REQUIRE(returning->address == start);
+    REQUIRE(returning->ptr == start);
     REQUIRE((runs(returning->evicted_blocks) == block_runs{{unmapped}}));
     fill(start, block, 7);
 }
@@ -786,9 +786,9 @@ TEST_CASE("an unmapped slab already at a position the target block lacks maps in
     slabs.free(whole);
     slab_allocator::allocation_result spanning = slabs.allocate(block);
     REQUIRE(spanning.has_value());
-    REQUIRE(spanning->address == slabs.pool_ptr(0));
+    REQUIRE(spanning->ptr == slabs.pool_ptr(0));
     REQUIRE((runs(spanning->evicted_blocks) == block_runs{{whole}}));
-    fill(spanning->address, block, 8);
+    fill(spanning->ptr, block, 8);
 }
 
 TEST_CASE("mapping a position again next to a mapped neighbour hands out each block that becomes whole once") {
@@ -810,12 +810,12 @@ TEST_CASE("mapping a position again next to a mapped neighbour hands out each bl
     slab_allocator::allocation_result whole = slabs.allocate(slab);
     REQUIRE(whole.has_value());
     REQUIRE((runs(whole->evicted_blocks) == block_runs{{blocks[1], blocks[2]}}));
-    slabs.free(whole->address);
+    slabs.free(whole->ptr);
 
     slab_allocator::allocation_result returning = slabs.allocate(block);
     REQUIRE(returning.has_value());
-    REQUIRE(returning->address == blocks[1]);
-    REQUIRE((runs(returning->evicted_blocks) == block_runs{{whole->address}}));
+    REQUIRE(returning->ptr == blocks[1]);
+    REQUIRE((runs(returning->evicted_blocks) == block_runs{{whole->ptr}}));
     REQUIRE(allocate(slabs, block) == blocks[2]);
     require_no_free_slab(slabs, block);
 }
@@ -1000,7 +1000,7 @@ TEST_CASE("a failed map reports the blocks evicted before it, and puts back the 
     }
     slab_allocator::allocation_result result = slabs.allocate(2 * slab);
     REQUIRE(result.has_value());
-    REQUIRE(result->address == slabs.pool_ptr(1));
+    REQUIRE(result->ptr == slabs.pool_ptr(1));
     REQUIRE((runs(result->evicted_blocks) == block_runs{quarters_of(start + slab, slab)}));
-    fill(result->address, 2 * slab, 12);
+    fill(result->ptr, 2 * slab, 12);
 }

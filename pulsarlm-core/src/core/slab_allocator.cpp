@@ -53,10 +53,10 @@ std::size_t find_pool_shift(std::size_t pool_size_bytes) {
 
 slab_allocator::ptr_type reserve(at::Device device, std::size_t pool_count, std::size_t pool_shift) {
     c10::cuda::CUDAGuard guard(device.index());
-    CUdeviceptr address = 0;
+    CUdeviceptr ptr = 0;
     std::size_t window = std::size_t{1} << pool_shift;
-    check(driver().cuMemAddressReserve_(&address, pool_count * window, window, 0, 0), "cuMemAddressReserve");
-    return static_cast<slab_allocator::ptr_type>(address);
+    check(driver().cuMemAddressReserve_(&ptr, pool_count * window, window, 0, 0), "cuMemAddressReserve");
+    return static_cast<slab_allocator::ptr_type>(ptr);
 }
 
 std::size_t slab_id_count(std::size_t pool_count, std::size_t slab_shift, std::size_t pool_shift) {
@@ -287,9 +287,9 @@ CUresult slab_allocator::move_slab(std::size_t from_slab_id, std::size_t to_slab
         slab_handles[to_slab_id] = std::move(slab_handles[from_slab_id]);
     }
     slab_handle& slab = slab_handles[to_slab_id];
-    const CUdeviceptr address = static_cast<CUdeviceptr>(base_ptr + (to_slab_id << slab_shift));
+    const CUdeviceptr ptr = static_cast<CUdeviceptr>(base_ptr + (to_slab_id << slab_shift));
     const std::size_t bytes = std::size_t{1} << slab_shift;
-    CUresult result = driver().cuMemMap_(address, bytes, 0, slab.handle(), 0);
+    CUresult result = driver().cuMemMap_(ptr, bytes, 0, slab.handle(), 0);
     if (result != CUDA_SUCCESS) {
         return result;
     }
@@ -298,7 +298,7 @@ CUresult slab_allocator::move_slab(std::size_t from_slab_id, std::size_t to_slab
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = device.index();
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    return driver().cuMemSetAccess_(address, bytes, &access, 1);
+    return driver().cuMemSetAccess_(ptr, bytes, &access, 1);
 }
 
 slab_allocator::allocation_result slab_allocator::allocate(std::size_t size) {
@@ -473,10 +473,10 @@ slab_allocator::allocation_result slab_allocator::allocate(std::size_t size) {
     return result;
 }
 
-bool slab_allocator::reclaim(ptr_type block_address) {
-    const std::size_t pool_id = block_pool_id(block_address);
+bool slab_allocator::reclaim(ptr_type block_ptr) {
+    const std::size_t pool_id = block_pool_id(block_ptr);
     size_class& pool = size_classes[pool_id];
-    const std::size_t block_id = (block_address - pool_ptr(pool_id)) / pool.block_bytes();
+    const std::size_t block_id = (block_ptr - pool_ptr(pool_id)) / pool.block_bytes();
     if (block_id >= pool.free_blocks.capacity() || !pool.free_blocks.contains(static_cast<std::uint32_t>(block_id))) {
         return false;
     }
@@ -485,11 +485,11 @@ bool slab_allocator::reclaim(ptr_type block_address) {
     return true;
 }
 
-void slab_allocator::free(ptr_type block_address) {
-    const std::size_t pool_id = block_pool_id(block_address);
+void slab_allocator::free(ptr_type block_ptr) {
+    const std::size_t pool_id = block_pool_id(block_ptr);
     size_class& pool = size_classes[pool_id];
     const std::uint32_t block_id =
-        static_cast<std::uint32_t>((block_address - pool_ptr(pool_id)) / pool.block_bytes());
+        static_cast<std::uint32_t>((block_ptr - pool_ptr(pool_id)) / pool.block_bytes());
     assert(!pool.free_blocks.contains(block_id));
     pool.free_blocks.push_back(block_id);
     unpin_block(pool_id, block_id);
