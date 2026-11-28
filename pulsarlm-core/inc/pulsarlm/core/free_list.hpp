@@ -20,6 +20,10 @@ class free_list {
      * @return The index at the front; the list must not be empty.
      */
     std::uint32_t front() const;
+    /*!
+     * @pre index is below the capacity.
+     */
+    bool contains(std::uint32_t index) const;
 
     void push_back(std::uint32_t index);
     void push_front(std::uint32_t index);

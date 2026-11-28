@@ -20,9 +20,14 @@ std::uint32_t free_list::front() const {
     return first;
 }
 
+bool free_list::contains(std::uint32_t index) const {
+    assert(index < next.size());
+    return index == first || previous[index] != none;
+}
+
 void free_list::push_back(std::uint32_t index) {
     assert(index < next.size());
-    assert(index != first && previous[index] == none);
+    assert(!contains(index));
     previous[index] = last;
     next[index] = none;
     if (last == none) {
@@ -36,7 +41,7 @@ void free_list::push_back(std::uint32_t index) {
 
 void free_list::push_front(std::uint32_t index) {
     assert(index < next.size());
-    assert(index != first && previous[index] == none);
+    assert(!contains(index));
     previous[index] = none;
     next[index] = first;
     if (first == none) {
@@ -50,7 +55,7 @@ void free_list::push_front(std::uint32_t index) {
 
 void free_list::erase(std::uint32_t index) {
     assert(index < next.size());
-    assert(index == first || previous[index] != none);
+    assert(contains(index));
     if (previous[index] == none) {
         first = next[index];
     } else {

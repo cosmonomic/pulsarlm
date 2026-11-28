@@ -116,3 +116,22 @@ TEST_CASE("an empty list grows and accepts the new indices") {
     list.push_back(0);
     REQUIRE((drain(list) == std::vector<std::uint32_t>{2, 0}));
 }
+
+TEST_CASE("contains reports the indices in the list, through pushes, erases and growth") {
+    free_list list(3);
+    REQUIRE_FALSE(list.contains(0));
+    list.push_back(1);
+    list.push_front(2);
+    REQUIRE(list.contains(1));
+    REQUIRE(list.contains(2));
+    REQUIRE_FALSE(list.contains(0));
+    list.erase(2);
+    REQUIRE_FALSE(list.contains(2));
+    REQUIRE(list.contains(1));
+    list.erase(1);
+    REQUIRE_FALSE(list.contains(1));
+    list.grow(4);
+    REQUIRE_FALSE(list.contains(3));
+    list.push_back(3);
+    REQUIRE(list.contains(3));
+}
