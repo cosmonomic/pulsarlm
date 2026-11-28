@@ -46,13 +46,15 @@ inline void fill(std::uintptr_t ptr, std::size_t bytes, std::int64_t value) {
 template <typename function_type>
 class replaced_driver_function {
   public:
-    replaced_driver_function(function_type& slot, function_type replacement) : slot(slot), original(slot) {
-        slot = replacement;
+    replaced_driver_function(function_type& replaced_slot, function_type replacement) :
+        slot(replaced_slot),
+        original(replaced_slot) {
+        this->slot = replacement;
     }
     replaced_driver_function(const replaced_driver_function&) = delete;
     replaced_driver_function& operator=(const replaced_driver_function&) = delete;
     ~replaced_driver_function() {
-        slot = original;
+        this->slot = this->original;
     }
 
   private:
@@ -85,7 +87,8 @@ inline CUresult failing_set_access(CUdeviceptr, std::size_t, const CUmemAccessDe
 }
 
 /*!
- * @brief Makes cuMemMap return CUDA_ERROR_OUT_OF_MEMORY after successful_maps calls, until the result is destroyed.
+ * @brief Makes every cuMemMap call after the first successful_maps calls return CUDA_ERROR_OUT_OF_MEMORY, until the
+ * returned object goes out of scope.
  */
 inline replaced_driver_function<map_function> fail_map_after(std::size_t successful_maps) {
     original_map = c10::cuda::DriverAPI::get()->cuMemMap_;
@@ -94,7 +97,7 @@ inline replaced_driver_function<map_function> fail_map_after(std::size_t success
 }
 
 /*!
- * @brief Makes cuMemSetAccess return CUDA_ERROR_INVALID_VALUE until the result is destroyed.
+ * @brief Makes every cuMemSetAccess call return CUDA_ERROR_INVALID_VALUE, until the returned object goes out of scope.
  */
 inline replaced_driver_function<set_access_function> fail_set_access() {
     return replaced_driver_function<set_access_function>(

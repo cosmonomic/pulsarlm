@@ -25,12 +25,14 @@ static constexpr auto ptr_range(std::uintptr_t base, std::size_t step, std::size
 }
 
 /*!
- * @brief LRU slab allocator.
+ * @brief A slab allocator for blocks of a fixed set of sizes in the memory of one GPU.
  *
- * Blocks of the same sizes are guaranteed to be in the same lower 2^k address space, aligned to sizes,
- * where 2^k is the pool size rounded up to the nearest power of 2.
+ * All blocks of one size class come from one pool. A pool is a range of virtual addresses. The size of every pool is
+ * the same power of two, and every pool starts at a multiple of that size.
  *
- * Freed blocks can be reclaimed if they haven't been reallocted by others.
+ * After the caller frees a block, the content of the block stays intact until a later allocation reuses the memory of
+ * the block. Until then, reclaim can take the block back. Allocations reuse freed memory in least recently freed
+ * order.
  */
 class slab_allocator {
   public:
@@ -38,18 +40,23 @@ class slab_allocator {
     using ptr_range_type = decltype(ptr_range(0, 1, 0));
 
     /*!
-     * The slab size is the recommended VMM granularity of device (`CU_MEM_ALLOC_GRANULARITY_RECOMMENDED`).
+     * The size of a slab is the recommended VMM granularity of device (`CU_MEM_ALLOC_GRANULARITY_RECOMMENDED`).
      *
      * @param device The GPU whose memory contains the blocks.
-     * @param size_classes The bytes of one block of each pool, indexed by size class id, which is also the pool id.
-     * @param pool_size_bytes The most physical memory that the slabs of all pools take together. Each pool's window
-     * of virtual addresses is pool_size_bytes rounded up to a power of two, so that one pool can hold every slab.
-     * @param on_eviction The function that allocate calls with the blocks it evicts.
+     * @param size_classes The number of bytes in one block of each size class. The index of an entry in this span is
+     * the size class id of that size class, and the size class id is also the id of the pool for that size class.
+     * @param pool_size_bytes The largest amount of physical memory that the slabs of all pools can take together.
+     * The size of each pool's range of virtual addresses is pool_size_bytes rounded up to a power of two, so that a
+     * single pool can contain every slab.
+     * @param on_eviction The function that allocate calls with the blocks that an allocation evicts.
      * @pre on_eviction does not call this slab_allocator.
      * @pre The recommended VMM granularity of device is a power of two.
-     * @pre size_classes is not empty and has no duplicates.
-     * @pre pool_size_bytes holds at least one slab.
-     * @throws std::runtime_error When the driver cannot reserve a virtual range or create a slab.
+     * @pre size_classes is not empty.
+     * @pre size_classes contains no size twice.
+     * @pre Every entry of size_classes is 2^n, 1.25 × 2^n, 1.5 × 2^n or 1.75 × 2^n bytes for some n ≥ 7. With these
+     * sizes, every block starts at a multiple of 32 bytes.
+     * @pre pool_size_bytes is at least the size of one slab.
+     * @throws std::runtime_error When the driver cannot reserve the virtual addresses or cannot create a slab.
      */
     slab_allocator(
         at::Device device,
@@ -64,18 +71,18 @@ class slab_allocator {
     struct allocation_error {
         enum class cause_type {
             /*!
-             * @brief Every slab holds an allocated block, and no slab can serve the size class.
+             * @brief No slab is free, because every slab contains a block that is allocated.
              */
             no_free_slab,
             /*!
-             * @brief A driver call failed while the allocation mapped or unmapped a slab.
+             * @brief A CUDA driver call failed while the allocation mapped or unmapped a slab.
              */
             driver_error,
         };
 
         cause_type cause;
         /*!
-         * @brief The failed driver call's result when cause is driver_error; CUDA_SUCCESS otherwise.
+         * @brief The result of the failed driver call when cause is driver_error, and CUDA_SUCCESS otherwise.
          */
         CUresult result;
     };
@@ -83,20 +90,20 @@ class slab_allocator {
     using allocation_result = std::expected<ptr_type, allocation_error>;
 
     /*!
-     * @brief Allocates a block of the smallest size class that holds size bytes.
+     * @brief Allocates a block of the smallest size class whose blocks have at least size bytes.
      *
-     * The block is the least recently freed block on the pool's free list. When the list is empty, the allocation
-     * picks a target block and maps a free slab at every position of the pool that the target block covers and that
-     * has no slab, unmapped slabs first and then the least recently freed mapped slab of any pool; a block that
-     * straddles slabs or is larger than a slab can need several.
+     * When the pool of that size class has freed blocks, the allocation returns the least recently freed block of the
+     * pool. When the pool has no freed block, the allocation takes as many free slabs as the new block needs. The
+     * allocation first takes slabs that no pool uses yet, and then the least recently freed slab of any pool.
      *
-     * Before it returns, whether it fails or not, the allocation calls on_eviction once per contiguous run, in one
-     * pool, of the blocks that reclaim cannot take back because of the allocation: the allocated block, and every
-     * block that overlaps a position a slab left for the allocation, mapped or not, including the blocks that
-     * straddle the position's edges. A run may span several slabs, and each block appears in one run only.
+     * An allocation evicts some blocks, which means that reclaim can no longer take those blocks back after the
+     * allocation. The evicted blocks are the allocated block itself, and every block that overlaps a slab that the
+     * allocation moved away from the slab's position, including the blocks that only partly overlap that slab. Before
+     * allocate returns, allocate calls this->on_eviction with the evicted blocks, also when the allocation fails. Each
+     * call receives one run of consecutive blocks of one pool, and each evicted block is in exactly one call.
      *
      * @pre size is at most the largest size class.
-     * @return The block; an allocation_error when the free slabs cannot serve the size class or a driver call fails.
+     * @return The allocated block, or an allocation_error when no slab is free or when a driver call fails.
      */
     allocation_result allocate(std::size_t size);
 
@@ -108,44 +115,48 @@ class slab_allocator {
     allocation_result allocate(std::size_t size, std::size_t count);
 
     /*!
-     * @brief Takes block_ptr back from its pool's free list, so that its content stays in place.
+     * @brief Takes back a freed block whose memory no allocation has reused yet, so that the content of the block
+     * stays intact.
      *
-     * @pre block_ptr was freed, and no on_eviction call contained it since.
-     * @return true when block_ptr is on its pool's free list; false when an allocation took it.
+     * @pre The caller freed block_ptr.
+     * @pre No call of this->on_eviction has contained block_ptr since the caller freed block_ptr.
+     * @return true when reclaim took the block back. false when an allocation has already reused the memory of the
+     * block.
      */
     bool reclaim(ptr_type block_ptr);
 
     /*!
-     * Add block_ptr to the free list, free'd and reused when an allocation needs it.
-     * @param block_ptr the pointer to free.
+     * @brief Frees the block at block_ptr. The content of the block stays intact until a later allocation reuses the
+     * memory of the block.
+     * @pre block_ptr is allocated.
      */
     void free(ptr_type block_ptr);
 
     /*!
-     * @return The start pointer of size_class_id's pool.
+     * @return The first address of the pool of size class size_class_id.
      */
     ptr_type pool_ptr(std::size_t size_class_id) const;
 
   private:
     /*!
-     * @brief Handle to a slab, that owns the physical memory.
+     * @brief The owner of the physical memory of one slab.
      */
     class slab_handle {
       public:
         /*!
-         * @brief The number of the slab's blocks that are allocated and not yet freed, counting a block that
-         * straddles two slabs in both. Every slab with a pin_count of 0, mapped or unmapped, is in free_slabs; an
-         * unmapped slab has a pin_count of 0.
+         * @brief The number of allocated blocks that overlap this slab. A block that overlaps two slabs counts in
+         * both slabs. An unmapped slab has a pin_count of 0, and every slab with a pin_count of 0 is in
+         * slab_allocator::free_slabs.
          */
         std::size_t pin_count;
 
         /*!
-         * @brief Owns nothing; marks a virtual slab position with no slab mapped.
+         * @brief Creates a handle that owns no memory. Such a handle marks a slab position where no slab is.
          */
         slab_handle();
 
         /*!
-         * @brief Creates bytes of physical memory on device, mapped nowhere.
+         * @brief Creates a slab of bytes of physical memory on device. The new slab is not mapped anywhere.
          * @throws std::runtime_error When the driver cannot create the memory.
          */
         slab_handle(std::size_t bytes, at::Device device);
@@ -157,7 +168,8 @@ class slab_allocator {
         slab_handle& operator=(slab_handle&& other) noexcept;
 
         /*!
-         * @brief Releases the physical memory; the slab must not be mapped.
+         * @brief Releases the physical memory of the slab.
+         * @pre The slab is not mapped.
          */
         ~slab_handle();
 
@@ -170,29 +182,30 @@ class slab_allocator {
 
         std::optional<CUmemGenericAllocationHandle> handle_opt;
         /*!
-         * @brief Whether the slab is mapped at the virtual slab position whose slab_handles entry holds it; only
+         * @brief Whether the slab is mapped at the position of this handle in slab_allocator::slab_handles. Only
          * slab_allocator maps and unmaps slabs.
          */
         bool is_mapped;
     };
 
     /*!
-     * @brief The state of one pool, the slabs of one size class.
+     * @brief The state of the pool of one size class.
      */
     class size_class {
       public:
         /*!
-         * @brief The pool's free blocks, least recently freed first, indexed by block id within the pool; its
-         * capacity covers every block that starts below the end of the highest slab position mapped so far.
+         * @brief The freed blocks of the pool, by block id within the pool, with the least recently freed block at
+         * the front. The capacity of the list covers every block that starts before the end of the highest slab
+         * position where the allocator has mapped a slab so far.
          */
         free_list free_blocks;
         /*!
-         * @brief The slab positions of the pool's window with no slab mapped, lowest first.
+         * @brief The slab positions in the pool where no slab is mapped, with the lowest position first.
          */
         std::priority_queue<std::uint32_t, std::vector<std::uint32_t>, std::greater<>> empty_slabs;
 
         /*!
-         * @brief Starts with every one of the window's positions empty.
+         * @brief Creates the state of a pool in which no slab is mapped at any of the positions.
          */
         size_class(std::size_t block_bytes, std::uint32_t positions);
 
@@ -206,9 +219,10 @@ class slab_allocator {
     std::move_only_function<void(ptr_range_type)> on_eviction;
 
     /*!
-     * @brief The start of the reserved range; the constructor passes 2^pool_shift as the alignment to
-     * cuMemAddressReserve, so that masking a block pointer with pool_mask or slab_mask gives the start of its pool
-     * or slab.
+     * @brief The first address of the reserved virtual addresses. The constructor reserves the addresses with an
+     * alignment of 2^this->pool_shift. Because of that alignment, a block pointer masked with this->pool_mask gives
+     * the first address of the block's pool, and a block pointer masked with this->slab_mask gives the first address
+     * of the block's slab.
      */
     const ptr_type base_ptr;
 
@@ -216,13 +230,13 @@ class slab_allocator {
     std::vector<slab_handle> slab_handles;
 
     /*!
-     * @brief The most slabs that exist at once across all pools, pool_size_bytes as passed in divided by the slab
-     * size, rounded down.
+     * @brief The number of slabs that exist in all pools together. The number is pool_size_bytes divided by the size
+     * of a slab, rounded down.
      */
     const std::size_t slab_capacity;
 
     /*!
-     * @brief Indexed by size class id, which is also the pool id.
+     * @brief The state of each pool, by size class id.
      */
     std::vector<size_class> size_classes;
 
@@ -231,73 +245,77 @@ class slab_allocator {
      */
     const std::size_t slab_shift;
     /*!
-     * @brief `~((ptr_type{1} << slab_shift) - 1)`.
+     * @brief `~((ptr_type{1} << this->slab_shift) - 1)`.
      */
     const ptr_type slab_mask;
 
     /*!
-     * @brief The base 2 logarithm of each pool's window, pool_size_bytes rounded up to a power of two.
+     * @brief The base 2 logarithm of the size of each pool. That size is pool_size_bytes rounded up to a power of
+     * two.
      */
     const std::size_t pool_shift;
     /*!
-     * @brief `~((ptr_type{1} << pool_shift) - 1)`.
+     * @brief `~((ptr_type{1} << this->pool_shift) - 1)`.
      */
     const ptr_type pool_mask;
 
     /*!
-     * @return Whether every slab position that block block_id of pool_id covers is mapped and inside the window.
+     * @return Whether a slab is mapped at every slab position that block block_id of pool pool_id overlaps, and
+     * whether the block ends inside the pool.
      */
     bool block_usable(std::size_t pool_id, std::uint32_t block_id) const;
     /*!
-     * @brief Counts block block_id of pool_id in the pin_count of every slab it covers, and takes a slab whose
-     * pin_count leaves 0 off free_slabs.
+     * @brief Adds block block_id of pool pool_id to the pin_count of every slab that the block overlaps. A slab
+     * whose pin_count was 0 leaves this->free_slabs.
      */
     void pin_block(std::size_t pool_id, std::uint32_t block_id);
     /*!
-     * @brief Reverses pin_block, and puts a slab whose pin_count reaches 0 at the back of free_slabs, in address
-     * order.
+     * @brief Removes block block_id of pool pool_id from the pin_count of every slab that the block overlaps. A slab
+     * whose pin_count becomes 0 goes to the back of this->free_slabs, in address order.
      */
     void unpin_block(std::size_t pool_id, std::uint32_t block_id);
     /*!
-     * @return The lowest block of pool_id that is not allocated, when its pool's free list is empty; empty when that
-     * block ends past the window.
+     * @return The lowest block of pool pool_id that is not allocated, for a pool that has no freed blocks. Empty
+     * when that block would end after the end of the pool.
      */
     std::optional<std::uint32_t> find_target_block(std::size_t pool_id) const;
     /*!
-     * @brief Takes the blocks that overlap position slab_id off its pool's free list, and appends the range of every
-     * block that overlaps the position and ends inside the window to evicted_blocks.
+     * @brief Removes from the free list of the pool every block that overlaps slab position slab_id. Then appends to
+     * evicted_blocks the range of every block that overlaps that position and ends inside the pool.
      */
     void evict_blocks(std::size_t slab_id, std::vector<ptr_range_type>& evicted_blocks);
     /*!
-     * @brief Calls on_eviction once per contiguous run of evicted_blocks in one pool, each block once.
+     * @brief Merges evicted_blocks into runs of consecutive blocks of one pool, and calls this->on_eviction once for
+     * each run. Each block is in exactly one run.
      */
     void report_evictions(std::vector<ptr_range_type>& evicted_blocks);
     /*!
-     * @brief Unmaps the slab at slab_id and records its position as empty.
-     * @return The result of unmapping.
+     * @brief Unmaps the slab at slab position slab_id, and records that no slab is mapped at that position.
+     * @return The result of the unmap call.
      */
     CUresult unmap_slab(std::size_t slab_id);
     /*!
-     * @brief Moves the unmapped slab at from_slab_id to the empty to_slab_id, or leaves it in place when the ids are
-     * equal, then maps it there and grants device read and write access.
-     * @return The first failed driver call's result; CUDA_SUCCESS otherwise.
+     * @brief Moves the unmapped slab at slab position from_slab_id to the empty slab position to_slab_id, maps the
+     * slab there, and gives the device read and write access to the slab. When the two positions are equal, the slab
+     * stays at that position and only the mapping and the access change.
+     * @return The result of the first driver call that failed, or CUDA_SUCCESS when no call failed.
      */
     CUresult move_slab(std::size_t from_slab_id, std::size_t to_slab_id);
 
     constexpr std::size_t block_pool_id(ptr_type block) const {
-        return (block - base_ptr) >> pool_shift;
+        return (block - this->base_ptr) >> this->pool_shift;
     }
 
     constexpr ptr_type block_pool_ptr(ptr_type block) const {
-        return block & pool_mask;
+        return block & this->pool_mask;
     }
 
     constexpr std::size_t block_slab_id(ptr_type block) const {
-        return (block - base_ptr) >> slab_shift;
+        return (block - this->base_ptr) >> this->slab_shift;
     }
 
     constexpr ptr_type block_slab_ptr(ptr_type block) const {
-        return block & slab_mask;
+        return block & this->slab_mask;
     }
 };
 

@@ -8,7 +8,9 @@
 namespace pulsarlm::core {
 
 /*!
- * @brief An LRU list over the indices [0, capacity), doubly linked so that an index leaves from anywhere in O(1).
+ * @brief A list of distinct indices in [0, capacity).
+ *
+ * The list is doubly linked, so erase removes an index from any place in the list in constant time.
  */
 class free_list {
   public:
@@ -18,7 +20,8 @@ class free_list {
     std::size_t size() const;
     std::uint32_t capacity() const;
     /*!
-     * @return The index at the front; the list must not be empty.
+     * @return The index at the front of the list.
+     * @pre The list is not empty.
      */
     std::uint32_t front() const;
     /*!
@@ -29,11 +32,12 @@ class free_list {
     void push_back(std::uint32_t index);
     void push_front(std::uint32_t index);
     /*!
-     * @brief Removes index from wherever it sits in the list.
+     * @brief Removes index from the list, wherever index is in the list.
+     * @pre The list contains index.
      */
     void erase(std::uint32_t index);
     /*!
-     * @brief Extends the indices to [0, capacity); the new indices are not in the list.
+     * @brief Extends the range of indices to [0, capacity). The list does not contain the new indices.
      */
     void grow(std::uint32_t capacity);
 
