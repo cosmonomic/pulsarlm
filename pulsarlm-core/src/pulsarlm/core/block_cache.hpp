@@ -11,28 +11,11 @@
 #include <utility>
 #include <vector>
 
+#include "pulsarlm/block_key.hpp"
+#include "pulsarlm/core/block_layout.hpp"
 #include "pulsarlm/core/slab_allocator.hpp"
-#include "pulsarlm/digest.hpp"
 
 namespace pulsarlm::core {
-
-/*!
- * @brief The key that identifies the content of a block.
- *
- * The key is made of the digest of the page that the block contains, the cache layer that the content belongs to,
- * and the KV head that the content belongs to.
- */
-struct block_key {
-    digest page_digest;
-    std::uint16_t cache_layer;
-    std::uint16_t kv_head;
-
-    friend bool operator==(const block_key& a, const block_key& b) noexcept = default;
-};
-
-struct block_key_hash {
-    std::size_t operator()(const block_key& key) const noexcept;
-};
 
 /*!
  * @brief The block cache of one GPU. The cache contains the blocks of the GPU, and the keys that identify the content
@@ -53,14 +36,13 @@ class block_cache {
 
     /*!
      * @param device The GPU whose memory contains the blocks.
-     * @param layer_block_bytes The bytes of one block of each cache layer.
-     * @param pool_size_bytes The largest amount of device memory that all the blocks together can take.
-     * @pre layer_block_bytes is not empty.
-     * @pre Every entry of layer_block_bytes is one of the size classes that slab_allocator accepts.
-     * @pre Every entry of layer_block_bytes is at most pool_size_bytes.
+     * @param layout The block layout of this GPU, which gives the size of the blocks of each cache layer.
+     * @param capacity_bytes The largest amount of device memory that all the blocks together can take.
+     * @pre Every entry of layout.size_class_bytes is one of the size classes that slab_allocator accepts.
+     * @pre Every entry of layout.size_class_bytes is at most capacity_bytes.
      * @throws std::runtime_error When the driver cannot reserve the memory.
      */
-    block_cache(at::Device device, std::span<const std::size_t> layer_block_bytes, std::size_t pool_size_bytes);
+    block_cache(at::Device device, const block_layout& layout, std::size_t capacity_bytes);
     block_cache(const block_cache&) = delete;
     block_cache& operator=(const block_cache&) = delete;
 
