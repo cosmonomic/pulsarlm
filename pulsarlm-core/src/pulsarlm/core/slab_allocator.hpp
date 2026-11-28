@@ -1,10 +1,6 @@
 #pragma once
 
-#include <ATen/core/Tensor.h>
 #include <c10/core/Device.h>
-#include <c10/core/ScalarType.h>
-#include <c10/cuda/CUDAStream.h>
-#include <c10/util/ArrayRef.h>
 #include <cuda.h>
 
 #include <cstddef>
@@ -14,6 +10,8 @@
 #include <optional>
 #include <queue>
 #include <ranges>
+#include <span>
+#include <utility>
 #include <vector>
 
 #include "pulsarlm/core/free_list.hpp"
@@ -45,8 +43,8 @@ class slab_allocator {
      * @param device The GPU whose memory contains the blocks.
      * @param size_classes The number of bytes in one block of each size class. The index of an entry in this span is
      * the size class id of that size class, and the size class id is also the id of the pool for that size class.
-     * @param pool_size_bytes The largest amount of physical memory that the slabs of all pools can take together.
-     * The size of each pool's range of virtual addresses is pool_size_bytes rounded up to a power of two, so that a
+     * @param capacity_bytes The largest amount of physical memory that the slabs of all pools can take together.
+     * The size of each pool's range of virtual addresses is capacity_bytes rounded up to a power of two, so that a
      * single pool can contain every slab.
      * @param on_eviction The function that allocate calls with the blocks that an allocation evicts.
      * @pre on_eviction does not call this slab_allocator.
@@ -55,13 +53,13 @@ class slab_allocator {
      * @pre size_classes contains no size twice.
      * @pre Every entry of size_classes is 2^n, 1.25 × 2^n, 1.5 × 2^n or 1.75 × 2^n bytes for some n ≥ 7. With these
      * sizes, every block starts at a multiple of 32 bytes.
-     * @pre pool_size_bytes is at least the size of one slab.
+     * @pre capacity_bytes is at least the size of one slab.
      * @throws std::runtime_error When the driver cannot reserve the virtual addresses or cannot create a slab.
      */
     slab_allocator(
         at::Device device,
         std::span<const std::size_t> size_classes,
-        std::size_t pool_size_bytes,
+        std::size_t capacity_bytes,
         std::move_only_function<void(ptr_range_type)> on_eviction
     );
     slab_allocator(const slab_allocator&) = delete;
@@ -230,7 +228,7 @@ class slab_allocator {
     std::vector<slab_handle> slab_handles;
 
     /*!
-     * @brief The number of slabs that exist in all pools together. The number is pool_size_bytes divided by the size
+     * @brief The number of slabs that exist in all pools together. The number is capacity_bytes divided by the size
      * of a slab, rounded down.
      */
     const std::size_t slab_capacity;
@@ -250,7 +248,7 @@ class slab_allocator {
     const ptr_type slab_mask;
 
     /*!
-     * @brief The base 2 logarithm of the size of each pool. That size is pool_size_bytes rounded up to a power of
+     * @brief The base 2 logarithm of the size of each pool. That size is capacity_bytes rounded up to a power of
      * two.
      */
     const std::size_t pool_shift;
@@ -259,6 +257,24 @@ class slab_allocator {
      */
     const ptr_type pool_mask;
 
+    /*!
+     * @brief The first and the last slab id of a range of slab positions, both included.
+     */
+    using slab_id_range_type = std::pair<std::size_t, std::size_t>;
+    /*!
+     * @brief The slab id of an empty slab position, and the slab id of the free slab that the allocation swaps into
+     * that position.
+     */
+    using slab_swap_type = std::pair<std::size_t, std::size_t>;
+
+    /*!
+     * @return The id of the pool of the smallest size class whose blocks have at least size bytes.
+     */
+    std::size_t find_pool(std::size_t size) const;
+    /*!
+     * @return The slab ids of the first and the last slab position that block block_id of pool pool_id overlaps.
+     */
+    slab_id_range_type block_slab_ids(std::size_t pool_id, std::uint32_t block_id) const;
     /*!
      * @return Whether a slab is mapped at every slab position that block block_id of pool pool_id overlaps, and
      * whether the block ends inside the pool.
@@ -280,6 +296,33 @@ class slab_allocator {
      */
     std::optional<std::uint32_t> find_target_block(std::size_t pool_id) const;
     /*!
+     * @brief Plans the swaps that give a slab to every empty slab position that block target of pool pool_id
+     * overlaps, without changing any state.
+     *
+     * When an empty position already has an unmapped slab, that slab stays at the position. Every other empty
+     * position receives the free slab that comes next in this->free_slabs, skipping the slabs at positions that the
+     * target block overlaps.
+     *
+     * @return One swap for each empty position, in the order of the positions, or nothing when this->free_slabs does
+     * not contain enough free slabs.
+     */
+    std::optional<std::vector<slab_swap_type>> plan_slab_swaps(std::size_t pool_id, std::uint32_t target) const;
+    /*!
+     * @brief Carries out one swap of the plan: evicts the blocks at the position of the source slab, unmaps the
+     * source slab, swaps the source slab into the empty position, and maps the slab there.
+     *
+     * When a driver call fails, swap_slab_into_pool undoes this swap only. The position becomes empty again, and the
+     * slab goes back to the front of this->free_slabs when the slab is still usable.
+     *
+     * @return The result of the first driver call that failed, or CUDA_SUCCESS when no call failed.
+     */
+    CUresult swap_slab_into_pool(const slab_swap_type& swap, std::vector<ptr_range_type>& evicted_blocks);
+    /*!
+     * @brief Adds to the free list of pool pool_id every block that overlaps a slab position in slab_ids and that
+     * became usable, with the lowest block at the front.
+     */
+    void add_usable_blocks(std::size_t pool_id, const slab_id_range_type& slab_ids);
+    /*!
      * @brief Removes from the free list of the pool every block that overlaps slab position slab_id. Then appends to
      * evicted_blocks the range of every block that overlaps that position and ends inside the pool.
      */
@@ -295,12 +338,10 @@ class slab_allocator {
      */
     CUresult unmap_slab(std::size_t slab_id);
     /*!
-     * @brief Moves the unmapped slab at slab position from_slab_id to the empty slab position to_slab_id, maps the
-     * slab there, and gives the device read and write access to the slab. When the two positions are equal, the slab
-     * stays at that position and only the mapping and the access change.
+     * @brief Maps the unmapped slab at slab position slab_id, and gives the device read and write access to the slab.
      * @return The result of the first driver call that failed, or CUDA_SUCCESS when no call failed.
      */
-    CUresult move_slab(std::size_t from_slab_id, std::size_t to_slab_id);
+    CUresult map_slab(std::size_t slab_id);
 
     constexpr std::size_t block_pool_id(ptr_type block) const {
         return (block - this->base_ptr) >> this->pool_shift;
