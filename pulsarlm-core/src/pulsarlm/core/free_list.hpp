@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <vector>
 
@@ -14,7 +15,37 @@ namespace pulsarlm::core {
  */
 class free_list {
   public:
+    /*!
+     * @brief A forward iterator over the indices of the list, from the front of the list to the back.
+     *
+     * An iterator stays valid until a call changes the list.
+     */
+    class iterator {
+      public:
+        using value_type = std::uint32_t;
+        using difference_type = std::ptrdiff_t;
+
+        iterator();
+
+        std::uint32_t operator*() const;
+        iterator& operator++();
+        iterator operator++(int);
+
+        friend bool operator==(const iterator& a, const iterator& b) noexcept = default;
+
+      private:
+        friend class free_list;
+
+        iterator(const free_list* iterated_list, std::uint32_t current_index);
+
+        const free_list* list;
+        std::uint32_t index;
+    };
+
     explicit free_list(std::uint32_t capacity);
+
+    iterator begin() const;
+    iterator end() const;
 
     bool empty() const;
     std::size_t size() const;

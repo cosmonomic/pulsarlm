@@ -146,4 +146,28 @@ TEST_CASE("capacity is the bound given at construction and by grow") {
     REQUIRE(list.size() == 1);
 }
 
+TEST_CASE("iteration visits the indices from the front of the list to the back, without changing the list") {
+    free_list list(6);
+    list.push_back(4);
+    list.push_back(1);
+    list.push_front(5);
+    list.push_back(0);
+    list.erase(1);
+    std::vector<std::uint32_t> visited;
+    for (std::uint32_t index : list) {
+        visited.push_back(index);
+    }
+    REQUIRE((visited == std::vector<std::uint32_t>{5, 4, 0}));
+    REQUIRE(list.size() == 3);
+    REQUIRE((drain(list) == std::vector<std::uint32_t>{5, 4, 0}));
+}
+
+TEST_CASE("an empty list has no index to iterate") {
+    free_list list(3);
+    REQUIRE(list.begin() == list.end());
+    list.push_back(2);
+    list.erase(2);
+    REQUIRE(list.begin() == list.end());
+}
+
 }  // namespace pulsarlm::core::testing
