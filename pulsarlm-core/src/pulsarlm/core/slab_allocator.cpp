@@ -1,4 +1,4 @@
-#include "slab_allocator.hpp"
+#include "pulsarlm/core/slab_allocator.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/driver_api.h>

@@ -7,7 +7,7 @@
 #include "pulsarlm/engine/request_queue.hpp"
 #include "pulsarlm/engine/scheduler.hpp"
 
-#include "../../src/engine/executor/step.hpp"
+#include "pulsarlm/engine/executor/step.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>

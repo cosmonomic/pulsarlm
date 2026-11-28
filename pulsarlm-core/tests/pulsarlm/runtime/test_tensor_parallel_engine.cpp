@@ -10,7 +10,7 @@
 #include "pulsarlm/engine/scheduler.hpp"
 #include "pulsarlm/engine/step_graphs.hpp"
 
-#include "../../src/engine/executor/step.hpp"
+#include "pulsarlm/engine/executor/step.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>

@@ -1,6 +1,6 @@
-#include "../../src/core/slab_allocator.hpp"
+#include "pulsarlm/core/slab_allocator.hpp"
 
-#include "core/cuda_fixtures.hpp"
+#include "pulsarlm/core/cuda_fixtures.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>

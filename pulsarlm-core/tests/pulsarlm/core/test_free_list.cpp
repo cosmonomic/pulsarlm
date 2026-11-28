@@ -1,4 +1,4 @@
-#include "../../src/core/free_list.hpp"
+#include "pulsarlm/core/free_list.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
