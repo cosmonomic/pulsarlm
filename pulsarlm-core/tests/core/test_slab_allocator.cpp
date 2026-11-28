@@ -18,10 +18,28 @@ namespace {
 using namespace pulsarlm::core::testing;
 using pulsarlm::core::slab_allocator;
 using ptr_type = slab_allocator::ptr_type;
+using ptr_range_type = slab_allocator::ptr_range_type;
 
-std::vector<ptr_type> sorted(const std::vector<slab_allocator::ptr_range_type>& ranges) {
+std::vector<ptr_range_type> evictions;
+
+void record_eviction(ptr_range_type range) {
+    evictions.push_back(range);
+}
+
+struct recorded_allocation {
+    slab_allocator::allocation_result block;
+    std::vector<ptr_range_type> evicted_blocks;
+};
+
+recorded_allocation allocate_recorded(slab_allocator& slabs, std::size_t size) {
+    evictions.clear();
+    slab_allocator::allocation_result block = slabs.allocate(size);
+    return {block, evictions};
+}
+
+std::vector<ptr_type> sorted(const std::vector<ptr_range_type>& ranges) {
     std::vector<ptr_type> blocks;
-    for (const slab_allocator::ptr_range_type& range : ranges) {
+    for (const ptr_range_type& range : ranges) {
         blocks.insert(blocks.end(), range.begin(), range.end());
     }
     std::ranges::sort(blocks);
@@ -30,9 +48,9 @@ std::vector<ptr_type> sorted(const std::vector<slab_allocator::ptr_range_type>& 
 
 using block_runs = std::vector<std::vector<ptr_type>>;
 
-block_runs runs(const std::vector<slab_allocator::ptr_range_type>& ranges) {
+block_runs runs(const std::vector<ptr_range_type>& ranges) {
     block_runs blocks;
-    for (const slab_allocator::ptr_range_type& range : ranges) {
+    for (const ptr_range_type& range : ranges) {
         blocks.emplace_back(range.begin(), range.end());
     }
     std::ranges::sort(blocks);
@@ -40,18 +58,18 @@ block_runs runs(const std::vector<slab_allocator::ptr_range_type>& ranges) {
 }
 
 ptr_type allocate(slab_allocator& slabs, std::size_t size) {
-    slab_allocator::allocation_result result = slabs.allocate(size);
-    REQUIRE(result.has_value());
-    REQUIRE(sorted(result->evicted_blocks).empty());
-    return result->ptr;
+    recorded_allocation result = allocate_recorded(slabs, size);
+    REQUIRE(result.block.has_value());
+    REQUIRE(std::ranges::contains(sorted(result.evicted_blocks), *result.block));
+    return *result.block;
 }
 
 void require_no_free_slab(slab_allocator& slabs, std::size_t size) {
-    slab_allocator::allocation_result result = slabs.allocate(size);
-    REQUIRE_FALSE(result.has_value());
-    REQUIRE(result.error().cause == slab_allocator::allocation_error::cause_type::no_free_slab);
-    REQUIRE(result.error().result == CUDA_SUCCESS);
-    REQUIRE(sorted(result.error().evicted_blocks).empty());
+    recorded_allocation result = allocate_recorded(slabs, size);
+    REQUIRE_FALSE(result.block.has_value());
+    REQUIRE(result.block.error().cause == slab_allocator::allocation_error::cause_type::no_free_slab);
+    REQUIRE(result.block.error().result == CUDA_SUCCESS);
+    REQUIRE(result.evicted_blocks.empty());
 }
 
 std::vector<ptr_type> quarters_of(ptr_type slab_start, std::size_t slab) {
@@ -63,12 +81,12 @@ bool in_pool(const slab_allocator& slabs, std::size_t size_class_id, std::size_t
     return ptr >= start && ptr < start + std::bit_ceil(pool_bytes);
 }
 
-slab_allocator::allocation_error require_driver_error(slab_allocator& slabs, std::size_t size, CUresult expected) {
-    slab_allocator::allocation_result result = slabs.allocate(size);
-    REQUIRE_FALSE(result.has_value());
-    REQUIRE(result.error().cause == slab_allocator::allocation_error::cause_type::driver_error);
-    REQUIRE(result.error().result == expected);
-    return result.error();
+std::vector<ptr_range_type> require_driver_error(slab_allocator& slabs, std::size_t size, CUresult expected) {
+    recorded_allocation result = allocate_recorded(slabs, size);
+    REQUIRE_FALSE(result.block.has_value());
+    REQUIRE(result.block.error().cause == slab_allocator::allocation_error::cause_type::driver_error);
+    REQUIRE(result.block.error().result == expected);
+    return result.evicted_blocks;
 }
 
 }  // namespace
@@ -79,7 +97,7 @@ TEST_CASE("each pool's window is the pool size rounded up to a power of two, ali
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4, slab / 2, slab};
-    slab_allocator slabs(device, size_classes, 3 * slab);
+    slab_allocator slabs(device, size_classes, 3 * slab, record_eviction);
     const std::size_t window = 4 * slab;
     REQUIRE(slabs.pool_ptr(0) % window == 0);
     REQUIRE(slabs.pool_ptr(1) - slabs.pool_ptr(0) == window);
@@ -95,7 +113,7 @@ TEST_CASE("construction creates the slabs, and destruction gives their memory ba
     const std::vector<std::size_t> size_classes{slab};
     const std::size_t before = free_device_bytes();
     {
-        slab_allocator slabs(device, size_classes, slab_count * slab);
+        slab_allocator slabs(device, size_classes, slab_count * slab, record_eviction);
         REQUIRE(before - free_device_bytes() >= slab_count * slab);
     }
     REQUIRE(free_device_bytes() + slab >= before);
@@ -108,7 +126,7 @@ TEST_CASE("allocate takes the smallest size class that holds the size, whatever 
     const std::size_t slab = slab_bytes();
     const std::size_t pool_bytes = 2 * slab;
     const std::vector<std::size_t> size_classes{slab / 2, slab / 4};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     REQUIRE(in_pool(slabs, 1, pool_bytes, allocate(slabs, slab / 4)));
     REQUIRE(in_pool(slabs, 0, pool_bytes, allocate(slabs, slab / 4 + 1)));
     REQUIRE(in_pool(slabs, 1, pool_bytes, allocate(slabs, 1)));
@@ -122,7 +140,7 @@ TEST_CASE("blocks start at multiples of their size class, including one that bec
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 8;
     const std::vector<std::size_t> size_classes{block};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     std::set<ptr_type> ptrs;
     for (std::size_t i = 0; i < 5; i++) {
         ptrs.insert(allocate(slabs, block));
@@ -141,7 +159,7 @@ TEST_CASE("one slab of quarter-slab blocks hands out its four blocks lowest firs
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     std::vector<ptr_type> ptrs;
     for (std::size_t i = 0; i < 4; i++) {
         ptrs.push_back(allocate(slabs, slab / 4));
@@ -156,7 +174,7 @@ TEST_CASE("a pool hands out its least recently freed block first") {
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     std::vector<ptr_type> blocks;
     for (std::size_t i = 0; i < 4; i++) {
         blocks.push_back(allocate(slabs, slab / 4));
@@ -168,13 +186,44 @@ TEST_CASE("a pool hands out its least recently freed block first") {
     require_no_free_slab(slabs, slab / 4);
 }
 
+TEST_CASE("a freed block that its pool hands out again is the allocation's only evicted block") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> size_classes{slab};
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
+    const ptr_type block = allocate(slabs, slab);
+    slabs.free(block);
+    recorded_allocation result = allocate_recorded(slabs, slab);
+    REQUIRE(result.block.has_value());
+    REQUIRE(*result.block == block);
+    REQUIRE((runs(result.evicted_blocks) == block_runs{{block}}));
+}
+
+TEST_CASE("an allocation from a newly mapped slab or from the free list evicts only the allocated block") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> size_classes{slab / 2};
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
+    recorded_allocation first = allocate_recorded(slabs, slab / 2);
+    REQUIRE(first.block.has_value());
+    REQUIRE((runs(first.evicted_blocks) == block_runs{{*first.block}}));
+    recorded_allocation second = allocate_recorded(slabs, slab / 2);
+    REQUIRE(second.block.has_value());
+    REQUIRE(*second.block == *first.block + slab / 2);
+    REQUIRE((runs(second.evicted_blocks) == block_runs{{*second.block}}));
+}
+
 TEST_CASE("a pool reuses its free block before it maps another slab") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     ptr_type block = allocate(slabs, slab);
     slabs.free(block);
     REQUIRE(allocate(slabs, slab) == block);
@@ -187,7 +236,7 @@ TEST_CASE("an allocated block is readable and writable from the device, includin
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     fill(allocate(slabs, block), block, 1);
     fill(allocate(slabs, block), block, 2);
 }
@@ -199,7 +248,7 @@ TEST_CASE("two slabs of three-quarter-slab blocks hold two blocks, one of them a
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     std::set<ptr_type> ptrs{allocate(slabs, block), allocate(slabs, block)};
     REQUIRE((ptrs == std::set<ptr_type>{slabs.pool_ptr(0), slabs.pool_ptr(0) + block}));
     require_no_free_slab(slabs, block);
@@ -212,7 +261,7 @@ TEST_CASE("a block larger than a slab maps as many slabs as it covers") {
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 2;
     const std::vector<std::size_t> size_classes{block};
-    slab_allocator slabs(device, size_classes, 3 * slab);
+    slab_allocator slabs(device, size_classes, 3 * slab, record_eviction);
     ptr_type first = allocate(slabs, block);
     ptr_type second = allocate(slabs, block);
     REQUIRE(first == slabs.pool_ptr(0));
@@ -229,24 +278,37 @@ TEST_CASE("allocate maps an unmapped slab before it takes a mapped free slab fro
     const std::size_t slab = slab_bytes();
     const std::size_t pool_bytes = 2 * slab;
     const std::vector<std::size_t> size_classes{slab / 4, slab};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     slabs.free(allocate(slabs, slab / 4));
     REQUIRE(in_pool(slabs, 1, pool_bytes, allocate(slabs, slab)));
 }
 
-TEST_CASE("a slab taken from another pool reports every free block of that slab as evicted") {
+TEST_CASE("a slab taken from another pool evicts every block of that slab, and the allocated block") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
     const std::size_t pool_bytes = slab;
     const std::vector<std::size_t> size_classes{slab / 4, slab};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     slabs.free(allocate(slabs, slab / 4));
-    slab_allocator::allocation_result result = slabs.allocate(slab);
-    REQUIRE(result.has_value());
-    REQUIRE(in_pool(slabs, 1, pool_bytes, result->ptr));
-    REQUIRE((runs(result->evicted_blocks) == block_runs{quarters_of(slabs.pool_ptr(0), slab)}));
+    recorded_allocation result = allocate_recorded(slabs, slab);
+    REQUIRE(result.block.has_value());
+    REQUIRE(in_pool(slabs, 1, pool_bytes, *result.block));
+    REQUIRE((runs(result.evicted_blocks) == block_runs{quarters_of(slabs.pool_ptr(0), slab), {*result.block}}));
+}
+
+TEST_CASE("a slab that was never mapped evicts the blocks of the position it leaves, as a mapped slab does") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> size_classes{slab / 4, slab};
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
+    recorded_allocation result = allocate_recorded(slabs, slab);
+    REQUIRE(result.block.has_value());
+    REQUIRE(*result.block == slabs.pool_ptr(1));
+    REQUIRE((runs(result.evicted_blocks) == block_runs{quarters_of(slabs.pool_ptr(0), slab), {*result.block}}));
 }
 
 TEST_CASE("eviction removes the blocks from their old pool") {
@@ -255,7 +317,7 @@ TEST_CASE("eviction removes the blocks from their old pool") {
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4, slab};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     slabs.free(allocate(slabs, slab / 4));
     REQUIRE(slabs.allocate(slab).has_value());
     require_no_free_slab(slabs, slab / 4);
@@ -268,7 +330,7 @@ TEST_CASE("a block larger than a slab can take several slabs, and every one of t
     const std::size_t slab = slab_bytes();
     const std::size_t pool_bytes = 2 * slab;
     const std::vector<std::size_t> size_classes{slab / 4, 2 * slab};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     std::vector<ptr_type> quarters;
     for (std::size_t i = 0; i < 5; i++) {
         quarters.push_back(allocate(slabs, slab / 4));
@@ -276,13 +338,13 @@ TEST_CASE("a block larger than a slab can take several slabs, and every one of t
     for (ptr_type quarter : quarters) {
         slabs.free(quarter);
     }
-    slab_allocator::allocation_result result = slabs.allocate(2 * slab);
-    REQUIRE(result.has_value());
-    REQUIRE(result->ptr == slabs.pool_ptr(1));
+    recorded_allocation result = allocate_recorded(slabs, 2 * slab);
+    REQUIRE(result.block.has_value());
+    REQUIRE(*result.block == slabs.pool_ptr(1));
     std::vector<ptr_type> expected = quarters_of(slabs.pool_ptr(0), slab);
     std::vector<ptr_type> second_slab = quarters_of(slabs.pool_ptr(0) + slab, slab);
     expected.insert(expected.end(), second_slab.begin(), second_slab.end());
-    REQUIRE((runs(result->evicted_blocks) == block_runs{expected}));
+    REQUIRE((runs(result.evicted_blocks) == block_runs{expected, {*result.block}}));
 }
 
 TEST_CASE("an allocation that needs more free slabs than exist fails without evicting anything") {
@@ -291,7 +353,7 @@ TEST_CASE("an allocation that needs more free slabs than exist fails without evi
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4, 2 * slab};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     const ptr_type second_slab = slabs.pool_ptr(0) + slab;
     std::vector<ptr_type> quarters;
     for (std::size_t i = 0; i < 5; i++) {
@@ -313,7 +375,7 @@ TEST_CASE("the slab capacity rounds the pool size down to whole slabs") {
     const std::size_t slab = slab_bytes();
     const std::size_t pool_bytes = 5 * slab / 2;
     const std::vector<std::size_t> size_classes{slab, slab / 2};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     REQUIRE(slabs.pool_ptr(1) - slabs.pool_ptr(0) == 4 * slab);
     allocate(slabs, slab);
     allocate(slabs, slab);
@@ -326,7 +388,7 @@ TEST_CASE("a slab with an allocated block stays in its pool until the block is f
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4, slab};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     ptr_type kept = allocate(slabs, slab / 4);
     slabs.free(allocate(slabs, slab / 4));
     require_no_free_slab(slabs, slab);
@@ -340,7 +402,7 @@ TEST_CASE("handing out a free block from the pool's free list pins its slab agai
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4, slab};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     slabs.free(allocate(slabs, slab / 4));
     ptr_type block = allocate(slabs, slab / 4);
     REQUIRE(block >= slabs.pool_ptr(0));
@@ -354,7 +416,7 @@ TEST_CASE("reclaim pins the block's slab again") {
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4, slab};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     ptr_type block = allocate(slabs, slab / 4);
     slabs.free(block);
     REQUIRE(slabs.reclaim(block));
@@ -368,7 +430,7 @@ TEST_CASE("an allocated straddling block pins both slabs it covers") {
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     ptr_type inside = allocate(slabs, block);
     ptr_type straddling = allocate(slabs, block);
     REQUIRE(straddling == slabs.pool_ptr(0) + block);
@@ -383,7 +445,7 @@ TEST_CASE("reclaiming a free straddling block pins both slabs it covers") {
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     ptr_type inside = allocate(slabs, block);
     ptr_type straddling = allocate(slabs, block);
     slabs.free(inside);
@@ -392,7 +454,7 @@ TEST_CASE("reclaiming a free straddling block pins both slabs it covers") {
     require_no_free_slab(slabs, slab);
 }
 
-TEST_CASE("a slab taken from another pool reports the block that straddles into it, and only the free blocks") {
+TEST_CASE("a slab taken from another pool evicts every block that overlaps it, including the block that straddles into it") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -400,7 +462,7 @@ TEST_CASE("a slab taken from another pool reports the block that straddles into 
     const std::size_t pool_bytes = 2 * slab;
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     const ptr_type start = slabs.pool_ptr(0);
     ptr_type inside = allocate(slabs, block);
     ptr_type straddling = allocate(slabs, block);
@@ -408,15 +470,15 @@ TEST_CASE("a slab taken from another pool reports the block that straddles into 
     REQUIRE(straddling == start + block);
     slabs.free(straddling);
 
-    slab_allocator::allocation_result second = slabs.allocate(slab);
-    REQUIRE(second.has_value());
-    REQUIRE(in_pool(slabs, 1, pool_bytes, second->ptr));
-    REQUIRE((runs(second->evicted_blocks) == block_runs{{straddling}}));
+    recorded_allocation second = allocate_recorded(slabs, slab);
+    REQUIRE(second.block.has_value());
+    REQUIRE(in_pool(slabs, 1, pool_bytes, *second.block));
+    REQUIRE((runs(second.evicted_blocks) == block_runs{{straddling}, {*second.block}}));
 
     slabs.free(inside);
-    slab_allocator::allocation_result first = slabs.allocate(slab);
-    REQUIRE(first.has_value());
-    REQUIRE((runs(first->evicted_blocks) == block_runs{{inside}}));
+    recorded_allocation first = allocate_recorded(slabs, slab);
+    REQUIRE(first.block.has_value());
+    REQUIRE((runs(first.evicted_blocks) == block_runs{{inside, straddling}, {*first.block}}));
 }
 
 TEST_CASE("allocate takes the least recently freed slab when every slab is mapped") {
@@ -426,7 +488,7 @@ TEST_CASE("allocate takes the least recently freed slab when every slab is mappe
     const std::size_t slab = slab_bytes();
     const std::size_t pool_bytes = 3 * slab;
     const std::vector<std::size_t> size_classes{slab / 2, slab / 4, slab};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     std::vector<ptr_type> halves{allocate(slabs, slab / 2), allocate(slabs, slab / 2)};
     std::vector<ptr_type> quarters;
     for (std::size_t i = 0; i < 4; i++) {
@@ -439,11 +501,11 @@ TEST_CASE("allocate takes the least recently freed slab when every slab is mappe
     for (ptr_type half : halves) {
         slabs.free(half);
     }
-    slab_allocator::allocation_result result = slabs.allocate(slab);
-    REQUIRE(result.has_value());
-    REQUIRE(in_pool(slabs, 2, pool_bytes, result->ptr));
+    recorded_allocation result = allocate_recorded(slabs, slab);
+    REQUIRE(result.block.has_value());
+    REQUIRE(in_pool(slabs, 2, pool_bytes, *result.block));
     std::ranges::sort(quarters);
-    REQUIRE((runs(result->evicted_blocks) == block_runs{quarters}));
+    REQUIRE((runs(result.evicted_blocks) == block_runs{quarters, {*result.block}}));
 }
 
 TEST_CASE("a slab freed again after a reclaim counts as the most recently freed") {
@@ -453,7 +515,7 @@ TEST_CASE("a slab freed again after a reclaim counts as the most recently freed"
     const std::size_t slab = slab_bytes();
     const std::size_t pool_bytes = 3 * slab;
     const std::vector<std::size_t> size_classes{slab / 2, slab / 4, slab};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     std::vector<ptr_type> halves{allocate(slabs, slab / 2), allocate(slabs, slab / 2)};
     std::vector<ptr_type> quarters;
     for (std::size_t i = 0; i < 4; i++) {
@@ -468,10 +530,10 @@ TEST_CASE("a slab freed again after a reclaim counts as the most recently freed"
     }
     REQUIRE(slabs.reclaim(quarters[0]));
     slabs.free(quarters[0]);
-    slab_allocator::allocation_result result = slabs.allocate(slab);
-    REQUIRE(result.has_value());
+    recorded_allocation result = allocate_recorded(slabs, slab);
+    REQUIRE(result.block.has_value());
     std::ranges::sort(halves);
-    REQUIRE((runs(result->evicted_blocks) == block_runs{halves}));
+    REQUIRE((runs(result.evicted_blocks) == block_runs{halves, {*result.block}}));
 }
 
 TEST_CASE("a pool maps a returning slab at the position another pool emptied, before any position it never used") {
@@ -481,7 +543,7 @@ TEST_CASE("a pool maps a returning slab at the position another pool emptied, be
     const std::size_t slab = slab_bytes();
     const std::size_t pool_bytes = 3 * slab;
     const std::vector<std::size_t> size_classes{slab / 2, slab};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     const ptr_type start = slabs.pool_ptr(0);
     ptr_type first = allocate(slabs, slab / 2);
     ptr_type second = allocate(slabs, slab / 2);
@@ -493,19 +555,19 @@ TEST_CASE("a pool maps a returning slab at the position another pool emptied, be
     slabs.free(first);
     slabs.free(second);
 
-    slab_allocator::allocation_result whole = slabs.allocate(slab);
-    REQUIRE(whole.has_value());
-    REQUIRE((runs(whole->evicted_blocks) == block_runs{{start, start + slab / 2}}));
-    slabs.free(whole->ptr);
+    recorded_allocation whole = allocate_recorded(slabs, slab);
+    REQUIRE(whole.block.has_value());
+    REQUIRE((runs(whole.evicted_blocks) == block_runs{{start, start + slab / 2}, {*whole.block}}));
+    slabs.free(*whole.block);
 
     ptr_type fourth = allocate(slabs, slab / 2);
     REQUIRE(fourth >= start + slab);
     REQUIRE(fourth < start + 2 * slab);
-    slab_allocator::allocation_result returning = slabs.allocate(slab / 2);
-    REQUIRE(returning.has_value());
-    REQUIRE(returning->ptr >= start);
-    REQUIRE(returning->ptr < start + slab);
-    REQUIRE((runs(returning->evicted_blocks) == block_runs{{whole->ptr}}));
+    recorded_allocation returning = allocate_recorded(slabs, slab / 2);
+    REQUIRE(returning.block.has_value());
+    REQUIRE(*returning.block >= start);
+    REQUIRE(*returning.block < start + slab);
+    REQUIRE((runs(returning.evicted_blocks) == block_runs{{*returning.block}, {*whole.block}}));
 }
 
 TEST_CASE("reclaim takes back a freed block that no allocation reused") {
@@ -514,7 +576,7 @@ TEST_CASE("reclaim takes back a freed block that no allocation reused") {
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     std::vector<ptr_type> blocks;
     for (std::size_t i = 0; i < 4; i++) {
         blocks.push_back(allocate(slabs, slab / 4));
@@ -532,7 +594,7 @@ TEST_CASE("reclaim fails for a freed block that another allocation took") {
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     std::vector<ptr_type> blocks;
     for (std::size_t i = 0; i < 4; i++) {
         blocks.push_back(allocate(slabs, slab / 4));
@@ -549,16 +611,16 @@ TEST_CASE("a straddling block takes one free slab for the position it lacks, nex
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     const ptr_type start = slabs.pool_ptr(0);
     REQUIRE(allocate(slabs, block) == start);
     ptr_type whole = allocate(slabs, slab);
     slabs.free(whole);
 
-    slab_allocator::allocation_result straddling = slabs.allocate(block);
-    REQUIRE(straddling.has_value());
-    REQUIRE(straddling->ptr == start + block);
-    REQUIRE((runs(straddling->evicted_blocks) == block_runs{{whole}}));
+    recorded_allocation straddling = allocate_recorded(slabs, block);
+    REQUIRE(straddling.block.has_value());
+    REQUIRE(*straddling.block == start + block);
+    REQUIRE((runs(straddling.evicted_blocks) == block_runs{{*straddling.block}, {whole}}));
     require_no_free_slab(slabs, block);
 }
 
@@ -570,7 +632,7 @@ TEST_CASE("a block larger than a slab fills the position another pool emptied an
     const std::size_t pool_bytes = 4 * slab;
     const std::size_t block = 3 * slab / 2;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     const ptr_type start = slabs.pool_ptr(0);
     ptr_type first = allocate(slabs, block);
     ptr_type second = allocate(slabs, block);
@@ -580,17 +642,17 @@ TEST_CASE("a block larger than a slab fills the position another pool emptied an
 
     ptr_type unmapped = allocate(slabs, slab);
     REQUIRE(in_pool(slabs, 1, pool_bytes, unmapped));
-    slab_allocator::allocation_result taken = slabs.allocate(slab);
-    REQUIRE(taken.has_value());
-    REQUIRE((runs(taken->evicted_blocks) == block_runs{{first}}));
+    recorded_allocation taken = allocate_recorded(slabs, slab);
+    REQUIRE(taken.block.has_value());
+    REQUIRE((runs(taken.evicted_blocks) == block_runs{{first}, {*taken.block}}));
 
     require_no_free_slab(slabs, block);
     slabs.free(unmapped);
-    slab_allocator::allocation_result returning = slabs.allocate(block);
-    REQUIRE(returning.has_value());
-    REQUIRE(returning->ptr == first);
-    REQUIRE((runs(returning->evicted_blocks) == block_runs{{unmapped}}));
-    fill(returning->ptr, block, 5);
+    recorded_allocation returning = allocate_recorded(slabs, block);
+    REQUIRE(returning.block.has_value());
+    REQUIRE(*returning.block == first);
+    REQUIRE((runs(returning.evicted_blocks) == block_runs{{first}, {unmapped}}));
+    fill(*returning.block, block, 5);
 }
 
 TEST_CASE("a pool takes its own free slab that holds no whole block, moving it to the lowest empty position") {
@@ -600,16 +662,16 @@ TEST_CASE("a pool takes its own free slab that holds no whole block, moving it t
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     const ptr_type start = slabs.pool_ptr(0);
     ptr_type inside = allocate(slabs, block);
     ptr_type straddling = allocate(slabs, block);
     slabs.free(inside);
     slabs.free(straddling);
 
-    slab_allocator::allocation_result whole = slabs.allocate(slab);
-    REQUIRE(whole.has_value());
-    REQUIRE((runs(whole->evicted_blocks) == block_runs{{inside, straddling}}));
+    recorded_allocation whole = allocate_recorded(slabs, slab);
+    REQUIRE(whole.block.has_value());
+    REQUIRE((runs(whole.evicted_blocks) == block_runs{{inside, straddling}, {*whole.block}}));
 
     REQUIRE(allocate(slabs, block) == start);
     fill(start, block, 6);
@@ -623,27 +685,27 @@ TEST_CASE("a slab entering a pool takes the lowest empty position, not the most 
     const std::size_t slab = slab_bytes();
     const std::size_t pool_bytes = 3 * slab;
     const std::vector<std::size_t> size_classes{slab, slab / 2};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     const ptr_type start = slabs.pool_ptr(0);
     std::vector<ptr_type> wholes{allocate(slabs, slab), allocate(slabs, slab), allocate(slabs, slab)};
     REQUIRE((wholes == std::vector<ptr_type>{start, start + slab, start + 2 * slab}));
     slabs.free(wholes[0]);
     slabs.free(wholes[2]);
 
-    slab_allocator::allocation_result first_half = slabs.allocate(slab / 2);
-    REQUIRE(first_half.has_value());
-    REQUIRE((runs(first_half->evicted_blocks) == block_runs{{wholes[0]}}));
+    recorded_allocation first_half = allocate_recorded(slabs, slab / 2);
+    REQUIRE(first_half.block.has_value());
+    REQUIRE((runs(first_half.evicted_blocks) == block_runs{{wholes[0]}, {*first_half.block}}));
     ptr_type second_half = allocate(slabs, slab / 2);
-    slab_allocator::allocation_result third_half = slabs.allocate(slab / 2);
-    REQUIRE(third_half.has_value());
-    REQUIRE((runs(third_half->evicted_blocks) == block_runs{{wholes[2]}}));
-    slabs.free(first_half->ptr);
+    recorded_allocation third_half = allocate_recorded(slabs, slab / 2);
+    REQUIRE(third_half.block.has_value());
+    REQUIRE((runs(third_half.evicted_blocks) == block_runs{{wholes[2]}, {*third_half.block}}));
+    slabs.free(*first_half.block);
     slabs.free(second_half);
 
-    slab_allocator::allocation_result returning = slabs.allocate(slab);
-    REQUIRE(returning.has_value());
-    REQUIRE(returning->ptr == start);
-    REQUIRE((runs(returning->evicted_blocks) == block_runs{{first_half->ptr, second_half}}));
+    recorded_allocation returning = allocate_recorded(slabs, slab);
+    REQUIRE(returning.block.has_value());
+    REQUIRE(*returning.block == start);
+    REQUIRE((runs(returning.evicted_blocks) == block_runs{{start}, {*first_half.block, second_half}}));
 }
 
 TEST_CASE("a pool hands out every block once while it maps slabs that share a block with their neighbours") {
@@ -653,7 +715,7 @@ TEST_CASE("a pool hands out every block once while it maps slabs that share a bl
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 8;
     const std::vector<std::size_t> size_classes{block};
-    slab_allocator slabs(device, size_classes, 8 * slab);
+    slab_allocator slabs(device, size_classes, 8 * slab, record_eviction);
     std::set<ptr_type> ptrs;
     const std::size_t block_count = 8 * slab / block;
     for (std::size_t i = 0; i < block_count; i++) {
@@ -672,26 +734,26 @@ TEST_CASE("a free slab inside the target block is kept in place, never used as a
     const std::size_t pool_bytes = 4 * slab;
     const std::size_t block = 3 * slab / 2;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, pool_bytes);
+    slab_allocator slabs(device, size_classes, pool_bytes, record_eviction);
     const ptr_type start = slabs.pool_ptr(0);
     ptr_type first = allocate(slabs, block);
     ptr_type second = allocate(slabs, block);
     slabs.free(second);
     ptr_type unmapped = allocate(slabs, slab);
-    slab_allocator::allocation_result takes_third = slabs.allocate(slab);
-    REQUIRE(takes_third.has_value());
-    REQUIRE((runs(takes_third->evicted_blocks) == block_runs{{second}}));
+    recorded_allocation takes_third = allocate_recorded(slabs, slab);
+    REQUIRE(takes_third.block.has_value());
+    REQUIRE((runs(takes_third.evicted_blocks) == block_runs{{second}, {*takes_third.block}}));
     slabs.free(first);
-    slab_allocator::allocation_result takes_first = slabs.allocate(slab);
-    REQUIRE(takes_first.has_value());
-    REQUIRE((runs(takes_first->evicted_blocks) == block_runs{{first}}));
+    recorded_allocation takes_first = allocate_recorded(slabs, slab);
+    REQUIRE(takes_first.block.has_value());
+    REQUIRE((runs(takes_first.evicted_blocks) == block_runs{{first}, {*takes_first.block}}));
 
     require_no_free_slab(slabs, block);
     slabs.free(unmapped);
-    slab_allocator::allocation_result returning = slabs.allocate(block);
-    REQUIRE(returning.has_value());
-    REQUIRE(returning->ptr == start);
-    REQUIRE((runs(returning->evicted_blocks) == block_runs{{unmapped}}));
+    recorded_allocation returning = allocate_recorded(slabs, block);
+    REQUIRE(returning.block.has_value());
+    REQUIRE(*returning.block == start);
+    REQUIRE((runs(returning.evicted_blocks) == block_runs{{start}, {unmapped}}));
     fill(start, block, 7);
 }
 
@@ -702,15 +764,15 @@ TEST_CASE("an unmapped slab already at a position the target block lacks maps in
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 2;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     ptr_type whole = allocate(slabs, slab);
     require_no_free_slab(slabs, block);
     slabs.free(whole);
-    slab_allocator::allocation_result spanning = slabs.allocate(block);
-    REQUIRE(spanning.has_value());
-    REQUIRE(spanning->ptr == slabs.pool_ptr(0));
-    REQUIRE((runs(spanning->evicted_blocks) == block_runs{{whole}}));
-    fill(spanning->ptr, block, 8);
+    recorded_allocation spanning = allocate_recorded(slabs, block);
+    REQUIRE(spanning.block.has_value());
+    REQUIRE(*spanning.block == slabs.pool_ptr(0));
+    REQUIRE((runs(spanning.evicted_blocks) == block_runs{{*spanning.block}, {whole}}));
+    fill(*spanning.block, block, 8);
 }
 
 TEST_CASE("mapping a position again next to a mapped neighbour hands out each block that becomes whole once") {
@@ -720,7 +782,7 @@ TEST_CASE("mapping a position again next to a mapped neighbour hands out each bl
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, 3 * slab);
+    slab_allocator slabs(device, size_classes, 3 * slab, record_eviction);
     const ptr_type start = slabs.pool_ptr(0);
     std::vector<ptr_type> blocks;
     for (std::size_t i = 0; i < 4; i++) {
@@ -729,15 +791,15 @@ TEST_CASE("mapping a position again next to a mapped neighbour hands out each bl
     REQUIRE((blocks == std::vector<ptr_type>{start, start + block, start + 2 * block, start + 3 * block}));
     slabs.free(blocks[1]);
     slabs.free(blocks[2]);
-    slab_allocator::allocation_result whole = slabs.allocate(slab);
-    REQUIRE(whole.has_value());
-    REQUIRE((runs(whole->evicted_blocks) == block_runs{{blocks[1], blocks[2]}}));
-    slabs.free(whole->ptr);
+    recorded_allocation whole = allocate_recorded(slabs, slab);
+    REQUIRE(whole.block.has_value());
+    REQUIRE((runs(whole.evicted_blocks) == block_runs{{blocks[1], blocks[2]}, {*whole.block}}));
+    slabs.free(*whole.block);
 
-    slab_allocator::allocation_result returning = slabs.allocate(block);
-    REQUIRE(returning.has_value());
-    REQUIRE(returning->ptr == blocks[1]);
-    REQUIRE((runs(returning->evicted_blocks) == block_runs{{whole->ptr}}));
+    recorded_allocation returning = allocate_recorded(slabs, block);
+    REQUIRE(returning.block.has_value());
+    REQUIRE(*returning.block == blocks[1]);
+    REQUIRE((runs(returning.evicted_blocks) == block_runs{{blocks[1]}, {*whole.block}}));
     REQUIRE(allocate(slabs, block) == blocks[2]);
     require_no_free_slab(slabs, block);
 }
@@ -749,7 +811,7 @@ TEST_CASE("a block that would end past the window fails even while a slab is fre
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 2;
     const std::vector<std::size_t> size_classes{block, slab};
-    slab_allocator slabs(device, size_classes, 4 * slab);
+    slab_allocator slabs(device, size_classes, 4 * slab, record_eviction);
     allocate(slabs, block);
     allocate(slabs, block);
     require_no_free_slab(slabs, block);
@@ -763,14 +825,14 @@ TEST_CASE("a straddling block evicted through both of its slabs in one allocatio
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 4;
     const std::vector<std::size_t> size_classes{block, 2 * slab};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     ptr_type inside = allocate(slabs, block);
     ptr_type straddling = allocate(slabs, block);
     slabs.free(straddling);
     slabs.free(inside);
-    slab_allocator::allocation_result result = slabs.allocate(2 * slab);
-    REQUIRE(result.has_value());
-    REQUIRE((runs(result->evicted_blocks) == block_runs{{inside, straddling}}));
+    recorded_allocation result = allocate_recorded(slabs, 2 * slab);
+    REQUIRE(result.block.has_value());
+    REQUIRE((runs(result.evicted_blocks) == block_runs{{inside, straddling}, {*result.block}}));
 }
 
 TEST_CASE("blocks evicted from separate slabs of one pool, or from separate pools, stay separate runs") {
@@ -780,7 +842,7 @@ TEST_CASE("blocks evicted from separate slabs of one pool, or from separate pool
     const std::size_t slab = slab_bytes();
     SECTION("two slabs of one pool with a pinned slab between them") {
         const std::vector<std::size_t> size_classes{slab / 4, 2 * slab};
-        slab_allocator slabs(device, size_classes, 3 * slab);
+        slab_allocator slabs(device, size_classes, 3 * slab, record_eviction);
         std::vector<ptr_type> quarters;
         for (std::size_t i = 0; i < 12; i++) {
             quarters.push_back(allocate(slabs, slab / 4));
@@ -788,25 +850,25 @@ TEST_CASE("blocks evicted from separate slabs of one pool, or from separate pool
         for (std::size_t i : {0, 1, 2, 3, 8, 9, 10, 11}) {
             slabs.free(quarters[i]);
         }
-        slab_allocator::allocation_result result = slabs.allocate(2 * slab);
-        REQUIRE(result.has_value());
+        recorded_allocation result = allocate_recorded(slabs, 2 * slab);
+        REQUIRE(result.block.has_value());
         const ptr_type start = slabs.pool_ptr(0);
         REQUIRE(
-            (runs(result->evicted_blocks) ==
-             block_runs{quarters_of(start, slab), quarters_of(start + 2 * slab, slab)})
+            (runs(result.evicted_blocks) ==
+             block_runs{quarters_of(start, slab), quarters_of(start + 2 * slab, slab), {*result.block}})
         );
     }
     SECTION("one slab from each of two pools") {
         const std::vector<std::size_t> size_classes{slab / 4, slab / 2, 2 * slab};
-        slab_allocator slabs(device, size_classes, 2 * slab);
+        slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
         slabs.free(allocate(slabs, slab / 4));
         slabs.free(allocate(slabs, slab / 2));
-        slab_allocator::allocation_result result = slabs.allocate(2 * slab);
-        REQUIRE(result.has_value());
+        recorded_allocation result = allocate_recorded(slabs, 2 * slab);
+        REQUIRE(result.block.has_value());
         const ptr_type halves = slabs.pool_ptr(1);
         REQUIRE(
-            (runs(result->evicted_blocks) ==
-             block_runs{quarters_of(slabs.pool_ptr(0), slab), {halves, halves + slab / 2}})
+            (runs(result.evicted_blocks) ==
+             block_runs{quarters_of(slabs.pool_ptr(0), slab), {halves, halves + slab / 2}, {*result.block}})
         );
     }
 }
@@ -817,17 +879,17 @@ TEST_CASE("a failed allocation keeps the least recently freed order of the free 
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4, slab / 2, slab, 3 * slab};
-    slab_allocator slabs(device, size_classes, 3 * slab);
+    slab_allocator slabs(device, size_classes, 3 * slab, record_eviction);
     ptr_type quarter = allocate(slabs, slab / 4);
     ptr_type half = allocate(slabs, slab / 2);
     allocate(slabs, slab);
     slabs.free(half);
     slabs.free(quarter);
     require_no_free_slab(slabs, 3 * slab);
-    slab_allocator::allocation_result result = slabs.allocate(slab);
-    REQUIRE(result.has_value());
+    recorded_allocation result = allocate_recorded(slabs, slab);
+    REQUIRE(result.block.has_value());
     const ptr_type halves = slabs.pool_ptr(1);
-    REQUIRE((runs(result->evicted_blocks) == block_runs{{halves, halves + slab / 2}}));
+    REQUIRE((runs(result.evicted_blocks) == block_runs{{halves, halves + slab / 2}, {*result.block}}));
 }
 
 TEST_CASE("destruction gives back the memory of slabs mapped in several pools") {
@@ -839,15 +901,15 @@ TEST_CASE("destruction gives back the memory of slabs mapped in several pools") 
     const std::vector<std::size_t> size_classes{slab / 4, slab, 3 * slab / 4};
     const std::size_t before = free_device_bytes();
     {
-        slab_allocator slabs(device, size_classes, slab_count * slab);
+        slab_allocator slabs(device, size_classes, slab_count * slab, record_eviction);
         slabs.free(allocate(slabs, slab / 4));
         allocate(slabs, 3 * slab / 4);
         for (std::size_t i = 0; i < slab_count - 2; i++) {
             allocate(slabs, slab);
         }
-        slab_allocator::allocation_result moved = slabs.allocate(slab);
-        REQUIRE(moved.has_value());
-        REQUIRE_FALSE(moved->evicted_blocks.empty());
+        recorded_allocation moved = allocate_recorded(slabs, slab);
+        REQUIRE(moved.block.has_value());
+        REQUIRE_FALSE(moved.evicted_blocks.empty());
     }
     REQUIRE(free_device_bytes() + slab >= before);
 }
@@ -858,10 +920,10 @@ TEST_CASE("a failed map returns the driver error and leaves the slab for the nex
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     {
         auto failing = fail_map_after(0);
-        REQUIRE(sorted(require_driver_error(slabs, slab, CUDA_ERROR_OUT_OF_MEMORY).evicted_blocks).empty());
+        REQUIRE(sorted(require_driver_error(slabs, slab, CUDA_ERROR_OUT_OF_MEMORY)).empty());
     }
     REQUIRE(allocate(slabs, slab) == slabs.pool_ptr(0));
     fill(slabs.pool_ptr(0), slab, 9);
@@ -873,10 +935,10 @@ TEST_CASE("a failed access grant unmaps the slab and leaves it for the next allo
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab};
-    slab_allocator slabs(device, size_classes, slab);
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
     {
         auto failing = fail_set_access();
-        REQUIRE(sorted(require_driver_error(slabs, slab, CUDA_ERROR_INVALID_VALUE).evicted_blocks).empty());
+        REQUIRE(sorted(require_driver_error(slabs, slab, CUDA_ERROR_INVALID_VALUE)).empty());
     }
     REQUIRE(allocate(slabs, slab) == slabs.pool_ptr(0));
     fill(slabs.pool_ptr(0), slab, 10);
@@ -889,7 +951,7 @@ TEST_CASE("a map that fails partway through a block larger than a slab keeps the
     const std::size_t slab = slab_bytes();
     const std::size_t block = 3 * slab / 2;
     const std::vector<std::size_t> size_classes{block, slab / 2};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     {
         auto failing = fail_map_after(1);
         require_driver_error(slabs, block, CUDA_ERROR_OUT_OF_MEMORY);
@@ -904,7 +966,7 @@ TEST_CASE("a failed map reports the blocks evicted before it, and puts back the 
     }
     const std::size_t slab = slab_bytes();
     const std::vector<std::size_t> size_classes{slab / 4, 2 * slab};
-    slab_allocator slabs(device, size_classes, 2 * slab);
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
     const ptr_type start = slabs.pool_ptr(0);
     std::vector<ptr_type> quarters;
     for (std::size_t i = 0; i < 5; i++) {
@@ -915,12 +977,12 @@ TEST_CASE("a failed map reports the blocks evicted before it, and puts back the 
     }
     {
         auto failing = fail_map_after(0);
-        slab_allocator::allocation_error error = require_driver_error(slabs, 2 * slab, CUDA_ERROR_OUT_OF_MEMORY);
-        REQUIRE((runs(error.evicted_blocks) == block_runs{quarters_of(start, slab)}));
+        std::vector<ptr_range_type> evicted = require_driver_error(slabs, 2 * slab, CUDA_ERROR_OUT_OF_MEMORY);
+        REQUIRE((runs(evicted) == block_runs{quarters_of(start, slab)}));
     }
-    slab_allocator::allocation_result result = slabs.allocate(2 * slab);
-    REQUIRE(result.has_value());
-    REQUIRE(result->ptr == slabs.pool_ptr(1));
-    REQUIRE((runs(result->evicted_blocks) == block_runs{quarters_of(start + slab, slab)}));
-    fill(result->ptr, 2 * slab, 12);
+    recorded_allocation result = allocate_recorded(slabs, 2 * slab);
+    REQUIRE(result.block.has_value());
+    REQUIRE(*result.block == slabs.pool_ptr(1));
+    REQUIRE((runs(result.evicted_blocks) == block_runs{quarters_of(start + slab, slab), {*result.block}}));
+    fill(*result.block, 2 * slab, 12);
 }
