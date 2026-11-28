@@ -16,7 +16,7 @@
 #include <ranges>
 #include <vector>
 
-#include "pulsarlm/core/free_list.hpp"
+#include "free_list.hpp"
 
 namespace pulsarlm::core {
 

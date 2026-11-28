@@ -1,13 +1,13 @@
-#include "pulsarlm/core/free_list.hpp"
+#include "../../src/core/free_list.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
 #include <vector>
 
-namespace {
+namespace pulsarlm::core::testing {
 
-using pulsarlm::core::free_list;
+namespace {
 
 std::vector<std::uint32_t> drain(free_list& list) {
     std::vector<std::uint32_t> indices;
@@ -145,3 +145,5 @@ TEST_CASE("capacity is the bound given at construction and by grow") {
     REQUIRE(list.capacity() == 7);
     REQUIRE(list.size() == 1);
 }
+
+}  // namespace pulsarlm::core::testing

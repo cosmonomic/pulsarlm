@@ -1,6 +1,6 @@
-#include "pulsarlm/core/slab_allocator.hpp"
+#include "../../src/core/slab_allocator.hpp"
 
-#include "pulsarlm/core/testing/cuda_fixtures.hpp"
+#include "core/cuda_fixtures.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>
@@ -13,10 +13,10 @@
 #include <set>
 #include <vector>
 
+namespace pulsarlm::core::testing {
+
 namespace {
 
-using namespace pulsarlm::core::testing;
-using pulsarlm::core::slab_allocator;
 using ptr_type = slab_allocator::ptr_type;
 using ptr_range_type = slab_allocator::ptr_range_type;
 
@@ -986,3 +986,5 @@ TEST_CASE("a failed map reports the blocks evicted before it, and puts back the 
     REQUIRE((runs(result.evicted_blocks) == block_runs{quarters_of(start + slab, slab), {*result.block}}));
     fill(*result.block, 2 * slab, 12);
 }
+
+}  // namespace pulsarlm::core::testing
