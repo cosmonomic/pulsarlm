@@ -113,10 +113,21 @@ bool slab_allocator::slab_handle::mapped() const {
     return is_mapped;
 }
 
-slab_allocator::size_class::size_class(std::size_t block_bytes) :
+namespace {
+
+std::vector<std::uint32_t> every_position(std::uint32_t positions) {
+    std::vector<std::uint32_t> all(positions);
+    for (std::uint32_t position = 0; position < positions; position++) {
+        all[position] = position;
+    }
+    return all;
+}
+
+}  // namespace
+
+slab_allocator::size_class::size_class(std::size_t block_bytes, std::uint32_t positions) :
     free_blocks(0),
-    empty_slabs(),
-    extent(0),
+    empty_slabs(std::greater<>(), every_position(positions)),
     bytes_per_block(block_bytes) {}
 
 std::size_t slab_allocator::size_class::block_bytes() const {
@@ -146,7 +157,9 @@ slab_allocator::slab_allocator(
         assert(block_bytes > 0);
         assert(std::ranges::count(size_classes, block_bytes) == 1);
         assert(((ptr_type{1} << pool_shift) / block_bytes) <= std::numeric_limits<std::uint32_t>::max());
-        this->size_classes.emplace_back(block_bytes);
+        this->size_classes.emplace_back(
+            block_bytes, static_cast<std::uint32_t>(std::size_t{1} << (pool_shift - slab_shift))
+        );
     }
     c10::cuda::CUDAGuard guard(device.index());
     try {
@@ -225,7 +238,10 @@ void slab_allocator::unpin_block(std::size_t pool_id, std::uint32_t block_id) {
 
 std::optional<std::uint32_t> slab_allocator::find_target_block(std::size_t pool_id) const {
     const size_class& pool = size_classes[pool_id];
-    const std::size_t position = pool.empty_slabs.empty() ? pool.extent : pool.empty_slabs.top();
+    if (pool.empty_slabs.empty()) {
+        return std::nullopt;
+    }
+    const std::size_t position = pool.empty_slabs.top();
     const std::size_t block_id = (position << slab_shift) / pool.block_bytes();
     if ((block_id + 1) * pool.block_bytes() > (std::size_t{1} << pool_shift)) {
         return std::nullopt;
@@ -239,7 +255,7 @@ CUresult slab_allocator::evict_slab(std::size_t slab_id, std::vector<ptr_range_t
     const std::size_t position = slab_id % positions;
     size_class& pool = size_classes[pool_id];
     const std::size_t block_bytes = pool.block_bytes();
-    const std::size_t capacity = ((pool.extent << slab_shift) + block_bytes - 1) / block_bytes;
+    const std::size_t capacity = pool.free_blocks.capacity();
     const std::size_t first_block_id = (position << slab_shift) / block_bytes;
     const std::size_t last_block_id = std::min(capacity, (((position + 1) << slab_shift) - 1) / block_bytes + 1);
     std::size_t run_start = 0;
@@ -296,112 +312,107 @@ slab_allocator::allocation_result slab_allocator::allocate(std::size_t size) {
     assert(pool_id.has_value());
     size_class& pool = size_classes[*pool_id];
     const std::size_t block_bytes = pool.block_bytes();
+    const ptr_type pool_start = pool_ptr(*pool_id);
 
     if (!pool.free_blocks.empty()) {
         const std::uint32_t block_id = pool.free_blocks.front();
         pool.free_blocks.erase(block_id);
         pin_block(*pool_id, block_id);
-        return allocation{pool_ptr(*pool_id) + static_cast<ptr_type>(block_id) * block_bytes, {}};
+        return allocation{pool_start + static_cast<ptr_type>(block_id) * block_bytes, {}};
     }
 
-    const allocation_error no_free_slab{allocation_error::cause_type::no_free_slab, CUDA_SUCCESS, {}};
     const std::optional<std::uint32_t> target = find_target_block(*pool_id);
     if (!target.has_value()) {
-        return std::unexpected(no_free_slab);
+        return std::unexpected(allocation_error{allocation_error::cause_type::no_free_slab, CUDA_SUCCESS, {}});
     }
     const std::size_t pool_first_slab_id = *pool_id << (pool_shift - slab_shift);
     const std::size_t start = static_cast<std::size_t>(*target) * block_bytes;
     const std::size_t first_slab_id = pool_first_slab_id + (start >> slab_shift);
     const std::size_t last_slab_id = pool_first_slab_id + ((start + block_bytes - 1) >> slab_shift);
 
-    std::vector<std::size_t> missing_slab_ids;
-    for (std::size_t slab_id = first_slab_id; slab_id <= last_slab_id; slab_id++) {
-        if (!slab_handles[slab_id].mapped()) {
-            missing_slab_ids.push_back(slab_id);
-        }
-    }
-
-    std::vector<std::size_t> source_slab_ids(missing_slab_ids.size());
     std::size_t sources_needed = 0;
-    for (std::size_t i = 0; i < missing_slab_ids.size(); i++) {
-        if (slab_handles[missing_slab_ids[i]].handle_opt.has_value()) {
-            source_slab_ids[i] = missing_slab_ids[i];
-        } else {
+    for (std::size_t slab_id = first_slab_id; slab_id <= last_slab_id; slab_id++) {
+        if (!slab_handles[slab_id].handle_opt.has_value()) {
             sources_needed++;
         }
     }
-    std::vector<std::uint32_t> taken;
-    std::vector<std::uint32_t> skipped;
-    auto in_target = [&](std::size_t slab_id) { return slab_id >= first_slab_id && slab_id <= last_slab_id; };
-    while (taken.size() < sources_needed && !free_slabs.empty()) {
+    // Slabs taken off free_slabs in order; those inside the target go back at the front afterwards.
+    std::vector<std::uint32_t> popped;
+    std::size_t sources_found = 0;
+    while (sources_found < sources_needed && !free_slabs.empty()) {
         const std::uint32_t slab_id = free_slabs.front();
         free_slabs.erase(slab_id);
-        if (in_target(slab_id)) {
-            skipped.push_back(slab_id);
-        } else {
-            taken.push_back(slab_id);
+        popped.push_back(slab_id);
+        if (slab_id < first_slab_id || slab_id > last_slab_id) {
+            sources_found++;
         }
     }
-    if (taken.size() < sources_needed) {
-        for (std::size_t i = taken.size(); i > 0; i--) {
-            skipped.push_back(taken[i - 1]);
-        }
-        for (std::size_t i = skipped.size(); i > 0; i--) {
-            free_slabs.push_front(skipped[i - 1]);
-        }
-        return std::unexpected(no_free_slab);
-    }
-    for (std::size_t i = skipped.size(); i > 0; i--) {
-        free_slabs.push_front(skipped[i - 1]);
-    }
-    for (std::size_t i = 0, next = 0; i < missing_slab_ids.size(); i++) {
-        if (!slab_handles[missing_slab_ids[i]].handle_opt.has_value()) {
-            source_slab_ids[i] = taken[next++];
-        }
-    }
-
-    std::vector<ptr_range_type> evicted_blocks;
-    auto fail = [&](CUresult result) {
-        return std::unexpected(
-            allocation_error{allocation_error::cause_type::driver_error, result, std::move(evicted_blocks)}
-        );
-    };
-    for (std::size_t missing_slab_id : missing_slab_ids) {
-        const std::uint32_t position = static_cast<std::uint32_t>(missing_slab_id - pool_first_slab_id);
-        if (position < pool.extent) {
-            assert(!pool.empty_slabs.empty() && pool.empty_slabs.top() == position);
-            pool.empty_slabs.pop();
-        } else {
-            assert(position == pool.extent);
-            pool.extent = position + 1;
-            pool.free_blocks.grow(
-                static_cast<std::uint32_t>(((pool.extent << slab_shift) + block_bytes - 1) / block_bytes)
-            );
-        }
-    }
-    for (std::size_t i = 0; i < missing_slab_ids.size(); i++) {
-        const std::size_t source = source_slab_ids[i];
-        if (slab_handles[source].mapped()) {
-            CUresult result = evict_slab(source, evicted_blocks);
-            if (result != CUDA_SUCCESS) {
-                return fail(result);
+    auto restore = [&](bool sources_too) {
+        for (std::size_t i = popped.size(); i > 0; i--) {
+            const std::uint32_t slab_id = popped[i - 1];
+            if (sources_too || (slab_id >= first_slab_id && slab_id <= last_slab_id)) {
+                free_slabs.push_front(slab_id);
             }
         }
-        CUresult result = move_slab(source, missing_slab_ids[i]);
-        if (result != CUDA_SUCCESS) {
-            return fail(result);
+    };
+    if (sources_found < sources_needed) {
+        restore(true);
+        return std::unexpected(allocation_error{allocation_error::cause_type::no_free_slab, CUDA_SUCCESS, {}});
+    }
+    restore(false);
+
+    c10::cuda::CUDAGuard guard(device.index());
+    allocation result{pool_start + static_cast<ptr_type>(*target) * block_bytes, {}};
+    std::size_t next_source = 0;
+    std::size_t first_mapped_slab_id = last_slab_id;
+    std::size_t last_mapped_slab_id = first_slab_id;
+    for (std::size_t slab_id = first_slab_id; slab_id <= last_slab_id; slab_id++) {
+        if (slab_handles[slab_id].mapped()) {
+            continue;
         }
-        if (source != missing_slab_ids[i]) {
-            free_slabs.push_back(static_cast<std::uint32_t>(missing_slab_ids[i]));
+        first_mapped_slab_id = std::min(first_mapped_slab_id, slab_id);
+        last_mapped_slab_id = std::max(last_mapped_slab_id, slab_id);
+        assert(!pool.empty_slabs.empty() && pool.empty_slabs.top() == slab_id - pool_first_slab_id);
+        pool.empty_slabs.pop();
+        const std::size_t blocks_below_end =
+            (((slab_id - pool_first_slab_id + 1) << slab_shift) + block_bytes - 1) / block_bytes;
+        if (blocks_below_end > pool.free_blocks.capacity()) {
+            pool.free_blocks.grow(static_cast<std::uint32_t>(blocks_below_end));
+        }
+        std::size_t source = slab_id;
+        if (!slab_handles[slab_id].handle_opt.has_value()) {
+            while (popped[next_source] >= first_slab_id && popped[next_source] <= last_slab_id) {
+                next_source++;
+            }
+            source = popped[next_source++];
+        }
+        if (slab_handles[source].mapped()) {
+            CUresult evicted = evict_slab(source, result.evicted_blocks);
+            if (evicted != CUDA_SUCCESS) {
+                return std::unexpected(allocation_error{
+                    allocation_error::cause_type::driver_error, evicted, std::move(result.evicted_blocks)
+                });
+            }
+        }
+        CUresult mapped = move_slab(source, slab_id);
+        if (mapped != CUDA_SUCCESS) {
+            return std::unexpected(allocation_error{
+                allocation_error::cause_type::driver_error, mapped, std::move(result.evicted_blocks)
+            });
+        }
+        if (source != slab_id) {
+            free_slabs.push_back(static_cast<std::uint32_t>(slab_id));
         }
     }
 
-    const std::size_t first_new_block_id = ((missing_slab_ids.front() - pool_first_slab_id) << slab_shift) / block_bytes;
+    // Only blocks that overlap a slab mapped by this allocation can have become usable.
+    const std::size_t first_new_block_id = ((first_mapped_slab_id - pool_first_slab_id) << slab_shift) / block_bytes;
     const std::size_t last_new_block_id =
-        (((missing_slab_ids.back() - pool_first_slab_id + 1) << slab_shift) - 1) / block_bytes;
+        (((last_mapped_slab_id - pool_first_slab_id + 1) << slab_shift) - 1) / block_bytes;
     for (std::size_t block_id = last_new_block_id + 1; block_id > first_new_block_id; block_id--) {
         const std::uint32_t candidate = static_cast<std::uint32_t>(block_id - 1);
-        if (block_usable(*pool_id, candidate) && !pool.free_blocks.contains(candidate)) {
+        if (candidate < pool.free_blocks.capacity() && block_usable(*pool_id, candidate) &&
+            !pool.free_blocks.contains(candidate)) {
             pool.free_blocks.push_front(candidate);
         }
     }
@@ -409,29 +420,30 @@ slab_allocator::allocation_result slab_allocator::allocate(std::size_t size) {
     pool.free_blocks.erase(*target);
     pin_block(*pool_id, *target);
 
-    std::ranges::sort(evicted_blocks, {}, [](const ptr_range_type& range) { return range.front(); });
-    std::vector<ptr_range_type> runs;
-    for (const ptr_range_type& range : evicted_blocks) {
-        const std::size_t step = size_classes[block_pool_id(range.front())].block_bytes();
-        if (!runs.empty()) {
-            const ptr_range_type& last = runs.back();
-            if (block_pool_id(last.front()) == block_pool_id(range.front()) &&
-                last.front() + last.size() * step == range.front()) {
-                runs.back() = ptr_range(last.front(), step, last.size() + range.size());
+    std::vector<ptr_range_type>& runs = result.evicted_blocks;
+    std::ranges::sort(runs, {}, [](const ptr_range_type& range) { return range.front(); });
+    std::size_t merged = 0;
+    for (std::size_t i = 0; i < runs.size(); i++) {
+        const std::size_t step = size_classes[block_pool_id(runs[i].front())].block_bytes();
+        if (merged > 0) {
+            const ptr_range_type& last = runs[merged - 1];
+            if (block_pool_id(last.front()) == block_pool_id(runs[i].front()) &&
+                last.front() + last.size() * step == runs[i].front()) {
+                runs[merged - 1] = ptr_range(last.front(), step, last.size() + runs[i].size());
                 continue;
             }
         }
-        runs.push_back(range);
+        runs[merged++] = runs[i];
     }
-    return allocation{pool_ptr(*pool_id) + static_cast<ptr_type>(*target) * block_bytes, std::move(runs)};
+    runs.resize(merged, ptr_range(0, 1, 0));
+    return result;
 }
 
 bool slab_allocator::reclaim(ptr_type block_address) {
     const std::size_t pool_id = block_pool_id(block_address);
     size_class& pool = size_classes[pool_id];
     const std::size_t block_id = (block_address - pool_ptr(pool_id)) / pool.block_bytes();
-    const std::size_t capacity = ((pool.extent << slab_shift) + pool.block_bytes() - 1) / pool.block_bytes();
-    if (block_id >= capacity || !pool.free_blocks.contains(static_cast<std::uint32_t>(block_id))) {
+    if (block_id >= pool.free_blocks.capacity() || !pool.free_blocks.contains(static_cast<std::uint32_t>(block_id))) {
         return false;
     }
     pool.free_blocks.erase(static_cast<std::uint32_t>(block_id));

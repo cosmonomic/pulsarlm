@@ -189,20 +189,18 @@ class slab_allocator {
       public:
         /*!
          * @brief The pool's free blocks, least recently freed first, indexed by block id within the pool; its
-         * capacity covers every block that starts below extent.
+         * capacity covers every block that starts below the end of the highest slab position mapped so far.
          */
         free_list free_blocks;
         /*!
-         * @brief The slab positions below extent with no slab mapped, lowest first.
+         * @brief The slab positions of the pool's window with no slab mapped, lowest first.
          */
         std::priority_queue<std::uint32_t, std::vector<std::uint32_t>, std::greater<>> empty_slabs;
-        /*!
-         * @brief The number of slab positions from the start of the pool's window up to one past the highest
-         * position mapped so far; it never shrinks.
-         */
-        std::size_t extent;
 
-        explicit size_class(std::size_t block_bytes);
+        /*!
+         * @brief Starts with every one of the window's positions empty.
+         */
+        size_class(std::size_t block_bytes, std::uint32_t positions);
 
         std::size_t block_bytes() const;
 
