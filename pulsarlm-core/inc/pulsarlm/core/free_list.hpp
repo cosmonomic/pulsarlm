@@ -16,6 +16,7 @@ class free_list {
 
     bool empty() const;
     std::size_t size() const;
+    std::uint32_t capacity() const;
     /*!
      * @return The index at the front; the list must not be empty.
      */

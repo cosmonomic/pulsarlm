@@ -15,6 +15,10 @@ std::size_t free_list::size() const {
     return count;
 }
 
+std::uint32_t free_list::capacity() const {
+    return static_cast<std::uint32_t>(next.size());
+}
+
 std::uint32_t free_list::front() const {
     assert(!empty());
     return first;

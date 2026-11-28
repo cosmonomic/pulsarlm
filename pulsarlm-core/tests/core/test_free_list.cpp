@@ -135,3 +135,13 @@ TEST_CASE("contains reports the indices in the list, through pushes, erases and 
     list.push_back(3);
     REQUIRE(list.contains(3));
 }
+
+TEST_CASE("capacity is the bound given at construction and by grow") {
+    free_list list(3);
+    REQUIRE(list.capacity() == 3);
+    list.push_back(2);
+    REQUIRE(list.capacity() == 3);
+    list.grow(7);
+    REQUIRE(list.capacity() == 7);
+    REQUIRE(list.size() == 1);
+}
