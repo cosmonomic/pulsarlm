@@ -38,8 +38,10 @@ class block_cache {
      * @param device The GPU whose memory contains the blocks.
      * @param layout The block layout of this GPU, which gives the size of the blocks of each cache layer.
      * @param capacity_bytes The largest amount of device memory that all the blocks together can take.
+     * @pre layout.size_class_bytes is not empty and contains no size twice.
      * @pre Every entry of layout.size_class_bytes is one of the size classes that slab_allocator accepts.
      * @pre Every entry of layout.size_class_bytes is at most capacity_bytes.
+     * @pre capacity_bytes is at least the size of one slab, the recommended VMM granularity of device.
      * @throws std::runtime_error When the driver cannot reserve the memory.
      */
     block_cache(at::Device device, const block_layout& layout, std::size_t capacity_bytes);

@@ -223,4 +223,15 @@ TEST_CASE("pack_blocks and unpack_blocks with no blocks copy nothing") {
     REQUIRE(at::equal(memory.bytes(0, 1024), constant_bytes(1024, 3)));
 }
 
+TEST_CASE("unpack_blocks rejects data that does not start at a multiple of 16 bytes") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    block_memory memory(1024, 0);
+    const std::vector<block_type> blocks{{0, 16}};
+    const auto [ptrs, offsets] = device_tensors(memory, blocks);
+    const at::Tensor buffer = at::zeros({64}, at::device(device).dtype(at::kByte));
+    REQUIRE_THROWS(cuda::unpack_blocks(buffer.narrow(0, 8, 16), ptrs, offsets));
+}
+
 }  // namespace pulsarlm::ops::testing

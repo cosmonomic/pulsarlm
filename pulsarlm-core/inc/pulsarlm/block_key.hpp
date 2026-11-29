@@ -24,7 +24,14 @@ struct block_key {
 };
 
 struct block_key_hash {
-    std::size_t operator()(const block_key& key) const noexcept;
+    /*!
+     * @brief The low half of the digest is already uniformly distributed, so the hash only mixes the cache layer and
+     * the KV head into it.
+     */
+    std::size_t operator()(const block_key& key) const noexcept {
+        const std::uint64_t layer_and_head = (std::uint64_t{key.cache_layer} << 16) | key.kv_head;
+        return static_cast<std::size_t>(key.page_digest.lo ^ (layer_and_head * 0x9e3779b97f4a7c15));
+    }
 };
 
 }  // namespace pulsarlm
