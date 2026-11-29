@@ -128,6 +128,7 @@ std::vector<std::uint32_t> every_position(std::uint32_t positions) {
 slab_allocator::size_class::size_class(std::size_t block_bytes, std::uint32_t positions) :
     free_blocks(0),
     empty_slabs(std::greater<>(), every_position(positions)),
+    mapped_slabs(0),
     bytes_per_block(block_bytes) {}
 
 std::size_t slab_allocator::size_class::block_bytes() const {
@@ -191,6 +192,14 @@ slab_allocator::~slab_allocator() {
     driver().cuMemAddressFree_(
         static_cast<CUdeviceptr>(this->base_ptr), this->size_classes.size() << this->pool_shift
     );
+}
+
+slab_allocator::statistics_type slab_allocator::statistics() const {
+    statistics_type statistics{this->slab_capacity, this->free_slabs.size(), {}};
+    for (const size_class& pool : this->size_classes) {
+        statistics.pools.push_back(pool_statistics_type{pool.block_bytes(), pool.mapped_slabs, pool.free_blocks.size()});
+    }
+    return statistics;
 }
 
 slab_allocator::ptr_type slab_allocator::pool_ptr(std::size_t size_class_id) const {
@@ -318,7 +327,9 @@ CUresult slab_allocator::unmap_slab(std::size_t slab_id) {
         static_cast<CUdeviceptr>(this->base_ptr + (slab_id << this->slab_shift)), std::size_t{1} << this->slab_shift
     );
     this->slab_handles[slab_id].is_mapped = false;
-    this->size_classes[slab_id / positions].empty_slabs.push(static_cast<std::uint32_t>(slab_id % positions));
+    size_class& pool = this->size_classes[slab_id / positions];
+    pool.mapped_slabs--;
+    pool.empty_slabs.push(static_cast<std::uint32_t>(slab_id % positions));
     return result;
 }
 
@@ -332,6 +343,7 @@ CUresult slab_allocator::map_slab(std::size_t slab_id) {
         return result;
     }
     slab.is_mapped = true;
+    this->size_classes[slab_id >> (this->pool_shift - this->slab_shift)].mapped_slabs++;
     CUmemAccessDesc access{};
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = this->device.index();
@@ -417,6 +429,7 @@ CUresult slab_allocator::swap_slab_into_pool(const slab_swap_type& swap, std::ve
         );
         if (unmapped == CUDA_SUCCESS) {
             this->slab_handles[slab_id].is_mapped = false;
+            pool.mapped_slabs--;
         } else {
             slab_usable = false;
         }

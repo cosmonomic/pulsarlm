@@ -357,4 +357,78 @@ TEST_CASE("acquire adds a reference that a second release removes") {
     REQUIRE(allocate(cache, 0) == block);
 }
 
+TEST_CASE("statistics count allocations, hits, reclaims, misses and insert conflicts by cache layer") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> layer_block_bytes{slab / 4, slab / 2};
+    block_cache cache(device, layout_of(layer_block_bytes), 2 * slab);
+
+    const block_cache::statistics_type initial = cache.statistics();
+    REQUIRE((initial.allocations == std::vector<std::uint64_t>{0, 0}));
+    REQUIRE(initial.referenced_blocks == 0);
+    REQUIRE(initial.keyed_blocks == 0);
+    REQUIRE(initial.allocator.pools.size() == 2);
+
+    const ptr_type quarter = allocate(cache, 0);
+    REQUIRE(cache.insert(key(1, 0), quarter));
+    REQUIRE(cache.find(key(1, 0)) == quarter);
+    REQUIRE_FALSE(cache.find(key(9, 1)).has_value());
+    cache.release(quarter);
+    cache.release(quarter);
+    const block_cache::statistics_type released = cache.statistics();
+    REQUIRE(released.referenced_blocks == 0);
+    REQUIRE(released.keyed_blocks == 1);
+
+    REQUIRE(cache.find(key(1, 0)) == quarter);
+    const ptr_type first_half = allocate(cache, 1);
+    const ptr_type second_half = allocate(cache, 1);
+    REQUIRE(cache.insert(key(2, 1), first_half));
+    REQUIRE_FALSE(cache.insert(key(2, 1), second_half));
+
+    const block_cache::statistics_type statistics = cache.statistics();
+    REQUIRE((statistics.allocations == std::vector<std::uint64_t>{1, 2}));
+    REQUIRE((statistics.failed_allocations == std::vector<std::uint64_t>{0, 0}));
+    REQUIRE((statistics.cache_hits == std::vector<std::uint64_t>{2, 0}));
+    REQUIRE((statistics.cache_reclaims == std::vector<std::uint64_t>{1, 0}));
+    REQUIRE((statistics.cache_misses == std::vector<std::uint64_t>{0, 1}));
+    REQUIRE((statistics.insert_conflicts == std::vector<std::uint64_t>{0, 1}));
+    REQUIRE(statistics.referenced_blocks == 3);
+    REQUIRE(statistics.keyed_blocks == 2);
+}
+
+TEST_CASE("statistics count evicted keys by cache layer, evicted blocks, failed allocations and driver errors") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> layer_block_bytes{slab / 2, slab};
+    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const ptr_type first = allocate(cache, 0);
+    const ptr_type second = allocate(cache, 0);
+    cache.insert(key(1, 0), first);
+    cache.insert(key(2, 0), second);
+    cache.release(first);
+    cache.release(second);
+    const ptr_type whole = allocate(cache, 1);
+    require_no_free_slab(cache, 1);
+    cache.release(whole);
+    {
+        auto failing = fail_map_after(0);
+        block_cache::allocation_result block = cache.allocate(0);
+        REQUIRE_FALSE(block.has_value());
+        REQUIRE(block.error().cause == block_cache::allocation_error::cause_type::driver_error);
+    }
+
+    const block_cache::statistics_type statistics = cache.statistics();
+    REQUIRE((statistics.allocations == std::vector<std::uint64_t>{2, 1}));
+    REQUIRE((statistics.failed_allocations == std::vector<std::uint64_t>{0, 1}));
+    REQUIRE((statistics.evicted_keys == std::vector<std::uint64_t>{2, 0}));
+    REQUIRE(statistics.driver_errors == 1);
+    REQUIRE(statistics.evicted_blocks == 6);
+    REQUIRE(statistics.referenced_blocks == 0);
+    REQUIRE(statistics.keyed_blocks == 0);
+}
+
 }  // namespace pulsarlm::core::testing

@@ -135,6 +135,39 @@ class slab_allocator {
      */
     ptr_type pool_ptr(std::size_t size_class_id) const;
 
+    struct pool_statistics_type {
+        std::size_t block_bytes;
+        /*!
+         * @brief The number of slabs that are mapped in the pool now.
+         */
+        std::size_t mapped_slabs;
+        /*!
+         * @brief The number of freed blocks on the free list of the pool now.
+         */
+        std::size_t free_blocks;
+    };
+
+    struct statistics_type {
+        /*!
+         * @brief The number of slabs that exist in all pools together.
+         */
+        std::size_t slab_capacity;
+        /*!
+         * @brief The number of slabs that contain no allocated block now, in any pool, mapped or not.
+         */
+        std::size_t free_slabs;
+        /*!
+         * @brief One entry for each size class, by size class id.
+         */
+        std::vector<pool_statistics_type> pools;
+    };
+
+    /*!
+     * @return The current numbers of slabs and blocks. The call takes time in proportion to the number of size
+     * classes.
+     */
+    statistics_type statistics() const;
+
   private:
     /*!
      * @brief The owner of the physical memory of one slab.
@@ -201,6 +234,10 @@ class slab_allocator {
          * @brief The slab positions in the pool where no slab is mapped, with the lowest position first.
          */
         std::priority_queue<std::uint32_t, std::vector<std::uint32_t>, std::greater<>> empty_slabs;
+        /*!
+         * @brief The number of slabs that are mapped in the pool.
+         */
+        std::size_t mapped_slabs;
 
         /*!
          * @brief Creates the state of a pool in which no slab is mapped at any of the positions.

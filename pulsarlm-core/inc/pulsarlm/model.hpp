@@ -53,7 +53,7 @@ struct layer_cache_descriptor {
     /*!
      * @brief Only for a recurrent layer. A recurrent layer stores no other tensor.
      */
-    std::optional<tensor_descriptor> state;  // [state sizes...]
+    std::optional<tensor_descriptor> states;  // [state sizes...]
     /*!
      * @brief When the window is set, each input token attends only to the last window KVs.
      */

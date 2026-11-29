@@ -987,4 +987,58 @@ TEST_CASE("a failed map reports the blocks evicted before it, and puts back the 
     fill(*result.block, 2 * slab, 12);
 }
 
+TEST_CASE("statistics count the slabs and blocks of each pool as allocations take and free them") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> size_classes{slab / 4, slab};
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
+
+    slab_allocator::statistics_type initial = slabs.statistics();
+    REQUIRE(initial.slab_capacity == 2);
+    REQUIRE(initial.free_slabs == 2);
+    REQUIRE(initial.pools.size() == 2);
+    REQUIRE(initial.pools[0].block_bytes == slab / 4);
+    REQUIRE(initial.pools[0].mapped_slabs == 0);
+    REQUIRE(initial.pools[0].free_blocks == 0);
+    REQUIRE(initial.pools[1].block_bytes == slab);
+
+    const ptr_type quarter = allocate(slabs, slab / 4);
+    slab_allocator::statistics_type after_quarter = slabs.statistics();
+    REQUIRE(after_quarter.free_slabs == 1);
+    REQUIRE(after_quarter.pools[0].mapped_slabs == 1);
+    REQUIRE(after_quarter.pools[0].free_blocks == 3);
+
+    slabs.free(quarter);
+    slab_allocator::statistics_type after_free = slabs.statistics();
+    REQUIRE(after_free.free_slabs == 2);
+    REQUIRE(after_free.pools[0].free_blocks == 4);
+
+    allocate(slabs, slab);
+    allocate(slabs, slab);
+    slab_allocator::statistics_type after_wholes = slabs.statistics();
+    REQUIRE(after_wholes.free_slabs == 0);
+    REQUIRE(after_wholes.pools[0].mapped_slabs == 0);
+    REQUIRE(after_wholes.pools[0].free_blocks == 0);
+    REQUIRE(after_wholes.pools[1].mapped_slabs == 2);
+    REQUIRE(after_wholes.pools[1].free_blocks == 0);
+}
+
+TEST_CASE("statistics count no mapped slab after a map that fails at the access grant") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> size_classes{slab};
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
+    {
+        auto failing = fail_set_access();
+        require_driver_error(slabs, slab, CUDA_ERROR_INVALID_VALUE);
+    }
+    slab_allocator::statistics_type statistics = slabs.statistics();
+    REQUIRE(statistics.pools[0].mapped_slabs == 0);
+    REQUIRE(statistics.free_slabs == 1);
+}
+
 }  // namespace pulsarlm::core::testing
