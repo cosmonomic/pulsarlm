@@ -95,10 +95,11 @@ class slab_allocator {
      * allocation first takes slabs that no pool uses yet, and then the least recently freed slab of any pool.
      *
      * An allocation evicts some blocks, which means that reclaim can no longer take those blocks back after the
-     * allocation. The evicted blocks are the allocated block itself, and every block that overlaps a slab that the
-     * allocation moved away from the slab's position, including the blocks that only partly overlap that slab. Before
-     * allocate returns, allocate calls this->on_eviction with the evicted blocks, also when the allocation fails. Each
-     * call receives one run of consecutive blocks of one pool, and each evicted block is in exactly one call.
+     * allocation. The evicted blocks are the allocated block itself, and every block that overlaps a mapped slab that
+     * the allocation moved away from the slab's position, including the blocks that only partly overlap that slab. An
+     * unmapped slab contains no data, so moving an unmapped slab evicts no block. Before allocate returns, allocate
+     * calls this->on_eviction with the evicted blocks, also when the allocation fails. Each call receives one run of
+     * consecutive blocks of one pool, and each evicted block is in exactly one call.
      *
      * @pre size is at most the largest size class.
      * @return The allocated block, or an allocation_error when no slab is free or when a driver call fails.
@@ -345,8 +346,9 @@ class slab_allocator {
      */
     std::optional<std::vector<slab_swap_type>> plan_slab_swaps(std::size_t pool_id, std::uint32_t target) const;
     /*!
-     * @brief Carries out one swap of the plan: evicts the blocks at the position of the source slab, unmaps the
-     * source slab, swaps the source slab into the empty position, and maps the slab there.
+     * @brief Carries out one swap of the plan. When the source slab is mapped, swap_slab_into_pool evicts the blocks
+     * at the position of the source slab and unmaps the source slab. Then swap_slab_into_pool swaps the source slab
+     * into the empty position and maps the slab there.
      *
      * When a driver call fails, swap_slab_into_pool undoes this swap only. The position becomes empty again, and the
      * slab goes back to the front of this->free_slabs when the slab is still usable.

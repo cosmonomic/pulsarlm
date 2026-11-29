@@ -298,7 +298,7 @@ TEST_CASE("a slab taken from another pool evicts every block of that slab, and t
     REQUIRE((runs(result.evicted_blocks) == block_runs{quarters_of(slabs.pool_ptr(0), slab), {*result.block}}));
 }
 
-TEST_CASE("a slab that was never mapped evicts the blocks of the position it leaves, as a mapped slab does") {
+TEST_CASE("taking a slab that was never mapped evicts no block of the position the slab leaves") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -308,7 +308,7 @@ TEST_CASE("a slab that was never mapped evicts the blocks of the position it lea
     recorded_allocation result = allocate_recorded(slabs, slab);
     REQUIRE(result.block.has_value());
     REQUIRE(*result.block == slabs.pool_ptr(1));
-    REQUIRE((runs(result.evicted_blocks) == block_runs{quarters_of(slabs.pool_ptr(0), slab), {*result.block}}));
+    REQUIRE((runs(result.evicted_blocks) == block_runs{{*result.block}}));
 }
 
 TEST_CASE("eviction removes the blocks from their old pool") {

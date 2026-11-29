@@ -402,8 +402,8 @@ CUresult slab_allocator::swap_slab_into_pool(const slab_swap_type& swap, std::ve
 
     if (source_slab_id != slab_id) {
         this->free_slabs.erase(static_cast<std::uint32_t>(source_slab_id));
-        this->evict_blocks(source_slab_id, evicted_blocks);
         if (this->slab_handles[source_slab_id].mapped()) {
+            this->evict_blocks(source_slab_id, evicted_blocks);
             const CUresult unmapped = this->unmap_slab(source_slab_id);
             if (unmapped != CUDA_SUCCESS) {
                 pool.empty_slabs.push(static_cast<std::uint32_t>(position));
