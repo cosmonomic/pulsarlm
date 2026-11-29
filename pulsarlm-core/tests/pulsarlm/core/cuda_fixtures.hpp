@@ -21,9 +21,9 @@ inline std::size_t slab_bytes() {
     properties.location.id = device.index();
     std::size_t granularity = 0;
     REQUIRE(
-        c10::cuda::DriverAPI::get()->cuMemGetAllocationGranularity_(
-            &granularity, &properties, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
-        ) == CUDA_SUCCESS
+        c10::cuda::DriverAPI::get()
+            ->cuMemGetAllocationGranularity_(&granularity, &properties, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) ==
+        CUDA_SUCCESS
     );
     return granularity;
 }
@@ -37,18 +37,19 @@ inline std::size_t free_device_bytes() {
 
 inline void fill(std::uintptr_t ptr, std::size_t bytes, std::int64_t value) {
     at::Tensor tensor = at::from_blob(
-        reinterpret_cast<void*>(ptr), {static_cast<std::int64_t>(bytes)}, at::device(device).dtype(at::kByte)
+        reinterpret_cast<void*>(ptr),
+        {static_cast<std::int64_t>(bytes)},
+        at::device(device).dtype(at::kByte)
     );
     tensor.fill_(value);
     REQUIRE(at::all(tensor.cpu() == value).item<bool>());
 }
 
-template <typename function_type>
-class replaced_driver_function {
+template <typename function_type> class replaced_driver_function {
   public:
-    replaced_driver_function(function_type& replaced_slot, function_type replacement) :
-        slot(replaced_slot),
-        original(replaced_slot) {
+    replaced_driver_function(function_type& replaced_slot, function_type replacement)
+    : slot(replaced_slot),
+      original(replaced_slot) {
         this->slot = replacement;
     }
     replaced_driver_function(const replaced_driver_function&) = delete;
@@ -101,7 +102,8 @@ inline replaced_driver_function<map_function> fail_map_after(std::size_t success
  */
 inline replaced_driver_function<set_access_function> fail_set_access() {
     return replaced_driver_function<set_access_function>(
-        c10::cuda::DriverAPI::get()->cuMemSetAccess_, failing_set_access
+        c10::cuda::DriverAPI::get()->cuMemSetAccess_,
+        failing_set_access
     );
 }
 

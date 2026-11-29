@@ -24,7 +24,7 @@ const at::Device device(at::kCUDA, 0);
 class block_memory {
   public:
     explicit block_memory(std::int64_t bytes, std::int64_t value)
-        : storage(at::full({bytes}, value, at::device(device).dtype(at::kByte))) {}
+    : storage(at::full({bytes}, value, at::device(device).dtype(at::kByte))) {}
 
     std::int64_t ptr(std::int64_t offset) const {
         return reinterpret_cast<std::int64_t>(this->storage.data_ptr<std::uint8_t>()) + offset;
@@ -88,10 +88,14 @@ TEST_CASE("pack_blocks copies the blocks one after another in block_ptrs order, 
     const at::Tensor data = cuda::pack_blocks(ptrs, offsets, total_bytes(blocks));
     REQUIRE(data.device() == device);
     REQUIRE(data.scalar_type() == at::kByte);
-    REQUIRE(at::equal(
-        data.cpu(),
-        at::cat({constant_bytes(48, 1), constant_bytes(1024, 2), constant_bytes(16, 3), constant_bytes(4096 + 16, 4)})
-    ));
+    REQUIRE(
+        at::equal(
+            data.cpu(),
+            at::cat(
+                {constant_bytes(48, 1), constant_bytes(1024, 2), constant_bytes(16, 3), constant_bytes(4096 + 16, 4)}
+            )
+        )
+    );
 }
 
 TEST_CASE("unpack_blocks then pack_blocks returns the data, for blocks from 16 bytes to more than a megabyte") {
@@ -99,9 +103,8 @@ TEST_CASE("unpack_blocks then pack_blocks returns the data, for blocks from 16 b
         SKIP("no CUDA device");
     }
     block_memory memory(4 << 20, 0);
-    const std::vector<block_type> blocks{
-        {0, 16}, {1024, 160}, {2048, 224}, {1 << 20, (1 << 20) + 256}, {512, 32}, {16, 48}, {3008, 16}
-    };
+    const std::vector<block_type>
+        blocks{{0, 16}, {1024, 160}, {2048, 224}, {1 << 20, (1 << 20) + 256}, {512, 32}, {16, 48}, {3008, 16}};
     const auto [ptrs, offsets] = device_tensors(memory, blocks);
     const at::Tensor data = at::randint(256, {total_bytes(blocks)}, at::device(device).dtype(at::kByte));
     cuda::unpack_blocks(data, ptrs, offsets);

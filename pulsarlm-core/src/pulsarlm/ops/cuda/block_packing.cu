@@ -70,7 +70,9 @@ void check_blocks(const char* op, const at::Tensor& block_ptrs, const at::Tensor
         ": data_offsets must be a contiguous CUDA int64 [blocks + 1] tensor"
     );
     TORCH_CHECK(
-        block_ptrs.size(0) <= std::numeric_limits<int>::max(), op, ": the number of blocks must fit a 32-bit grid"
+        block_ptrs.size(0) <= std::numeric_limits<int>::max(),
+        op,
+        ": the number of blocks must fit a 32-bit grid"
     );
     check_on_current_device(op, {block_ptrs, data_offsets});
 }

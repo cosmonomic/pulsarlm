@@ -454,7 +454,9 @@ TEST_CASE("reclaiming a free straddling block pins both slabs it covers") {
     require_no_free_slab(slabs, slab);
 }
 
-TEST_CASE("a slab taken from another pool evicts every block that overlaps it, including the block that straddles into it") {
+TEST_CASE(
+    "a slab taken from another pool evicts every block that overlaps it, including the block that straddles into it"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }

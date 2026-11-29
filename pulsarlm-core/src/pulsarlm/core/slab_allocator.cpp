@@ -67,22 +67,25 @@ std::size_t slab_id_count(std::size_t pool_count, std::size_t slab_shift, std::s
 
 }  // namespace
 
-slab_allocator::slab_handle::slab_handle() : pin_count(0), handle_opt(), is_mapped(false) {}
+slab_allocator::slab_handle::slab_handle()
+: pin_count(0),
+  handle_opt(),
+  is_mapped(false) {}
 
-slab_allocator::slab_handle::slab_handle(std::size_t bytes, at::Device device) :
-    pin_count(0),
-    handle_opt(),
-    is_mapped(false) {
+slab_allocator::slab_handle::slab_handle(std::size_t bytes, at::Device device)
+: pin_count(0),
+  handle_opt(),
+  is_mapped(false) {
     CUmemAllocationProp properties = allocation_properties(device);
     CUmemGenericAllocationHandle handle = 0;
     check(driver().cuMemCreate_(&handle, bytes, &properties, 0), "cuMemCreate");
     this->handle_opt = handle;
 }
 
-slab_allocator::slab_handle::slab_handle(slab_handle&& other) noexcept :
-    pin_count(std::exchange(other.pin_count, 0)),
-    handle_opt(std::exchange(other.handle_opt, std::nullopt)),
-    is_mapped(std::exchange(other.is_mapped, false)) {}
+slab_allocator::slab_handle::slab_handle(slab_handle&& other) noexcept
+: pin_count(std::exchange(other.pin_count, 0)),
+  handle_opt(std::exchange(other.handle_opt, std::nullopt)),
+  is_mapped(std::exchange(other.is_mapped, false)) {}
 
 slab_allocator::slab_handle& slab_allocator::slab_handle::operator=(slab_handle&& other) noexcept {
     if (this != &other) {
@@ -125,11 +128,11 @@ std::vector<std::uint32_t> every_position(std::uint32_t positions) {
 
 }  // namespace
 
-slab_allocator::size_class::size_class(std::size_t block_bytes, std::uint32_t positions) :
-    free_blocks(0),
-    empty_slabs(std::greater<>(), every_position(positions)),
-    mapped_slabs(0),
-    bytes_per_block(block_bytes) {}
+slab_allocator::size_class::size_class(std::size_t block_bytes, std::uint32_t positions)
+: free_blocks(0),
+  empty_slabs(std::greater<>(), every_position(positions)),
+  mapped_slabs(0),
+  bytes_per_block(block_bytes) {}
 
 std::size_t slab_allocator::size_class::block_bytes() const {
     return this->bytes_per_block;
@@ -140,20 +143,22 @@ slab_allocator::slab_allocator(
     std::span<const std::size_t> size_classes,
     std::size_t capacity_bytes,
     std::move_only_function<void(ptr_range_type)> on_eviction
-) :
-    device(device),
-    on_eviction(std::move(on_eviction)),
-    base_ptr(reserve(device, size_classes.size(), find_pool_shift(capacity_bytes))),
-    free_slabs(static_cast<std::uint32_t>(
-        slab_id_count(size_classes.size(), find_slab_shift(device), find_pool_shift(capacity_bytes))
-    )),
-    slab_handles(slab_id_count(size_classes.size(), find_slab_shift(device), find_pool_shift(capacity_bytes))),
-    slab_capacity(capacity_bytes >> find_slab_shift(device)),
-    size_classes(),
-    slab_shift(find_slab_shift(device)),
-    slab_mask(~((ptr_type{1} << this->slab_shift) - 1)),
-    pool_shift(find_pool_shift(capacity_bytes)),
-    pool_mask(~((ptr_type{1} << this->pool_shift) - 1)) {
+)
+: device(device),
+  on_eviction(std::move(on_eviction)),
+  base_ptr(reserve(device, size_classes.size(), find_pool_shift(capacity_bytes))),
+  free_slabs(
+      static_cast<std::uint32_t>(
+          slab_id_count(size_classes.size(), find_slab_shift(device), find_pool_shift(capacity_bytes))
+      )
+  ),
+  slab_handles(slab_id_count(size_classes.size(), find_slab_shift(device), find_pool_shift(capacity_bytes))),
+  slab_capacity(capacity_bytes >> find_slab_shift(device)),
+  size_classes(),
+  slab_shift(find_slab_shift(device)),
+  slab_mask(~((ptr_type{1} << this->slab_shift) - 1)),
+  pool_shift(find_pool_shift(capacity_bytes)),
+  pool_mask(~((ptr_type{1} << this->pool_shift) - 1)) {
     assert(!size_classes.empty());
     assert(this->slab_capacity >= 1);
     for (std::size_t block_bytes : size_classes) {
@@ -161,7 +166,8 @@ slab_allocator::slab_allocator(
         assert(std::ranges::count(size_classes, block_bytes) == 1);
         assert(((ptr_type{1} << this->pool_shift) / block_bytes) <= std::numeric_limits<std::uint32_t>::max());
         this->size_classes.emplace_back(
-            block_bytes, static_cast<std::uint32_t>(std::size_t{1} << (this->pool_shift - this->slab_shift))
+            block_bytes,
+            static_cast<std::uint32_t>(std::size_t{1} << (this->pool_shift - this->slab_shift))
         );
     }
     c10::cuda::CUDAGuard guard(device.index());
@@ -172,7 +178,8 @@ slab_allocator::slab_allocator(
         }
     } catch (...) {
         driver().cuMemAddressFree_(
-            static_cast<CUdeviceptr>(this->base_ptr), this->size_classes.size() << this->pool_shift
+            static_cast<CUdeviceptr>(this->base_ptr),
+            this->size_classes.size() << this->pool_shift
         );
         throw;
     }
@@ -189,15 +196,15 @@ slab_allocator::~slab_allocator() {
             this->slab_handles[slab_id].is_mapped = false;
         }
     }
-    driver().cuMemAddressFree_(
-        static_cast<CUdeviceptr>(this->base_ptr), this->size_classes.size() << this->pool_shift
-    );
+    driver().cuMemAddressFree_(static_cast<CUdeviceptr>(this->base_ptr), this->size_classes.size() << this->pool_shift);
 }
 
 slab_allocator::statistics_type slab_allocator::statistics() const {
     statistics_type statistics{this->slab_capacity, this->free_slabs.size(), {}};
     for (const size_class& pool : this->size_classes) {
-        statistics.pools.push_back(pool_statistics_type{pool.block_bytes(), pool.mapped_slabs, pool.free_blocks.size()});
+        statistics.pools.push_back(
+            pool_statistics_type{pool.block_bytes(), pool.mapped_slabs, pool.free_blocks.size()}
+        );
     }
     return statistics;
 }
@@ -282,8 +289,10 @@ void slab_allocator::evict_blocks(std::size_t slab_id, std::vector<ptr_range_typ
     const std::size_t block_bytes = pool.block_bytes();
     const std::size_t window_blocks = (std::size_t{1} << this->pool_shift) / block_bytes;
     const std::size_t first_block_id = (position << this->slab_shift) / block_bytes;
-    const std::size_t end_block_id =
-        std::min(window_blocks, (((position + 1) << this->slab_shift) - 1) / block_bytes + 1);
+    const std::size_t end_block_id = std::min(
+        window_blocks,
+        (((position + 1) << this->slab_shift) - 1) / block_bytes + 1
+    );
     if (first_block_id >= end_block_id) {
         return;
     }
@@ -324,7 +333,8 @@ void slab_allocator::report_evictions(std::vector<ptr_range_type>& runs) {
 CUresult slab_allocator::unmap_slab(std::size_t slab_id) {
     const std::size_t positions = std::size_t{1} << (this->pool_shift - this->slab_shift);
     CUresult result = driver().cuMemUnmap_(
-        static_cast<CUdeviceptr>(this->base_ptr + (slab_id << this->slab_shift)), std::size_t{1} << this->slab_shift
+        static_cast<CUdeviceptr>(this->base_ptr + (slab_id << this->slab_shift)),
+        std::size_t{1} << this->slab_shift
     );
     this->slab_handles[slab_id].is_mapped = false;
     size_class& pool = this->size_classes[slab_id / positions];
@@ -395,7 +405,7 @@ CUresult slab_allocator::swap_slab_into_pool(const slab_swap_type& swap, std::ve
     assert(!pool.empty_slabs.empty() && pool.empty_slabs.top() == position);
     pool.empty_slabs.pop();
     const std::size_t blocks_below_end = (((position + 1) << this->slab_shift) + pool.block_bytes() - 1) /
-                                         pool.block_bytes();
+        pool.block_bytes();
     if (blocks_below_end > pool.free_blocks.capacity()) {
         pool.free_blocks.grow(static_cast<std::uint32_t>(blocks_below_end));
     }
@@ -449,7 +459,7 @@ void slab_allocator::add_usable_blocks(std::size_t pool_id, const slab_id_range_
     const std::size_t pool_first_slab_id = pool_id << (this->pool_shift - this->slab_shift);
     const std::size_t first_block_id = ((slab_ids.first - pool_first_slab_id) << this->slab_shift) / block_bytes;
     const std::size_t last_block_id = (((slab_ids.second - pool_first_slab_id + 1) << this->slab_shift) - 1) /
-                                      block_bytes;
+        block_bytes;
     for (std::size_t block_id = last_block_id + 1; block_id > first_block_id; block_id--) {
         const std::uint32_t candidate = static_cast<std::uint32_t>(block_id - 1);
         if (candidate < pool.free_blocks.capacity() && this->block_usable(pool_id, candidate) &&
@@ -529,8 +539,9 @@ bool slab_allocator::reclaim(ptr_type block_ptr) {
 void slab_allocator::free(ptr_type block_ptr) {
     const std::size_t pool_id = this->block_pool_id(block_ptr);
     size_class& pool = this->size_classes[pool_id];
-    const std::uint32_t block_id =
-        static_cast<std::uint32_t>((block_ptr - this->pool_ptr(pool_id)) / pool.block_bytes());
+    const std::uint32_t block_id = static_cast<std::uint32_t>(
+        (block_ptr - this->pool_ptr(pool_id)) / pool.block_bytes()
+    );
     assert(!pool.free_blocks.contains(block_id));
     pool.free_blocks.push_back(block_id);
     this->unpin_block(pool_id, block_id);

@@ -6,11 +6,13 @@ namespace pulsarlm::core {
 
 static_assert(std::forward_iterator<free_list::iterator>);
 
-free_list::iterator::iterator() : list(nullptr), index(none) {}
+free_list::iterator::iterator()
+: list(nullptr),
+  index(none) {}
 
-free_list::iterator::iterator(const free_list* iterated_list, std::uint32_t current_index) :
-    list(iterated_list),
-    index(current_index) {}
+free_list::iterator::iterator(const free_list* iterated_list, std::uint32_t current_index)
+: list(iterated_list),
+  index(current_index) {}
 
 std::uint32_t free_list::iterator::operator*() const {
     assert(this->index != none);
@@ -38,7 +40,11 @@ free_list::iterator free_list::end() const {
 }
 
 free_list::free_list(std::uint32_t capacity)
-    : previous(capacity, none), next(capacity, none), first(none), last(none), count(0) {}
+: previous(capacity, none),
+  next(capacity, none),
+  first(none),
+  last(none),
+  count(0) {}
 
 bool free_list::empty() const {
     return this->count == 0;

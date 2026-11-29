@@ -4,30 +4,30 @@
 
 namespace pulsarlm::core {
 
-block_cache::block_cache(at::Device device, const block_layout& layout, std::size_t capacity_bytes) :
-    allocator(
-        device,
-        layout.size_class_bytes,
-        capacity_bytes,
-        [this](slab_allocator::ptr_range_type evicted_blocks) { this->erase_keys(evicted_blocks); }
-    ),
-    layer_block_bytes(),
-    blocks(),
-    index(),
-    counters{
-        std::vector<std::uint64_t>(layout.layers.size(), 0),
-        std::vector<std::uint64_t>(layout.layers.size(), 0),
-        std::vector<std::uint64_t>(layout.layers.size(), 0),
-        std::vector<std::uint64_t>(layout.layers.size(), 0),
-        std::vector<std::uint64_t>(layout.layers.size(), 0),
-        std::vector<std::uint64_t>(layout.layers.size(), 0),
-        std::vector<std::uint64_t>(layout.layers.size(), 0),
-        0,
-        0,
-        0,
-        0,
-        slab_allocator::statistics_type{0, 0, {}},
-    } {
+block_cache::block_cache(at::Device device, const block_layout& layout, std::size_t capacity_bytes)
+: allocator(
+      device,
+      layout.size_class_bytes,
+      capacity_bytes,
+      [this](slab_allocator::ptr_range_type evicted_blocks) { this->erase_keys(evicted_blocks); }
+  ),
+  layer_block_bytes(),
+  blocks(),
+  index(),
+  counters{
+      std::vector<std::uint64_t>(layout.layers.size(), 0),
+      std::vector<std::uint64_t>(layout.layers.size(), 0),
+      std::vector<std::uint64_t>(layout.layers.size(), 0),
+      std::vector<std::uint64_t>(layout.layers.size(), 0),
+      std::vector<std::uint64_t>(layout.layers.size(), 0),
+      std::vector<std::uint64_t>(layout.layers.size(), 0),
+      std::vector<std::uint64_t>(layout.layers.size(), 0),
+      0,
+      0,
+      0,
+      0,
+      slab_allocator::statistics_type{0, 0, {}},
+  } {
     for (const block_offsets& layer : layout.layers) {
         this->layer_block_bytes.push_back(layout.size_class_bytes[layer.size_class]);
     }

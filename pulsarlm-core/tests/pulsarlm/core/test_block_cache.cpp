@@ -50,7 +50,9 @@ void require_no_free_slab(block_cache& cache, std::uint16_t cache_layer) {
 
 at::Tensor block_bytes(ptr_type block, std::size_t bytes) {
     return at::from_blob(
-        reinterpret_cast<void*>(block), {static_cast<std::int64_t>(bytes)}, at::device(device).dtype(at::kByte)
+        reinterpret_cast<void*>(block),
+        {static_cast<std::int64_t>(bytes)},
+        at::device(device).dtype(at::kByte)
     );
 }
 
@@ -129,8 +131,10 @@ TEST_CASE("find returns the inserted block, and nothing for a key that differs i
     REQUIRE_FALSE(cache.find(key(1, 1, 3)).has_value());
 }
 
-TEST_CASE("insert of a key already associated with another block leaves the first association, and the second block "
-          "is freed like a block with no key") {
+TEST_CASE(
+    "insert of a key already associated with another block leaves the first association, and the second block "
+    "is freed like a block with no key"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -206,8 +210,10 @@ TEST_CASE("find returns nothing once its pool hands out the released block again
     REQUIRE_FALSE(cache.find(key(1)).has_value());
 }
 
-TEST_CASE("find returns nothing for the released blocks of a slab that another layer's pool takes, and keeps the "
-          "blocks of other slabs") {
+TEST_CASE(
+    "find returns nothing for the released blocks of a slab that another layer's pool takes, and keeps the "
+    "blocks of other slabs"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -230,8 +236,10 @@ TEST_CASE("find returns nothing for the released blocks of a slab that another l
     REQUIRE(cache.find(key(3)) == third);
 }
 
-TEST_CASE("a slab leaving its pool removes the association of the block that straddles into it, and keeps the block "
-          "before it") {
+TEST_CASE(
+    "a slab leaving its pool removes the association of the block that straddles into it, and keeps the block "
+    "before it"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
