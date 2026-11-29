@@ -314,10 +314,10 @@ class slab_allocator {
      */
     slab_id_range_type block_slab_ids(std::size_t pool_id, std::uint32_t block_id) const;
     /*!
-     * @return Whether a slab is mapped at every slab position that block block_id of pool pool_id overlaps, and
-     * whether the block ends inside the pool.
+     * @return Whether block block_id of pool pool_id exists, which means that the block ends inside the pool and that
+     * a slab is mapped at every slab position that the block overlaps.
      */
-    bool block_usable(std::size_t pool_id, std::uint32_t block_id) const;
+    bool block_exists(std::size_t pool_id, std::uint32_t block_id) const;
     /*!
      * @brief Adds block block_id of pool pool_id to the pin_count of every slab that the block overlaps. A slab
      * whose pin_count was 0 leaves this->free_slabs.
@@ -358,9 +358,9 @@ class slab_allocator {
     CUresult swap_slab_into_pool(const slab_swap_type& swap, std::vector<ptr_range_type>& evicted_blocks);
     /*!
      * @brief Adds to the free list of pool pool_id every block that overlaps a slab position in slab_ids and that
-     * became usable, with the lowest block at the front.
+     * came into existence, with the lowest block at the front.
      */
-    void add_usable_blocks(std::size_t pool_id, const slab_id_range_type& slab_ids);
+    void add_new_blocks(std::size_t pool_id, const slab_id_range_type& slab_ids);
     /*!
      * @brief Removes from the free list of the pool every block that overlaps slab position slab_id. Then appends to
      * evicted_blocks the range of every block that overlaps that position and ends inside the pool.

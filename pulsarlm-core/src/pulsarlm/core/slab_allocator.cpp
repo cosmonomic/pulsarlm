@@ -235,7 +235,7 @@ slab_allocator::slab_id_range_type slab_allocator::block_slab_ids(std::size_t po
     };
 }
 
-bool slab_allocator::block_usable(std::size_t pool_id, std::uint32_t block_id) const {
+bool slab_allocator::block_exists(std::size_t pool_id, std::uint32_t block_id) const {
     const std::size_t block_bytes = this->size_classes[pool_id].block_bytes();
     if ((static_cast<std::size_t>(block_id) + 1) * block_bytes > (std::size_t{1} << this->pool_shift)) {
         return false;
@@ -453,7 +453,7 @@ CUresult slab_allocator::swap_slab_into_pool(const slab_swap_type& swap, std::ve
     return mapped;
 }
 
-void slab_allocator::add_usable_blocks(std::size_t pool_id, const slab_id_range_type& slab_ids) {
+void slab_allocator::add_new_blocks(std::size_t pool_id, const slab_id_range_type& slab_ids) {
     size_class& pool = this->size_classes[pool_id];
     const std::size_t block_bytes = pool.block_bytes();
     const std::size_t pool_first_slab_id = pool_id << (this->pool_shift - this->slab_shift);
@@ -462,7 +462,7 @@ void slab_allocator::add_usable_blocks(std::size_t pool_id, const slab_id_range_
         block_bytes;
     for (std::size_t block_id = last_block_id + 1; block_id > first_block_id; block_id--) {
         const std::uint32_t candidate = static_cast<std::uint32_t>(block_id - 1);
-        if (candidate < pool.free_blocks.capacity() && this->block_usable(pool_id, candidate) &&
+        if (candidate < pool.free_blocks.capacity() && this->block_exists(pool_id, candidate) &&
             !pool.free_blocks.contains(candidate)) {
             pool.free_blocks.push_front(candidate);
         }
@@ -508,7 +508,7 @@ slab_allocator::allocation_result slab_allocator::allocate(std::size_t size) {
         }
     }
     if (swapped_slab_ids.has_value()) {
-        this->add_usable_blocks(pool_id, *swapped_slab_ids);
+        this->add_new_blocks(pool_id, *swapped_slab_ids);
     }
     if (failure != CUDA_SUCCESS) {
         this->report_evictions(evicted_blocks);
