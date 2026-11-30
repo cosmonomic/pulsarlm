@@ -268,7 +268,7 @@ void slab_allocator::unpin_block(std::size_t pool_id, std::uint32_t block_id) {
     }
 }
 
-std::optional<std::uint32_t> slab_allocator::find_target_block(std::size_t pool_id) const {
+std::optional<slab_allocator::slab_id_range_type> slab_allocator::find_empty_slab_positions(std::size_t pool_id) const {
     const size_class& pool = this->size_classes[pool_id];
     if (pool.empty_slabs.empty()) {
         return std::nullopt;
@@ -278,7 +278,7 @@ std::optional<std::uint32_t> slab_allocator::find_target_block(std::size_t pool_
     if ((block_id + 1) * pool.block_bytes() > (std::size_t{1} << this->pool_shift)) {
         return std::nullopt;
     }
-    return static_cast<std::uint32_t>(block_id);
+    return this->block_slab_ids(pool_id, static_cast<std::uint32_t>(block_id));
 }
 
 void slab_allocator::evict_blocks(std::size_t slab_id, std::vector<ptr_range_type>& evicted_blocks) {
@@ -361,9 +361,9 @@ CUresult slab_allocator::map_slab(std::size_t slab_id) {
     return driver().cuMemSetAccess_(ptr, bytes, &access, 1);
 }
 
-std::optional<std::vector<slab_allocator::slab_swap_type>>
-slab_allocator::plan_slab_swaps(std::size_t pool_id, std::uint32_t target) const {
-    const auto [first_slab_id, last_slab_id] = this->block_slab_ids(pool_id, target);
+std::optional<std::vector<slab_allocator::slab_remap_type>>
+slab_allocator::plan_slab_remaps(const slab_id_range_type& slab_ids) const {
+    const auto [first_slab_id, last_slab_id] = slab_ids;
     std::size_t sources_needed = 0;
     for (std::size_t slab_id = first_slab_id; slab_id <= last_slab_id; slab_id++) {
         if (!this->slab_handles[slab_id].handle_opt.has_value()) {
@@ -382,23 +382,23 @@ slab_allocator::plan_slab_swaps(std::size_t pool_id, std::uint32_t target) const
     if (sources.size() < sources_needed) {
         return std::nullopt;
     }
-    std::vector<slab_swap_type> swaps;
+    std::vector<slab_remap_type> remaps;
     std::size_t next_source = 0;
     for (std::size_t slab_id = first_slab_id; slab_id <= last_slab_id; slab_id++) {
         if (this->slab_handles[slab_id].mapped()) {
             continue;
         }
         if (this->slab_handles[slab_id].handle_opt.has_value()) {
-            swaps.emplace_back(slab_id, slab_id);
+            remaps.emplace_back(slab_id, slab_id);
         } else {
-            swaps.emplace_back(slab_id, sources[next_source++]);
+            remaps.emplace_back(slab_id, sources[next_source++]);
         }
     }
-    return swaps;
+    return remaps;
 }
 
-CUresult slab_allocator::swap_slab_into_pool(const slab_swap_type& swap, std::vector<ptr_range_type>& evicted_blocks) {
-    const auto [slab_id, source_slab_id] = swap;
+CUresult slab_allocator::remap_slab(const slab_remap_type& remap, std::vector<ptr_range_type>& evicted_blocks) {
+    const auto [slab_id, source_slab_id] = remap;
     const std::size_t positions = std::size_t{1} << (this->pool_shift - this->slab_shift);
     size_class& pool = this->size_classes[slab_id / positions];
     const std::size_t position = slab_id % positions;
@@ -483,42 +483,42 @@ slab_allocator::allocation_result slab_allocator::allocate(std::size_t size) {
         return block_ptr;
     }
 
-    const std::optional<std::uint32_t> target = this->find_target_block(pool_id);
-    if (!target.has_value()) {
+    const std::optional<slab_id_range_type> slab_ids = this->find_empty_slab_positions(pool_id);
+    if (!slab_ids.has_value()) {
         return std::unexpected(allocation_error{allocation_error::cause_type::no_free_slab, CUDA_SUCCESS});
     }
-    const std::optional<std::vector<slab_swap_type>> swaps = this->plan_slab_swaps(pool_id, *target);
-    if (!swaps.has_value()) {
+    const std::optional<std::vector<slab_remap_type>> remaps = this->plan_slab_remaps(*slab_ids);
+    if (!remaps.has_value()) {
         return std::unexpected(allocation_error{allocation_error::cause_type::no_free_slab, CUDA_SUCCESS});
     }
 
     c10::cuda::CUDAGuard guard(this->device.index());
     std::vector<ptr_range_type> evicted_blocks;
-    std::optional<slab_id_range_type> swapped_slab_ids;
+    std::optional<slab_id_range_type> remapped_slab_ids;
     CUresult failure = CUDA_SUCCESS;
-    for (const slab_swap_type& swap : *swaps) {
-        failure = this->swap_slab_into_pool(swap, evicted_blocks);
+    for (const slab_remap_type& remap : *remaps) {
+        failure = this->remap_slab(remap, evicted_blocks);
         if (failure != CUDA_SUCCESS) {
             break;
         }
-        if (swapped_slab_ids.has_value()) {
-            swapped_slab_ids->second = swap.first;
+        if (remapped_slab_ids.has_value()) {
+            remapped_slab_ids->second = remap.first;
         } else {
-            swapped_slab_ids = slab_id_range_type{swap.first, swap.first};
+            remapped_slab_ids = slab_id_range_type{remap.first, remap.first};
         }
     }
-    if (swapped_slab_ids.has_value()) {
-        this->add_new_blocks(pool_id, *swapped_slab_ids);
+    if (remapped_slab_ids.has_value()) {
+        this->add_new_blocks(pool_id, *remapped_slab_ids);
     }
     if (failure != CUDA_SUCCESS) {
         this->report_evictions(evicted_blocks);
         return std::unexpected(allocation_error{allocation_error::cause_type::driver_error, failure});
     }
 
-    assert(pool.free_blocks.front() == *target);
-    pool.free_blocks.erase(*target);
-    this->pin_block(pool_id, *target);
-    const ptr_type block_ptr = this->pool_ptr(pool_id) + static_cast<ptr_type>(*target) * block_bytes;
+    const std::uint32_t block_id = pool.free_blocks.front();
+    pool.free_blocks.erase(block_id);
+    this->pin_block(pool_id, block_id);
+    const ptr_type block_ptr = this->pool_ptr(pool_id) + static_cast<ptr_type>(block_id) * block_bytes;
     evicted_blocks.push_back(ptr_range(block_ptr, block_bytes, 1));
     this->report_evictions(evicted_blocks);
     return block_ptr;

@@ -96,8 +96,8 @@ class slab_allocator {
      *
      * An allocation evicts some blocks, which means that reclaim can no longer take those blocks back after the
      * allocation. The evicted blocks are the allocated block itself, and every block that overlaps a mapped slab that
-     * the allocation moved away from the slab's position, including the blocks that only partly overlap that slab. An
-     * unmapped slab contains no data, so moving an unmapped slab evicts no block. Before allocate returns, allocate
+     * the allocation remapped to an empty slab position, including the blocks that only partly overlap that slab. An
+     * unmapped slab contains no data, so remapping an unmapped slab evicts no block. Before allocate returns, allocate
      * calls this->on_eviction with the evicted blocks, also when the allocation fails. Each call receives one run of
      * consecutive blocks of one pool, and each evicted block is in exactly one call.
      *
@@ -300,10 +300,10 @@ class slab_allocator {
      */
     using slab_id_range_type = std::pair<std::size_t, std::size_t>;
     /*!
-     * @brief The slab id of an empty slab position, and the slab id of the free slab that the allocation swaps into
+     * @brief The slab id of an empty slab position, and the slab id of the free slab that the allocation remaps to
      * that position.
      */
-    using slab_swap_type = std::pair<std::size_t, std::size_t>;
+    using slab_remap_type = std::pair<std::size_t, std::size_t>;
 
     /*!
      * @return The id of the pool of the smallest size class whose blocks have at least size bytes.
@@ -329,33 +329,35 @@ class slab_allocator {
      */
     void unpin_block(std::size_t pool_id, std::uint32_t block_id);
     /*!
-     * @return The lowest block of pool pool_id that is not allocated, for a pool that has no freed blocks. Empty
-     * when that block would end after the end of the pool.
+     * @brief Finds the empty slab positions for a new block of pool pool_id, for a pool that has no freed blocks. The
+     * new block is the block that overlaps the lowest empty slab position of the pool.
+     * @return The slab ids of the first and the last slab position that the new block overlaps. Every empty slab
+     * position that the new block overlaps lies in that range, and the other positions in the range have a mapped
+     * slab. Empty when the pool has no empty slab position, or when the new block would end after the end of the
+     * pool.
      */
-    std::optional<std::uint32_t> find_target_block(std::size_t pool_id) const;
+    std::optional<slab_id_range_type> find_empty_slab_positions(std::size_t pool_id) const;
     /*!
-     * @brief Plans the swaps that give a slab to every empty slab position that block target of pool pool_id
-     * overlaps, without changing any state.
+     * @brief Plans the remaps that give a slab to every empty slab position in slab_ids, without changing any state.
      *
-     * When an empty position already has an unmapped slab, that slab stays at the position. Every other empty
-     * position receives the free slab that comes next in this->free_slabs, skipping the slabs at positions that the
-     * target block overlaps.
+     * When an empty slab position already has an unmapped slab, that slab stays at the position. Every other empty
+     * slab position receives the free slab that comes next in this->free_slabs, skipping the slabs in slab_ids.
      *
-     * @return One swap for each empty position, in the order of the positions, or nothing when this->free_slabs does
-     * not contain enough free slabs.
+     * @return One remap for each empty slab position, in the order of the positions, or nothing when
+     * this->free_slabs does not contain enough free slabs.
      */
-    std::optional<std::vector<slab_swap_type>> plan_slab_swaps(std::size_t pool_id, std::uint32_t target) const;
+    std::optional<std::vector<slab_remap_type>> plan_slab_remaps(const slab_id_range_type& slab_ids) const;
     /*!
-     * @brief Carries out one swap of the plan. When the source slab is mapped, swap_slab_into_pool evicts the blocks
-     * at the position of the source slab and unmaps the source slab. Then swap_slab_into_pool swaps the source slab
-     * into the empty position and maps the slab there.
+     * @brief Carries out one remap of the plan. When the source slab is mapped, remap_slab evicts the blocks at the
+     * position of the source slab and unmaps the source slab. Then remap_slab exchanges the source slab handle with
+     * the empty handle at the empty slab position, by std::swap, and maps the slab there.
      *
-     * When a driver call fails, swap_slab_into_pool undoes this swap only. The position becomes empty again, and the
-     * slab goes back to the front of this->free_slabs when the slab is still usable.
+     * When a driver call fails, remap_slab undoes this remap only. The position becomes empty again, and the slab
+     * goes back to the front of this->free_slabs when the slab is still usable.
      *
      * @return The result of the first driver call that failed, or CUDA_SUCCESS when no call failed.
      */
-    CUresult swap_slab_into_pool(const slab_swap_type& swap, std::vector<ptr_range_type>& evicted_blocks);
+    CUresult remap_slab(const slab_remap_type& remap, std::vector<ptr_range_type>& evicted_blocks);
     /*!
      * @brief Adds to the free list of pool pool_id every block that overlaps a slab position in slab_ids and that
      * came into existence, with the lowest block at the front.

@@ -657,7 +657,7 @@ TEST_CASE("a block larger than a slab fills the position another pool emptied an
     fill(*returning.block, block, 5);
 }
 
-TEST_CASE("a pool takes its own free slab that holds no whole block, moving it to the lowest empty position") {
+TEST_CASE("a pool takes its own free slab that holds no whole block, remapping it to the lowest empty slab position") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -728,7 +728,7 @@ TEST_CASE("a pool hands out every block once while it maps slabs that share a bl
     require_no_free_slab(slabs, block);
 }
 
-TEST_CASE("a free slab inside the target block is kept in place, never used as a source") {
+TEST_CASE("a free slab that the new block overlaps stays in place and is never remapped") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -759,7 +759,7 @@ TEST_CASE("a free slab inside the target block is kept in place, never used as a
     fill(start, block, 7);
 }
 
-TEST_CASE("an unmapped slab already at a position the target block lacks maps in place") {
+TEST_CASE("an unmapped slab already at an empty slab position of the new block maps in place") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
