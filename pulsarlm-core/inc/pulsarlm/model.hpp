@@ -71,7 +71,9 @@ struct recurrent_state_block_descriptor {
 /*!
  * @brief A layout of blocks that contain the index keys of one page.
  *
- * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays.
+ * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays. The engine
+ * compacts the RoPE positions of this layout with the same rule and in the same step as the RoPE positions of the
+ * followed layouts, so a layout that follows exactly one layout has the RoPE positions of that layout.
  */
 struct index_key_block_descriptor {
     std::size_t bytes;
@@ -82,7 +84,9 @@ struct index_key_block_descriptor {
 /*!
  * @brief A layout of blocks of a draft head that contain the keys and values of one KV head, one page per block.
  *
- * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays.
+ * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays. The engine
+ * compacts the RoPE positions of this layout with the same rule and in the same step as the RoPE positions of the
+ * followed layouts, so a layout that follows exactly one layout has the RoPE positions of that layout.
  */
 struct draft_kv_block_descriptor {
     std::size_t bytes;
@@ -144,10 +148,12 @@ struct batch {
      */
     at::Tensor request_history_positions;  // int64 [max_running_requests]
     /*!
-     * @brief The RoPE position of each request's first input token. The RoPE position of input token i of the
-     * request is this position plus i.
+     * @brief The RoPE position of each request's first input token in each layout. The RoPE position of input token
+     * i of request r in layout d is request_rope_positions[d, r] + i. Each layout has its own RoPE positions, because
+     * the engine compacts the RoPE positions of each layout on its own when the layout evicts blocks. The layouts are
+     * in the order of sequence_offsets.
      */
-    at::Tensor request_rope_positions;  // int64 [max_running_requests]
+    at::Tensor request_rope_positions;  // int64 [layouts, max_running_requests]
     /*!
      * @brief The blocks of every layout and every request, which sequence_offsets splits.
      *
@@ -167,6 +173,12 @@ struct batch {
      * model has a draft head.
      */
     at::Tensor sequence_offsets;  // int32 [layouts, max_running_requests + 1]
+    /*!
+     * @brief Row d contains the start of the segment of layout d in batch_output::sequence_mass and the start of the
+     * segment of layout d in batch_output::sequence_mass_norm. A layout of another kind than kv has an empty segment
+     * at that place. The last row contains the end of the last segment.
+     */
+    at::Tensor sequence_mass_offsets;  // int64 [layouts + 1, 2]
 };
 
 struct batch_output {
@@ -184,15 +196,17 @@ struct batch_output {
     /*!
      * @brief The mass of the blocks of every kv layout, one segment per kv layout in the order of the layouts.
      *
-     * The segment of kv layout d is [blocks of d, draft_slots, query_heads of d], and its blocks are in the order of
-     * sequence_offsets. A layout of another kind has no segment. Column j contains the mass from input token j of a
+     * The segment of kv layout d starts at batch::sequence_mass_offsets[d, 0] and is [blocks of d, draft_slots,
+     * query_heads of d], and its blocks are in the order of sequence_offsets. A layout of another kind has no segment. Column j contains the mass from input token j of a
      * request with at most draft_slots input tokens. For a request with more input tokens, the mass from all input
      * tokens adds into column 0. When every input token of a request has the mass weight 0, the rows of the request
      * have undefined contents. The tensor has padding at the end.
      */
     at::Tensor sequence_mass;  // fp32 [mass elements]
     /*!
-     * @brief The norm of the mass, one segment [blocks of d, draft_slots] per kv layout d, laid out as sequence_mass.
+     * @brief The norm of the mass, one segment [blocks of d, draft_slots] per kv layout d, which starts at
+     * batch::sequence_mass_offsets[d, 1]. The norm of a block in a column is the sum of the mass weights of the input
+     * tokens of that column that attend the block.
      */
     at::Tensor sequence_mass_norm;  // fp32 [mass norm elements]
 };
@@ -272,7 +286,9 @@ std::size_t vocab_size(const any_model_config& config);
  * @param draft_slots The largest number of input tokens of one decode request, which is the pending token plus the
  * drafts.
  * @param max_running_requests The largest number of requests in one batch.
- * @param max_context_window The largest number of tokens in the history of one request.
+ * @param max_context_window The largest number of tokens in the history of one request. No step computes, writes or
+ * lists a position at or past max_context_window, so a request has at most ceil(max_context_window / page_size)
+ * blocks of a page layout in one step.
  */
 std::unique_ptr<model> make_model(
     const any_model_config& config,
