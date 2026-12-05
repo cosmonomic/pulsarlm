@@ -12,8 +12,8 @@
 #include <vector>
 
 #include "pulsarlm/block_key.hpp"
-#include "pulsarlm/core/block_layout.hpp"
 #include "pulsarlm/core/slab_allocator.hpp"
+#include "pulsarlm/model.hpp"
 
 namespace pulsarlm::core {
 
@@ -35,24 +35,31 @@ class block_cache {
     using ptr_type = slab_allocator::ptr_type;
 
     /*!
+     * @brief Creates the cache for the block layouts of this GPU.
+     *
+     * The block of a layout takes the smallest size of the form 2^n, 1.25 × 2^n, 1.5 × 2^n or 1.75 × 2^n bytes, for
+     * some n ≥ 7, that holds the bytes of the descriptor of the layout. Layouts whose blocks take the same size share
+     * the memory for those blocks.
+     *
      * @param device The GPU whose memory contains the blocks.
-     * @param layout The block layout of this GPU, which gives the size of the blocks of each cache layer.
+     * @param descriptors The descriptors of the block layouts of this GPU.
      * @param capacity_bytes The largest amount of device memory that all the blocks together can take.
-     * @pre layout.size_class_bytes is not empty and contains no size twice.
-     * @pre Every entry of layout.size_class_bytes is one of the size classes that slab_allocator accepts.
-     * @pre Every entry of layout.size_class_bytes is at most capacity_bytes.
+     * @pre descriptors is not empty.
+     * @pre No two descriptors have the same layout id.
+     * @pre Every descriptor has at least one byte.
+     * @pre The size of every block is at most capacity_bytes.
      * @pre capacity_bytes is at least the size of one slab, the recommended VMM granularity of device.
      * @throws std::runtime_error When the driver cannot reserve the memory.
      */
-    block_cache(at::Device device, const block_layout& layout, std::size_t capacity_bytes);
+    block_cache(at::Device device, std::span<const block_descriptor> descriptors, std::size_t capacity_bytes);
     block_cache(const block_cache&) = delete;
     block_cache& operator=(const block_cache&) = delete;
 
     struct allocation_error {
         enum class cause_type {
             /*!
-             * @brief There is no free memory for a block of the cache layer, because blocks that have references take
-             * all of that memory.
+             * @brief There is no free memory for a block of the layout, because blocks that have references take all
+             * of that memory.
              */
             no_free_block,
             /*!
@@ -71,23 +78,26 @@ class block_cache {
     using allocation_result = std::expected<ptr_type, allocation_error>;
 
     /*!
-     * @brief Allocates a block for cache_layer. The new block has one reference and no associated key.
+     * @brief Allocates a block of the layout with the id layout_id. The new block has one reference and no
+     * associated key.
      *
      * The allocation can reuse the memory of blocks that have no references. After the allocation, find no longer
      * returns the blocks whose memory the allocation reused.
      *
-     * @pre cache_layer is below the number of cache layers.
+     * @pre layout_id is the layout id of one of the descriptors.
      */
-    allocation_result allocate(std::uint16_t cache_layer);
+    allocation_result allocate(std::uint32_t layout_id);
 
     /*!
      * @brief Finds the block that is associated with key, and adds a reference to that block.
+     * @pre key.layout_id is the layout id of one of the descriptors.
      * @return The block that is associated with key, or nothing when no block is associated with key.
      */
     std::optional<ptr_type> find(const block_key& key);
 
     /*!
      * @brief Associates key with block, so that find returns block for key.
+     * @pre key.layout_id is the layout id that allocated block.
      * @pre block has at least one reference.
      * @pre No key is associated with block yet.
      * @pre No queued GPU work still writes to block.
@@ -111,37 +121,37 @@ class block_cache {
     /*!
      * @brief Counters since the construction of the cache, and the current sizes of the cache.
      *
-     * Each counter vector has one entry for each cache layer, by cache layer.
+     * Each counter vector has one entry for each layout, in the order of the descriptors.
      */
     struct statistics_type {
         /*!
          * @brief The calls of allocate that returned a block.
          */
-        std::vector<std::uint64_t> allocations;  // [cache layers]
+        std::vector<std::uint64_t> allocations;  // [layouts]
         /*!
          * @brief The calls of allocate that returned no_free_block.
          */
-        std::vector<std::uint64_t> failed_allocations;  // [cache layers]
+        std::vector<std::uint64_t> failed_allocations;  // [layouts]
         /*!
          * @brief The calls of find that returned a block.
          */
-        std::vector<std::uint64_t> cache_hits;  // [cache layers]
+        std::vector<std::uint64_t> cache_hits;  // [layouts]
         /*!
          * @brief The calls of find that returned a block that had no references before the call.
          */
-        std::vector<std::uint64_t> cache_reclaims;  // [cache layers]
+        std::vector<std::uint64_t> cache_reclaims;  // [layouts]
         /*!
          * @brief The calls of find that returned nothing.
          */
-        std::vector<std::uint64_t> cache_misses;  // [cache layers]
+        std::vector<std::uint64_t> cache_misses;  // [layouts]
         /*!
          * @brief The calls of insert that returned false.
          */
-        std::vector<std::uint64_t> insert_conflicts;  // [cache layers]
+        std::vector<std::uint64_t> insert_conflicts;  // [layouts]
         /*!
          * @brief The keys that allocations removed because the allocations reused the memory of the associated blocks.
          */
-        std::vector<std::uint64_t> evicted_keys;  // [cache layers]
+        std::vector<std::uint64_t> evicted_keys;  // [layouts]
         /*!
          * @brief The calls of allocate that returned driver_error.
          */
@@ -162,8 +172,8 @@ class block_cache {
     };
 
     /*!
-     * @return The current counters and sizes. The call takes time in proportion to the number of cache layers and
-     * size classes.
+     * @return The current counters and sizes. The call takes time in proportion to the number of layouts and size
+     * classes.
      */
     statistics_type statistics() const;
 
@@ -174,7 +184,11 @@ class block_cache {
     using block_state_type = std::pair<std::uint32_t, std::optional<block_key>>;
 
     slab_allocator allocator;
-    std::vector<std::size_t> layer_block_bytes;
+    /*!
+     * @brief The position of each layout id in the descriptors.
+     */
+    std::unordered_map<std::uint32_t, std::size_t> layout_positions;
+    std::vector<std::size_t> layout_block_bytes;  // [layouts]
     /*!
      * @brief The state of every block that has a reference or an associated key.
      */
@@ -185,6 +199,12 @@ class block_cache {
      * sizes when called.
      */
     statistics_type counters;
+
+    /*!
+     * @return The position of the descriptor of the layout with the id layout_id.
+     * @pre layout_id is the layout id of one of the descriptors.
+     */
+    std::size_t layout_position(std::uint32_t layout_id) const;
 
     /*!
      * @brief Removes the keys that are associated with the blocks in evicted_blocks.

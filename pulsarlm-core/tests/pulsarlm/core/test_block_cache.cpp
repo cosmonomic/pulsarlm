@@ -18,32 +18,34 @@ namespace {
 
 using ptr_type = block_cache::ptr_type;
 
-block_layout layout_of(const std::vector<std::size_t>& layer_block_bytes) {
-    block_layout layout{{}, {}};
-    for (std::size_t bytes : layer_block_bytes) {
-        auto size_class = std::ranges::find(layout.size_class_bytes, bytes);
-        if (size_class == layout.size_class_bytes.end()) {
-            layout.size_class_bytes.push_back(bytes);
-            size_class = layout.size_class_bytes.end() - 1;
-        }
-        const auto size_class_id = static_cast<std::size_t>(size_class - layout.size_class_bytes.begin());
-        layout.layers.push_back(block_offsets{size_class_id, 0, 0, 0, 0, 0});
+/*!
+ * @brief The layout id of the descriptor at position i. The ids are not the positions, so that the tests tell the two
+ * apart.
+ */
+std::uint32_t layout_id(std::size_t position) {
+    return static_cast<std::uint32_t>(7 + 10 * position);
+}
+
+std::vector<block_descriptor> descriptors_of(const std::vector<std::size_t>& layout_block_bytes) {
+    std::vector<block_descriptor> descriptors;
+    for (std::size_t position = 0; position < layout_block_bytes.size(); position++) {
+        descriptors.push_back(kv_block_descriptor{layout_block_bytes[position], layout_id(position), 1});
     }
-    return layout;
+    return descriptors;
 }
 
-block_key key(std::uint64_t page, std::uint16_t cache_layer = 0, std::uint16_t kv_head = 0) {
-    return block_key{digest{0, page}, cache_layer, kv_head};
+block_key key(std::uint64_t page, std::size_t position = 0) {
+    return block_key{digest{0, page}, layout_id(position)};
 }
 
-ptr_type allocate(block_cache& cache, std::uint16_t cache_layer) {
-    block_cache::allocation_result block = cache.allocate(cache_layer);
+ptr_type allocate(block_cache& cache, std::size_t position) {
+    block_cache::allocation_result block = cache.allocate(layout_id(position));
     REQUIRE(block.has_value());
     return *block;
 }
 
-void require_no_free_slab(block_cache& cache, std::uint16_t cache_layer) {
-    block_cache::allocation_result block = cache.allocate(cache_layer);
+void require_no_free_slab(block_cache& cache, std::size_t position) {
+    block_cache::allocation_result block = cache.allocate(layout_id(position));
     REQUIRE_FALSE(block.has_value());
     REQUIRE(block.error().cause == block_cache::allocation_error::cause_type::no_free_block);
 }
@@ -62,13 +64,13 @@ at::Tensor constant_bytes(std::size_t bytes, std::int64_t value) {
 
 }  // namespace
 
-TEST_CASE("a cache layer's consecutive blocks lie that layer's block bytes apart, whatever the order of the layers") {
+TEST_CASE("a layout's consecutive blocks lie that layout's block bytes apart, whatever the order of the layouts") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab / 2, slab / 4};
-    block_cache cache(device, layout_of(layer_block_bytes), 2 * slab);
+    const std::vector<std::size_t> layout_block_bytes{slab / 2, slab / 4};
+    block_cache cache(device, descriptors_of(layout_block_bytes), 2 * slab);
     const ptr_type half = allocate(cache, 0);
     REQUIRE(allocate(cache, 0) == half + slab / 2);
     const ptr_type quarter = allocate(cache, 1);
@@ -77,13 +79,13 @@ TEST_CASE("a cache layer's consecutive blocks lie that layer's block bytes apart
     }
 }
 
-TEST_CASE("a block released by one cache layer is the next block of another layer with the same block bytes") {
+TEST_CASE("a block released by one layout is the next block of another layout with the same block bytes") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab / 4, slab / 4};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab / 4, slab / 4};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     std::vector<ptr_type> quarters;
     for (std::size_t i = 0; i < 4; i++) {
         quarters.push_back(allocate(cache, 0));
@@ -97,8 +99,8 @@ TEST_CASE("allocate returns no_free_block when every slab contains a block with 
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     allocate(cache, 0);
     require_no_free_slab(cache, 0);
 }
@@ -108,27 +110,26 @@ TEST_CASE("find returns nothing for a key that was never inserted") {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     REQUIRE_FALSE(cache.find(key(1)).has_value());
     allocate(cache, 0);
     REQUIRE_FALSE(cache.find(key(1)).has_value());
 }
 
-TEST_CASE("find returns the inserted block, and nothing for a key that differs in digest, cache layer or KV head") {
+TEST_CASE("find returns the inserted block, and nothing for a key that differs in digest or layout id") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab / 4, slab / 4};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab / 4, slab / 4};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type block = allocate(cache, 1);
-    cache.insert(key(1, 1, 2), block);
-    REQUIRE(cache.find(key(1, 1, 2)) == block);
-    REQUIRE_FALSE(cache.find(block_key{digest{1, 1}, 1, 2}).has_value());
-    REQUIRE_FALSE(cache.find(key(2, 1, 2)).has_value());
-    REQUIRE_FALSE(cache.find(key(1, 0, 2)).has_value());
-    REQUIRE_FALSE(cache.find(key(1, 1, 3)).has_value());
+    cache.insert(key(1, 1), block);
+    REQUIRE(cache.find(key(1, 1)) == block);
+    REQUIRE_FALSE(cache.find(block_key{digest{1, 1}, layout_id(1)}).has_value());
+    REQUIRE_FALSE(cache.find(key(2, 1)).has_value());
+    REQUIRE_FALSE(cache.find(key(1, 0)).has_value());
 }
 
 TEST_CASE(
@@ -139,8 +140,8 @@ TEST_CASE(
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab / 2};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab / 2};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type first = allocate(cache, 0);
     const ptr_type second = allocate(cache, 0);
     REQUIRE(cache.insert(key(1), first));
@@ -156,8 +157,8 @@ TEST_CASE("find adds a reference to the block") {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type block = allocate(cache, 0);
     cache.insert(key(1), block);
     REQUIRE(cache.find(key(1)) == block);
@@ -167,13 +168,13 @@ TEST_CASE("find adds a reference to the block") {
     REQUIRE(allocate(cache, 0) == block);
 }
 
-TEST_CASE("a block released with no key is the next block its layer allocates") {
+TEST_CASE("a block released with no key is the next block its layout allocates") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type block = allocate(cache, 0);
     cache.release(block);
     REQUIRE(allocate(cache, 0) == block);
@@ -185,8 +186,8 @@ TEST_CASE("a block released with a key keeps its content, and find takes it back
     }
     const std::size_t slab = slab_bytes();
     const std::size_t block_size = slab / 4;
-    const std::vector<std::size_t> layer_block_bytes{block_size};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{block_size};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type block = allocate(cache, 0);
     fill(block, block_size, 7);
     cache.insert(key(1), block);
@@ -201,8 +202,8 @@ TEST_CASE("find returns nothing once its pool hands out the released block again
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type block = allocate(cache, 0);
     cache.insert(key(1), block);
     cache.release(block);
@@ -211,15 +212,15 @@ TEST_CASE("find returns nothing once its pool hands out the released block again
 }
 
 TEST_CASE(
-    "find returns nothing for the released blocks of a slab that another layer's pool takes, and keeps the "
+    "find returns nothing for the released blocks of a slab that another layout's pool takes, and keeps the "
     "blocks of other slabs"
 ) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab / 2, slab};
-    block_cache cache(device, layout_of(layer_block_bytes), 2 * slab);
+    const std::vector<std::size_t> layout_block_bytes{slab / 2, slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), 2 * slab);
     const ptr_type first = allocate(cache, 0);
     const ptr_type second = allocate(cache, 0);
     const ptr_type third = allocate(cache, 0);
@@ -245,8 +246,8 @@ TEST_CASE(
     }
     const std::size_t slab = slab_bytes();
     const std::size_t block_size = 3 * slab / 4;
-    const std::vector<std::size_t> layer_block_bytes{block_size, slab};
-    block_cache cache(device, layout_of(layer_block_bytes), 2 * slab);
+    const std::vector<std::size_t> layout_block_bytes{block_size, slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), 2 * slab);
     const ptr_type inside = allocate(cache, 0);
     const ptr_type straddling = allocate(cache, 0);
     REQUIRE(straddling == inside + block_size);
@@ -264,8 +265,8 @@ TEST_CASE("find takes a released block with a key back from its pool, so no allo
     }
     const std::size_t slab = slab_bytes();
     const std::size_t block_size = slab / 4;
-    const std::vector<std::size_t> layer_block_bytes{block_size};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{block_size};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type block = allocate(cache, 0);
     fill(block, block_size, 5);
     cache.insert(key(1), block);
@@ -285,8 +286,8 @@ TEST_CASE("an evicted block allocated again removes no association made after it
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab / 2, slab};
-    block_cache cache(device, layout_of(layer_block_bytes), 2 * slab);
+    const std::vector<std::size_t> layout_block_bytes{slab / 2, slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), 2 * slab);
     const ptr_type first = allocate(cache, 0);
     const ptr_type second = allocate(cache, 0);
     cache.insert(key(1), first);
@@ -307,8 +308,8 @@ TEST_CASE("a failed allocation erases the keys of the blocks it evicted before i
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab / 4, 2 * slab};
-    block_cache cache(device, layout_of(layer_block_bytes), 2 * slab);
+    const std::vector<std::size_t> layout_block_bytes{slab / 4, 2 * slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), 2 * slab);
     std::vector<ptr_type> quarters;
     for (std::uint64_t page = 0; page < 5; page++) {
         quarters.push_back(allocate(cache, 0));
@@ -319,7 +320,7 @@ TEST_CASE("a failed allocation erases the keys of the blocks it evicted before i
     }
     {
         auto failing = fail_map_after(0);
-        block_cache::allocation_result block = cache.allocate(1);
+        block_cache::allocation_result block = cache.allocate(layout_id(1));
         REQUIRE_FALSE(block.has_value());
         REQUIRE(block.error().cause == block_cache::allocation_error::cause_type::driver_error);
         REQUIRE(block.error().result == CUDA_ERROR_OUT_OF_MEMORY);
@@ -336,8 +337,8 @@ TEST_CASE("no allocation reuses a block with a reference, with or without a key"
     }
     const std::size_t slab = slab_bytes();
     const std::size_t block_size = slab / 2;
-    const std::vector<std::size_t> layer_block_bytes{block_size, slab};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{block_size, slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type keyed = allocate(cache, 0);
     const ptr_type unkeyed = allocate(cache, 0);
     fill(keyed, block_size, 1);
@@ -355,8 +356,8 @@ TEST_CASE("acquire adds a reference that a second release removes") {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type block = allocate(cache, 0);
     cache.acquire(block);
     cache.release(block);
@@ -365,13 +366,13 @@ TEST_CASE("acquire adds a reference that a second release removes") {
     REQUIRE(allocate(cache, 0) == block);
 }
 
-TEST_CASE("statistics count allocations, hits, reclaims, misses and insert conflicts by cache layer") {
+TEST_CASE("statistics count allocations, hits, reclaims, misses and insert conflicts by layout") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab / 4, slab / 2};
-    block_cache cache(device, layout_of(layer_block_bytes), 2 * slab);
+    const std::vector<std::size_t> layout_block_bytes{slab / 4, slab / 2};
+    block_cache cache(device, descriptors_of(layout_block_bytes), 2 * slab);
 
     const block_cache::statistics_type initial = cache.statistics();
     REQUIRE((initial.allocations == std::vector<std::uint64_t>{0, 0}));
@@ -406,13 +407,13 @@ TEST_CASE("statistics count allocations, hits, reclaims, misses and insert confl
     REQUIRE(statistics.keyed_blocks == 2);
 }
 
-TEST_CASE("statistics count evicted keys by cache layer, evicted blocks, failed allocations and driver errors") {
+TEST_CASE("statistics count evicted keys by layout, evicted blocks, failed allocations and driver errors") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layer_block_bytes{slab / 2, slab};
-    block_cache cache(device, layout_of(layer_block_bytes), slab);
+    const std::vector<std::size_t> layout_block_bytes{slab / 2, slab};
+    block_cache cache(device, descriptors_of(layout_block_bytes), slab);
     const ptr_type first = allocate(cache, 0);
     const ptr_type second = allocate(cache, 0);
     cache.insert(key(1, 0), first);
@@ -424,7 +425,7 @@ TEST_CASE("statistics count evicted keys by cache layer, evicted blocks, failed 
     cache.release(whole);
     {
         auto failing = fail_map_after(0);
-        block_cache::allocation_result block = cache.allocate(0);
+        block_cache::allocation_result block = cache.allocate(layout_id(0));
         REQUIRE_FALSE(block.has_value());
         REQUIRE(block.error().cause == block_cache::allocation_error::cause_type::driver_error);
     }
@@ -437,6 +438,29 @@ TEST_CASE("statistics count evicted keys by cache layer, evicted blocks, failed 
     REQUIRE(statistics.evicted_blocks == 6);
     REQUIRE(statistics.referenced_blocks == 0);
     REQUIRE(statistics.keyed_blocks == 0);
+}
+
+TEST_CASE("a layout's block takes the smallest size class that holds its bytes, and layouts of one size share a pool") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> layout_block_bytes{slab / 4 - 100, slab / 4, 129, 1};
+    block_cache cache(device, descriptors_of(layout_block_bytes), 4 * slab);
+    const ptr_type first = allocate(cache, 0);
+    REQUIRE(allocate(cache, 1) == first + slab / 4);
+    const ptr_type small = allocate(cache, 2);
+    REQUIRE(allocate(cache, 2) == small + 160);
+    const ptr_type smallest = allocate(cache, 3);
+    REQUIRE(allocate(cache, 3) == smallest + 128);
+
+    const block_cache::statistics_type statistics = cache.statistics();
+    std::vector<std::size_t> pool_block_bytes;
+    for (const auto& pool : statistics.allocator.pools) {
+        pool_block_bytes.push_back(pool.block_bytes);
+    }
+    std::ranges::sort(pool_block_bytes);
+    REQUIRE((pool_block_bytes == std::vector<std::size_t>{128, 160, slab / 4}));
 }
 
 }  // namespace pulsarlm::core::testing
