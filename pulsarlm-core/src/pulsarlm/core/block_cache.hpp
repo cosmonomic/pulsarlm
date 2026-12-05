@@ -37,16 +37,16 @@ class block_cache {
     /*!
      * @brief Creates the cache for the block layouts of this GPU.
      *
-     * The block of a layout takes the smallest size of the form 2^n, 1.25 × 2^n, 1.5 × 2^n or 1.75 × 2^n bytes, for
-     * some n ≥ 7, that holds the bytes of the descriptor of the layout. Layouts whose blocks take the same size share
-     * the memory for those blocks.
+     * The block of a layout has the bytes of the descriptor of the layout, and every block starts at a multiple of
+     * 16 bytes. Layouts whose blocks have the same number of bytes share the memory for those blocks.
      *
      * @param device The GPU whose memory contains the blocks.
      * @param descriptors The descriptors of the block layouts of this GPU.
      * @param capacity_bytes The largest amount of device memory that all the blocks together can take.
      * @pre descriptors is not empty.
      * @pre No two descriptors have the same layout id.
-     * @pre Every descriptor has at least one byte.
+     * @pre The bytes of every descriptor are a positive multiple of 16.
+     * @pre capacity_bytes divided by the bytes of any descriptor is less than 2^31.
      * @pre The size of every block is at most capacity_bytes.
      * @pre capacity_bytes is at least the size of one slab, the recommended VMM granularity of device.
      * @throws std::runtime_error When the driver cannot reserve the memory.

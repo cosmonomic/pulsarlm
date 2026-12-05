@@ -440,19 +440,19 @@ TEST_CASE("statistics count evicted keys by layout, evicted blocks, failed alloc
     REQUIRE(statistics.keyed_blocks == 0);
 }
 
-TEST_CASE("a layout's block takes the smallest size class that holds its bytes, and layouts of one size share a pool") {
+TEST_CASE("a layout's block has the bytes of its descriptor, and layouts of the same bytes share a pool") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::size_t slab = slab_bytes();
-    const std::vector<std::size_t> layout_block_bytes{slab / 4 - 100, slab / 4, 129, 1};
+    const std::vector<std::size_t> layout_block_bytes{slab / 4, 144, slab / 4, 16};
     block_cache cache(device, descriptors_of(layout_block_bytes), 4 * slab);
     const ptr_type first = allocate(cache, 0);
-    REQUIRE(allocate(cache, 1) == first + slab / 4);
-    const ptr_type small = allocate(cache, 2);
-    REQUIRE(allocate(cache, 2) == small + 160);
+    REQUIRE(allocate(cache, 2) == first + slab / 4);
+    const ptr_type small = allocate(cache, 1);
+    REQUIRE(allocate(cache, 1) == small + 144);
     const ptr_type smallest = allocate(cache, 3);
-    REQUIRE(allocate(cache, 3) == smallest + 128);
+    REQUIRE(allocate(cache, 3) == smallest + 16);
 
     const block_cache::statistics_type statistics = cache.statistics();
     std::vector<std::size_t> pool_block_bytes;
@@ -460,7 +460,7 @@ TEST_CASE("a layout's block takes the smallest size class that holds its bytes, 
         pool_block_bytes.push_back(pool.block_bytes);
     }
     std::ranges::sort(pool_block_bytes);
-    REQUIRE((pool_block_bytes == std::vector<std::size_t>{128, 160, slab / 4}));
+    REQUIRE((pool_block_bytes == std::vector<std::size_t>{16, 144, slab / 4}));
 }
 
 }  // namespace pulsarlm::core::testing

@@ -162,7 +162,7 @@ slab_allocator::slab_allocator(
     assert(!size_classes.empty());
     assert(this->slab_capacity >= 1);
     for (std::size_t block_bytes : size_classes) {
-        assert(block_bytes >= 128 && block_bytes % (std::bit_floor(block_bytes) / 4) == 0);
+        assert(block_bytes >= 1);
         assert(std::ranges::count(size_classes, block_bytes) == 1);
         assert(((ptr_type{1} << this->pool_shift) / block_bytes) <= std::numeric_limits<std::uint32_t>::max());
         this->size_classes.emplace_back(

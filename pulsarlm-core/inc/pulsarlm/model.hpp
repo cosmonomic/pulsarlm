@@ -89,6 +89,10 @@ struct draft_kv_block_descriptor {
     std::vector<std::uint32_t> followed_layout_ids;
 };
 
+/*!
+ * @brief The layout of the blocks of one kind. The bytes of every kind are a positive multiple of 16, so that every
+ * block starts at a multiple of 16 bytes.
+ */
 using block_descriptor = std::variant<
     kv_block_descriptor,
     sliding_window_block_descriptor,
@@ -204,7 +208,8 @@ class model {
      * of the draft head. A chain of followed layouts has at most 2 links, for example from index keys of the draft
      * head to its keys and values and from those to the keys and values of the model. The engine throws
      * std::invalid_argument at construction when a chain is longer or when a followed layout id names no layout on
-     * this GPU.
+     * this GPU. The engine also throws std::invalid_argument at construction when the bytes of a descriptor are not a
+     * positive multiple of 16.
      */
     virtual std::span<const block_descriptor> block_descriptors() const = 0;
     /*!

@@ -26,7 +26,8 @@ static constexpr auto ptr_range(std::uintptr_t base, std::size_t step, std::size
  * @brief A slab allocator for blocks of a fixed set of sizes in the memory of one GPU.
  *
  * All blocks of one size class come from one pool. A pool is a range of virtual addresses. The size of every pool is
- * the same power of two, and every pool starts at a multiple of that size.
+ * the same power of two, and every pool starts at a multiple of that size. Block i of a pool starts at the first
+ * address of the pool plus i times the number of bytes in one block of the size class of the pool.
  *
  * After the caller frees a block, the content of the block stays intact until a later allocation reuses the memory of
  * the block. Until then, reclaim can take the block back. Allocations reuse freed memory in least recently freed
@@ -51,8 +52,9 @@ class slab_allocator {
      * @pre The recommended VMM granularity of device is a power of two.
      * @pre size_classes is not empty.
      * @pre size_classes contains no size twice.
-     * @pre Every entry of size_classes is 2^n, 1.25 × 2^n, 1.5 × 2^n or 1.75 × 2^n bytes for some n ≥ 7. With these
-     * sizes, every block starts at a multiple of 32 bytes.
+     * @pre Every entry of size_classes is at least one byte.
+     * @pre A pool contains at most 2^32 − 1 blocks of every size class, so the size of a pool divided by any entry of
+     * size_classes is at most 2^32 − 1.
      * @pre capacity_bytes is at least the size of one slab.
      * @throws std::runtime_error When the driver cannot reserve the virtual addresses or cannot create a slab.
      */

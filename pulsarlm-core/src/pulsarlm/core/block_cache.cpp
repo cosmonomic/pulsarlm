@@ -8,23 +8,6 @@ namespace pulsarlm::core {
 
 namespace {
 
-/*!
- * @brief The smallest size of the form 2^n, 1.25 × 2^n, 1.5 × 2^n or 1.75 × 2^n, for some n ≥ 7, that is at least
- * bytes.
- */
-std::size_t size_class_bytes(std::size_t bytes) {
-    std::size_t power = 128;
-    while (true) {
-        for (const std::size_t quarters : {4, 5, 6, 7}) {
-            const std::size_t size = power / 4 * quarters;
-            if (size >= bytes) {
-                return size;
-            }
-        }
-        power *= 2;
-    }
-}
-
 std::size_t descriptor_bytes(const block_descriptor& descriptor) {
     return std::visit([](const auto& kind) { return kind.bytes; }, descriptor);
 }
@@ -36,8 +19,8 @@ std::uint32_t descriptor_layout_id(const block_descriptor& descriptor) {
 std::vector<std::size_t> layout_block_bytes_of(std::span<const block_descriptor> descriptors) {
     std::vector<std::size_t> layout_block_bytes;
     for (const block_descriptor& descriptor : descriptors) {
-        assert(descriptor_bytes(descriptor) > 0);
-        layout_block_bytes.push_back(size_class_bytes(descriptor_bytes(descriptor)));
+        assert(descriptor_bytes(descriptor) > 0 && descriptor_bytes(descriptor) % 16 == 0);
+        layout_block_bytes.push_back(descriptor_bytes(descriptor));
     }
     return layout_block_bytes;
 }
