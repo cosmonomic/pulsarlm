@@ -44,6 +44,7 @@ target("pulsarlm_ops")
     add_cuflags("-Xcompiler=-fPIC", "--expt-relaxed-constexpr", "--expt-extended-lambda")
     add_files("src/pulsarlm/ops/*.cpp", "src/pulsarlm/ops/cuda/*.cu", "src/pulsarlm/ops/cuda/*.cpp")
     add_includedirs("inc", {public = true})
+    add_includedirs("src")
     add_packages("cmake::Torch", {public = true})
 target_end()
 

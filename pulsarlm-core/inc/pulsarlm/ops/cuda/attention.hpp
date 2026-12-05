@@ -174,8 +174,8 @@ swa(const at::Tensor& q,
  *
  * A key group consists of ratio consecutive index keys of one block. For each input token whose RoPE position in row d
  * is the last position of a key group, the op reads the ratio index keys of that key group from the block of the input
- * token in row d, takes their mean in fp32 rounded to dtype, applies RMSNorm with the weight 1 + norm_weight as
- * ops::cuda::rmsnorm computes it, and writes the result, unrotated, at key_group_offset + (index of the key group in
+ * token in row d, takes their mean in fp32 rounded to dtype, applies RMSNorm with the weight norm_weight as
+ * ops::cuda::rmsnorm computes it, with the result rounded to dtype, and writes the result, unrotated, at key_group_offset + (index of the key group in
  * the block) × index_head_dim × element bytes. The op finds the block of an input token as ops::cuda::write_blocks
  * finds it. The op runs for every such input token, including an input token at a position that an earlier step
  * already wrote, so a key group that rejected drafts completed is computed again from the corrected index keys.
@@ -189,7 +189,7 @@ swa(const at::Tensor& q,
  * @param ratio The number of index keys in one key group.
  * @param index_key_offset The byte offset of the index keys, [page_size, index_head_dim], in a block.
  * @param key_group_offset The byte offset of the key groups, [page_size / ratio, index_head_dim], in a block.
- * @param norm_weight fp32 [index_head_dim].
+ * @param norm_weight fp32 [index_head_dim], the weight of the RMSNorm, which multiplies the normalized mean.
  * @param eps The epsilon of the RMSNorm.
  * @param dtype The dtype of the index keys and of the key groups, float16 or bfloat16.
  * @pre ratio divides page_size.
