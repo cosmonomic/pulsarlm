@@ -57,6 +57,8 @@ namespace pulsarlm::ops::cuda::attention {
  * @param sequence_mass fp32 [mass elements].
  * @param sequence_mass_norm fp32 [mass norm elements].
  * @pre Every block pointer plus key_offset and plus value_offset is a multiple of 16 bytes.
+ * @pre Every request with input tokens has blocks in every row, and those blocks contain the RoPE positions of its
+ * input tokens.
  * @pre The number of local query heads is a multiple of the number of local KV heads.
  * @pre mass_head_offset plus the number of query heads per local KV head is at most mass_column_stride.
  * @return [input tokens, local query heads, head_dim], the attention output in the dtype of q. The rows of the padding
@@ -101,6 +103,8 @@ std::int64_t gqa_counters(std::int64_t max_sequence_blocks);
  * mass.
  *
  * @pre Every block pointer plus key_offset and plus value_offset is a multiple of 16 bytes.
+ * @pre Every request with input tokens has blocks in every row, and those blocks contain the RoPE positions of its
+ * input tokens.
  * @pre The number of local query heads is a multiple of the number of local KV heads.
  * @throws c10::Error When a tensor has another dtype, shape or device, or is not contiguous.
  */
@@ -145,6 +149,8 @@ at::Tensor draft_gqa(
  * @param value_offset The byte offset of the values in a block.
  * @param window The number of RoPE positions that an input token attends, the position of the input token included.
  * @pre Every block pointer plus key_offset and plus value_offset is a multiple of 16 bytes.
+ * @pre Every request with input tokens has blocks in every row, and those blocks contain the RoPE positions of its
+ * input tokens.
  * @pre The number of local query heads is a multiple of local_kv_heads.
  * @pre window is at least 1.
  * @return [input tokens, local query heads, head_dim], the attention output in the dtype of q. The rows of the padding
@@ -174,8 +180,8 @@ swa(const at::Tensor& q,
  *
  * A key group consists of ratio consecutive index keys of one block. For each input token whose RoPE position in row d
  * is the last position of a key group, the op reads the ratio index keys of that key group from the block of the input
- * token in row d, takes their mean in fp32 rounded to dtype, applies RMSNorm with the weight norm_weight as
- * ops::cuda::rmsnorm computes it, with the result rounded to dtype, and writes the result, unrotated, at key_group_offset + (index of the key group in
+ * token in row d, takes their mean x in fp32 rounded to dtype, computes x × rsqrt(mean(x²) + eps) × norm_weight in fp32
+ * rounded to dtype, and writes the result, unrotated, at key_group_offset + (index of the key group in
  * the block) × index_head_dim × element bytes. The op finds the block of an input token as ops::cuda::write_blocks
  * finds it. The op runs for every such input token, including an input token at a position that an earlier step
  * already wrote, so a key group that rejected drafts completed is computed again from the corrected index keys.
@@ -193,6 +199,8 @@ swa(const at::Tensor& q,
  * @param eps The epsilon of the RMSNorm.
  * @param dtype The dtype of the index keys and of the key groups, float16 or bfloat16.
  * @pre ratio divides page_size.
+ * @pre Every request with input tokens has blocks in every row, and those blocks contain the RoPE positions of its
+ * input tokens.
  * @pre ops::cuda::write_blocks has written the index keys of the batch before this op runs on the stream, and qsa
  * reads the key groups after this op.
  * @pre Every block pointer plus index_key_offset and plus key_group_offset is a multiple of 16 bytes.
@@ -237,13 +245,15 @@ void write_key_groups(
  * @param ratio The number of positions in one key group.
  * @param top_key_groups The largest number of complete key groups that one input token selects.
  * @param max_context_window The bound on positions that make_model takes, which bounds the scratch memory of the op.
- * @param index_scale The factor of the scores.
+ * @param index_scale The factor of the scores, not negative.
  * @param counters int32 [at least qsa_counters(blocks)] zeros, where blocks is the number of blocks that the rows of
  * sequence_offsets list together. The op leaves the counters zero.
  * @pre Row k of index_sequence_offsets lists the pages of row k of sequence_offsets in the same order and at the same
  * RoPE positions.
  * @pre write_key_groups has written every key group that an input token scores.
  * @pre ratio divides page_size.
+ * @pre Every request with input tokens has blocks in every row, and those blocks contain the RoPE positions of its
+ * input tokens.
  * @pre The other parameters and preconditions are those of gqa.
  * @return [input tokens, local query heads, head_dim], the attention output in the dtype of q. The rows of the padding
  * tokens have undefined contents.

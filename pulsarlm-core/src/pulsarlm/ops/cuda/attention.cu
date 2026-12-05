@@ -181,7 +181,7 @@ __device__ __forceinline__ void attend_key_tiles(
                 const int key = t * key_tile + off;
                 const bool copied = attended(key);
                 const scalar_t* source = copied ? key_element<scalar_t, page_size>(p, request, offset, key_map(key), g)
-                                                : reinterpret_cast<const scalar_t*>(request.ptrs);
+                                                : reinterpret_cast<const scalar_t*>(p.rope_turns);
                 const int bytes = copied ? 16 : 0;
                 attn::cp_async_16(dst + attn::swizzled_offset<head_dim>(off, d), source + d, bytes);
                 attn::cp_async_16(dst + attn::swizzled_offset<head_dim>(off, d + half), source + d + half, bytes);
@@ -686,7 +686,7 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
                     const bool copied = off < valid;
                     const scalar_t* source = copied
                         ? key_element<scalar_t, page_size>(p, request, p.key_offset, page_base + off, g)
-                        : reinterpret_cast<const scalar_t*>(request.ptrs);
+                        : reinterpret_cast<const scalar_t*>(p.rope_turns);
                     const int bytes = copied ? 16 : 0;
                     attn::cp_async_16(sK + attn::swizzled_offset<head_dim>(kp * page_size + off, d), source + d, bytes);
                     attn::cp_async_16(
@@ -746,7 +746,7 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
                     const bool copied = off < valid;
                     const scalar_t* source = copied
                         ? key_element<scalar_t, page_size>(p, request, p.value_offset, page_base + off, g)
-                        : reinterpret_cast<const scalar_t*>(request.ptrs);
+                        : reinterpret_cast<const scalar_t*>(p.rope_turns);
                     attn::cp_async_16(
                         sV + attn::swizzled_offset<head_dim>(kp * page_size + off, d),
                         source + d,
@@ -2312,6 +2312,7 @@ at::Tensor run_selected(
     TORCH_CHECK(ratio >= 1 && call.page_size % ratio == 0, op, ": ratio must divide page_size");
     TORCH_CHECK(top_key_groups >= 0 && top_key_groups < int32_max, op, ": top_key_groups must not be negative");
     TORCH_CHECK(key_group_offset >= 0, op, ": key_group_offset must not be negative");
+    TORCH_CHECK(index_scale >= 0.0, op, ": index_scale must not be negative");
     TORCH_CHECK(max_context_window >= 1, op, ": max_context_window must be positive");
 
     const std::int64_t tokens = call.q.size(0);
