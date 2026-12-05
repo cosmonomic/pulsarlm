@@ -12,6 +12,19 @@ namespace pulsarlm::ops::testing {
 inline const at::Device device(at::kCUDA, 0);
 
 /*!
+ * @brief The bytes of a uint8 tensor at offset as a contiguous tensor of dtype and sizes, which shares the bytes.
+ */
+inline at::Tensor
+view_bytes(const at::Tensor& bytes, std::int64_t offset, at::ScalarType dtype, at::IntArrayRef sizes) {
+    std::int64_t numel = 1;
+    for (std::int64_t size : sizes) {
+        numel *= size;
+    }
+    const auto element_bytes = static_cast<std::int64_t>(c10::elementSize(dtype));
+    return bytes.narrow(0, offset, numel * element_bytes).view(dtype).view(sizes);
+}
+
+/*!
  * @brief Device memory that a test splits into blocks at byte offsets that the test chooses.
  */
 class block_memory {
@@ -31,12 +44,7 @@ class block_memory {
      * @brief The memory at offset as a contiguous tensor of dtype and sizes, which shares the memory.
      */
     at::Tensor view(std::int64_t offset, at::ScalarType dtype, at::IntArrayRef sizes) const {
-        std::int64_t numel = 1;
-        for (std::int64_t size : sizes) {
-            numel *= size;
-        }
-        const std::int64_t element_bytes = static_cast<std::int64_t>(c10::elementSize(dtype));
-        return this->storage.narrow(0, offset, numel * element_bytes).view(dtype).view(sizes);
+        return view_bytes(this->storage, offset, dtype, sizes);
     }
 
   private:

@@ -45,6 +45,7 @@ struct index_case {
     double index_partial_rotary_factor;
     double index_scale;
     index_fill_type fill;
+    std::int64_t max_context_window;
 };
 
 /*!
@@ -107,6 +108,81 @@ struct attention_case {
 };
 
 /*!
+ * @brief One request of a generated case: the number of positions before its first input token and its input tokens.
+ */
+struct request_spec {
+    std::int64_t history;
+    std::int64_t tokens;
+};
+
+/*!
+ * @brief A case with rows block lists of page_size blocks per request. In row k, the RoPE positions of a request whose
+ * history reaches past its first block skip 5 × k positions after the first block, so the rows differ in their RoPE
+ * positions and have gaps. Each list ends with one block past the end of its request.
+ */
+attention_case generated_case(
+    at::ScalarType dtype,
+    std::int64_t page_size,
+    std::int64_t head_dim,
+    std::int64_t kv_heads,
+    std::int64_t group,
+    std::int64_t rows,
+    std::int64_t draft_slots,
+    std::size_t max_running_requests,
+    const std::vector<request_spec>& requests,
+    std::int64_t padding_tokens,
+    std::int64_t window
+) {
+    attention_case c{
+        dtype,
+        page_size,
+        head_dim,
+        kv_heads,
+        group,
+        max_running_requests,
+        draft_slots,
+        {},
+        padding_tokens,
+        std::vector<std::vector<std::int64_t>>(
+            static_cast<std::size_t>(rows),
+            std::vector<std::int64_t>(max_running_requests, 0)
+        ),
+        std::vector<std::vector<std::vector<std::int64_t>>>(static_cast<std::size_t>(rows)),
+        {},
+        false,
+        false,
+        rope_parameters{10000.0, 1.0, std::nullopt},
+        0,
+        group,
+        window,
+        std::nullopt,
+    };
+    for (const request_spec& request : requests) {
+        c.token_counts.push_back(request.tokens);
+    }
+    for (std::int64_t row = 0; row < rows; row++) {
+        const std::int64_t gap = 5 * row;
+        for (std::size_t r = 0; r < requests.size(); r++) {
+            std::vector<std::int64_t> starts{0};
+            if (requests[r].tokens > 0) {
+                const std::int64_t skipped = requests[r].history >= page_size ? gap : 0;
+                const std::int64_t first = requests[r].history + skipped;
+                const std::int64_t last = first + requests[r].tokens - 1;
+                c.rope_positions[row][r] = first;
+                std::int64_t start = page_size + skipped;
+                while (start <= last) {
+                    starts.push_back(start);
+                    start += page_size;
+                }
+                starts.push_back(start);
+            }
+            c.block_starts[row].push_back(starts);
+        }
+    }
+    return c;
+}
+
+/*!
  * @brief The tolerance of outputs and scores. The op may round the rotated queries and keys to the dtype, which moves a
  * score of magnitude about 1 by about 2^-8 in bfloat16 and 2^-11 in float16, and rounds the output to the dtype.
  */
@@ -125,9 +201,24 @@ std::int64_t block_count(const std::vector<std::vector<std::vector<std::int64_t>
 }
 
 /*!
+ * @brief The slots [first, end) of a block at start that hold keys an input token of a request may read.
+ */
+std::pair<std::int64_t, std::int64_t>
+readable_slots(const attention_case& c, std::int64_t start, std::int64_t count, std::int64_t first_position) {
+    if (count == 0) {
+        return {0, 0};
+    }
+    const std::int64_t last = first_position + count - 1;
+    const std::int64_t earliest = c.window > 0 ? first_position - c.window + 1 : 0;
+    const std::int64_t first = std::clamp<std::int64_t>(earliest - start, 0, c.page_size);
+    const std::int64_t end = std::clamp<std::int64_t>(last - start + 1, 0, c.page_size);
+    return {first, std::max(first, end)};
+}
+
+/*!
  * @brief Block memory, sequence tensors, queries and mass weights of an attention_case, filled with random keys and
- * values. Every key and value that no input token attends has the value unread_value. With an index_case, the rows
- * after the kv rows are the index key rows, one per KV head, with the block starts of the kv row of that KV head.
+ * values. Every key and value that no input token reads has the value unread_value. With an index_case, the rows after
+ * the kv rows are the index key rows, one per KV head, with the block starts of the kv row of that KV head.
  */
 class attention_batch {
   public:
@@ -152,6 +243,7 @@ class attention_batch {
       index_queries(this->make_index_queries()) {
         this->fill_blocks();
         this->fill_key_groups();
+        this->host_memory = this->memory.bytes().cpu();
     }
 
     std::int64_t key_offset() const {
@@ -187,33 +279,40 @@ class attention_batch {
     }
 
     /*!
-     * @brief The keys of the block as [page_size, heads per block, head_dim].
+     * @brief The keys of the block as [page_size, heads per block, head_dim], on the device.
      */
     at::Tensor keys(std::int64_t block_offset) const {
-        return this->memory.view(
-            block_offset + this->key_offset(),
-            this->c.dtype,
-            {this->c.page_size, this->c.heads_per_block(), this->c.head_dim}
-        );
+        return this->memory.view(block_offset + this->key_offset(), this->c.dtype, this->kv_sizes());
     }
 
     at::Tensor values(std::int64_t block_offset) const {
-        return this->memory.view(
-            block_offset + this->value_offset(),
-            this->c.dtype,
-            {this->c.page_size, this->c.heads_per_block(), this->c.head_dim}
-        );
+        return this->memory.view(block_offset + this->value_offset(), this->c.dtype, this->kv_sizes());
     }
 
     /*!
-     * @brief The key groups of an index key block as [page_size / ratio, index_head_dim].
+     * @brief The keys and the values of the block as fp32 [page_size, heads per block, head_dim], on the host.
      */
-    at::Tensor key_groups(std::int64_t block_offset) const {
-        return this->memory.view(
-            block_offset + this->key_group_offset(),
-            this->c.dtype,
-            {this->c.page_size / this->c.index->ratio, this->c.index->index_head_dim}
-        );
+    at::Tensor host_keys(std::int64_t block_offset) const {
+        return view_bytes(this->host_memory, block_offset + this->key_offset(), this->c.dtype, this->kv_sizes())
+            .to(at::kFloat);
+    }
+
+    at::Tensor host_values(std::int64_t block_offset) const {
+        return view_bytes(this->host_memory, block_offset + this->value_offset(), this->c.dtype, this->kv_sizes())
+            .to(at::kFloat);
+    }
+
+    /*!
+     * @brief The key groups of an index key block as fp32 [page_size / ratio, index_head_dim], on the host.
+     */
+    at::Tensor host_key_groups(std::int64_t block_offset) const {
+        return view_bytes(
+                   this->host_memory,
+                   block_offset + this->key_group_offset(),
+                   this->c.dtype,
+                   {this->c.page_size / this->c.index->ratio, this->c.index->index_head_dim}
+        )
+            .to(at::kFloat);
     }
 
     const attention_case& c;
@@ -228,8 +327,13 @@ class attention_batch {
     at::Tensor weights;
     std::optional<at::Tensor> k_norm_weight;
     at::Tensor index_queries;
+    at::Tensor host_memory;
 
   private:
+    std::vector<std::int64_t> kv_sizes() const {
+        return {this->c.page_size, this->c.heads_per_block(), this->c.head_dim};
+    }
+
     static std::array<std::size_t, 4> make_kv_layout(const attention_case& c) {
         const auto bytes = static_cast<std::size_t>(c.page_size * c.heads_per_block() * c.head_dim) *
             c10::elementSize(c.dtype);
@@ -306,25 +410,17 @@ class attention_batch {
     }
 
     void fill_blocks() {
+        const std::int64_t element_bytes = static_cast<std::int64_t>(c10::elementSize(this->c.dtype));
+        this->memory.view(0, this->c.dtype, {this->memory.bytes().size(0) / element_bytes}).normal_();
         for (std::int64_t row = 0; row < this->c.rows(); row++) {
             for (std::size_t request = 0; request < this->lists[row].size(); request++) {
                 const std::int64_t count = this->c.token_count(request);
-                const std::int64_t first = this->c.rope_positions[row][request];
-                const std::int64_t last = first + count - 1;
-                const std::int64_t earliest = this->c.window > 0 ? first - this->c.window + 1 : 0;
+                const std::int64_t first_position = this->c.rope_positions[row][request];
                 for (const auto& [offset, start] : this->lists[row][request]) {
-                    at::Tensor block_keys = this->keys(offset);
-                    at::Tensor block_values = this->values(offset);
-                    block_keys.copy_(at::randn(block_keys.sizes(), at::device(device).dtype(this->c.dtype)));
-                    if (!this->c.shared_values) {
-                        block_values.copy_(at::randn(block_values.sizes(), at::device(device).dtype(this->c.dtype)));
-                    }
-                    for (std::int64_t index = 0; index < this->c.page_size; index++) {
-                        const std::int64_t position = start + index;
-                        if (count == 0 || position > last || position < earliest) {
-                            block_keys[index].fill_(unread_value);
-                            block_values[index].fill_(unread_value);
-                        }
+                    const auto [first, end] = readable_slots(this->c, start, count, first_position);
+                    for (const at::Tensor& tensor : {this->keys(offset), this->values(offset)}) {
+                        tensor.slice(0, 0, first).fill_(unread_value);
+                        tensor.slice(0, end, this->c.page_size).fill_(unread_value);
                     }
                 }
             }
@@ -340,21 +436,23 @@ class attention_batch {
         for (std::int64_t row = this->c.rows(); row < 2 * this->c.rows(); row++) {
             for (const auto& blocks : this->lists[row]) {
                 for (const auto& [offset, start] : blocks) {
-                    at::Tensor groups = at::zeros({this->c.page_size / index.ratio, index.index_head_dim});
-                    for (std::int64_t g = 0; g < groups.size(0); g++) {
-                        if (index.fill == index_fill_type::integer_scores) {
-                            groups[g][0] = static_cast<double>(at::randint(1, 7, {1}).item<std::int64_t>());
-                        } else if (index.fill == index_fill_type::aligned_phases) {
+                    const std::int64_t group_count = this->c.page_size / index.ratio;
+                    at::Tensor groups = at::zeros({group_count, index.index_head_dim});
+                    if (index.fill == index_fill_type::integer_scores) {
+                        groups.select(1, 0).copy_(at::randint(1, 7, {group_count}).to(at::kFloat));
+                    } else if (index.fill == index_fill_type::aligned_phases) {
+                        for (std::int64_t g = 0; g < group_count; g++) {
                             const auto first = static_cast<double>(start + g * index.ratio);
-                            const double amplitude = next_amplitude;
+                            groups[g][0] = next_amplitude * std::cos(-first);
+                            groups[g][index.index_head_dim / 2] = next_amplitude * std::sin(-first);
                             next_amplitude += 3.0;
-                            groups[g][0] = amplitude * std::cos(-first);
-                            groups[g][index.index_head_dim / 2] = amplitude * std::sin(-first);
-                        } else {
-                            groups[g].copy_(at::randn({index.index_head_dim}));
                         }
+                    } else {
+                        groups.normal_();
                     }
-                    this->key_groups(offset).copy_(groups.to(this->c.dtype));
+                    this->memory
+                        .view(offset + this->key_group_offset(), this->c.dtype, {group_count, index.index_head_dim})
+                        .copy_(groups.to(this->c.dtype));
                 }
             }
         }
@@ -362,124 +460,93 @@ class attention_batch {
 };
 
 /*!
- * @brief The keys of one KV head and one request that some input token can attend, rotated to their RoPE positions and
- * rounded to the dtype, with their values, RoPE positions, the start of their block and the index of their block in
- * the segment of the row.
+ * @brief The keys of one KV head and one request that some input token can read, rotated to their RoPE positions and
+ * rounded to the dtype, with their values, RoPE positions, the start of their block and the index of their block among
+ * the blocks of the request.
  */
 struct request_keys {
     at::Tensor rotated_keys;  // fp32 [keys, head_dim]
     at::Tensor values;  // fp32 [keys, head_dim]
-    std::vector<std::int64_t> positions;
-    std::vector<std::int64_t> block_starts;
-    std::vector<std::int64_t> segment_blocks;
+    at::Tensor positions;  // int64 [keys]
+    at::Tensor block_starts;  // int64 [keys]
+    at::Tensor request_blocks;  // int64 [keys]
 };
 
 request_keys gather_keys(const attention_batch& b, std::int64_t kv_head, std::size_t request) {
     const attention_case& c = b.c;
     const std::int64_t row = c.row_of(kv_head);
     const std::int64_t count = c.token_count(request);
-    const std::int64_t first = c.rope_positions[row][request];
-    const std::int64_t last = first + count - 1;
-    const std::int64_t earliest = c.window > 0 ? first - c.window + 1 : 0;
-    const std::int64_t first_block = b.sequence.host_offsets[1 + row][request] -
-        b.sequence.host_offsets[1 + row].front();
+    const std::int64_t first_position = c.rope_positions[row][request];
     std::vector<at::Tensor> keys;
     std::vector<at::Tensor> values;
-    request_keys gathered;
+    std::vector<at::Tensor> positions;
+    std::vector<at::Tensor> starts;
+    std::vector<at::Tensor> blocks;
     for (std::size_t block = 0; block < b.lists[row][request].size(); block++) {
         const auto& [offset, start] = b.lists[row][request][block];
-        const at::Tensor block_keys = b.keys(offset).select(1, c.head_in_block(kv_head)).cpu().to(at::kFloat);
-        const at::Tensor block_values = b.values(offset).select(1, c.head_in_block(kv_head)).cpu().to(at::kFloat);
-        for (std::int64_t index = 0; index < c.page_size; index++) {
-            const std::int64_t position = start + index;
-            if (count > 0 && position <= last && position >= earliest) {
-                keys.push_back(block_keys[index]);
-                values.push_back(block_values[index]);
-                gathered.positions.push_back(position);
-                gathered.block_starts.push_back(start);
-                gathered.segment_blocks.push_back(first_block + static_cast<std::int64_t>(block));
-            }
+        const auto [first, end] = readable_slots(c, start, count, first_position);
+        if (first == end) {
+            continue;
         }
+        keys.push_back(b.host_keys(offset).select(1, c.head_in_block(kv_head)).slice(0, first, end));
+        values.push_back(b.host_values(offset).select(1, c.head_in_block(kv_head)).slice(0, first, end));
+        positions.push_back(at::arange(start + first, start + end, at::dtype(at::kLong)));
+        starts.push_back(at::full({end - first}, start, at::dtype(at::kLong)));
+        blocks.push_back(at::full({end - first}, static_cast<std::int64_t>(block), at::dtype(at::kLong)));
     }
+    request_keys gathered;
     if (keys.empty()) {
         gathered.rotated_keys = at::zeros({0, c.head_dim});
         gathered.values = at::zeros({0, c.head_dim});
+        gathered.positions = at::zeros({0}, at::dtype(at::kLong));
+        gathered.block_starts = at::zeros({0}, at::dtype(at::kLong));
+        gathered.request_blocks = at::zeros({0}, at::dtype(at::kLong));
         return gathered;
     }
-    at::Tensor stacked = at::stack(keys);
+    at::Tensor stacked = at::cat(keys);
     if (b.k_norm_weight.has_value()) {
         stacked = stacked * b.k_norm_weight->cpu();
     }
-    const at::Tensor positions = at::tensor(gathered.positions, at::dtype(at::kLong));
+    gathered.positions = at::cat(positions);
+    gathered.block_starts = at::cat(starts);
+    gathered.request_blocks = at::cat(blocks);
     gathered.rotated_keys = rope_rotate(
                                 stacked,
-                                positions,
+                                gathered.positions,
                                 c.rope.theta,
                                 c.rope.partial_rotary_factor,
                                 c.rope.llama3_scaling
     )
                                 .to(c.dtype)
                                 .to(at::kFloat);
-    gathered.values = at::stack(values);
+    gathered.values = at::cat(values);
     return gathered;
 }
 
 /*!
- * @brief The keys that one input token attends, as a mask over the keys of request_keys.
+ * @brief The keys that the input tokens of a request attend, bool [input tokens of the request, keys], for kv_head.
+ * tokens holds the batch index of each input token, and positions its RoPE position in the row of kv_head.
  */
-using key_mask = std::vector<bool>;
-
-/*!
- * @brief The mask of the keys that the input token at position of request attends, for kv_head.
- */
-using mask_function = std::function<key_mask(
+using mask_function = std::function<at::Tensor(
     const request_keys& keys,
     std::int64_t kv_head,
     std::size_t request,
-    std::int64_t token,
-    std::int64_t position
+    const at::Tensor& tokens,
+    const at::Tensor& positions
 )>;
 
-key_mask causal_mask(const attention_case& c, const request_keys& keys, std::int64_t position) {
-    key_mask mask;
-    for (std::int64_t key_position : keys.positions) {
-        mask.push_back(key_position <= position && (c.window == 0 || key_position >= position - c.window + 1));
+at::Tensor causal_mask(const attention_case& c, const request_keys& keys, const at::Tensor& positions) {
+    at::Tensor mask = keys.positions.unsqueeze(0) <= positions.unsqueeze(1);
+    if (c.window > 0) {
+        mask = mask & (keys.positions.unsqueeze(0) >= positions.unsqueeze(1) - c.window + 1);
     }
     return mask;
 }
 
-/*!
- * @brief The scaled scores [group, keys] of the query heads of kv_head for one input token, and the attention output
- * [group, head_dim] over the keys that mask selects.
- */
-std::pair<at::Tensor, at::Tensor> attend(
-    const attention_batch& b,
-    const request_keys& keys,
-    const key_mask& mask,
-    std::int64_t token,
-    std::int64_t kv_head,
-    std::int64_t position,
-    double scale
-) {
-    const attention_case& c = b.c;
-    const at::Tensor queries = b.q[token].slice(0, kv_head * c.group, (kv_head + 1) * c.group).cpu().to(at::kFloat);
-    const at::Tensor rotated = rope_rotate(
-        queries,
-        at::scalar_tensor(position, at::dtype(at::kLong)),
-        c.rope.theta,
-        c.rope.partial_rotary_factor,
-        c.rope.llama3_scaling
-    );
-    const at::Tensor scores = at::matmul(rotated, keys.rotated_keys.t()) * scale;
-    std::vector<std::int64_t> attended;
-    for (std::size_t key = 0; key < mask.size(); key++) {
-        if (mask[key]) {
-            attended.push_back(static_cast<std::int64_t>(key));
-        }
-    }
-    const at::Tensor index = at::tensor(attended, at::dtype(at::kLong));
-    const at::Tensor probabilities = at::softmax(scores.index_select(1, index), 1);
-    return {scores, at::matmul(probabilities, keys.values.index_select(0, index))};
+mask_function causal_masks(const attention_case& c) {
+    return [&c](const request_keys& keys, std::int64_t, std::size_t, const at::Tensor&, const at::Tensor& positions) {
+        return causal_mask(c, keys, positions);
+    };
 }
 
 /*!
@@ -530,15 +597,22 @@ expected_mass make_expected_mass(const attention_batch& b) {
 }
 
 /*!
- * @brief The reference output of the attention ops over the keys that mask selects and the expected mass of gqa and
+ * @brief The reference output of the attention ops over the keys that mask selects, and the expected mass of gqa and
  * qsa.
+ *
+ * For each KV head and request, the reference rotates the queries in fp32, computes the scaled scores of every key the
+ * request can read, the softmax over the keys of the mask, and the output. The mass of a block and a column sums, over
+ * the input tokens of the column that attend the block, the weight times the largest score over the keys of the block
+ * that the input token attends.
  */
 std::pair<at::Tensor, expected_mass>
 reference_attention(const attention_batch& b, double scale, const mask_function& mask) {
     const attention_case& c = b.c;
     at::Tensor output = at::zeros({c.total_tokens(), c.kv_heads * c.group, c.head_dim});
     expected_mass expected = make_expected_mass(b);
-    const at::Tensor weights = b.weights.cpu();
+    const at::Tensor weights = b.weights.cpu().to(at::kDouble);
+    const at::Tensor host_q = b.q.cpu().to(at::kFloat);
+    const double negative_infinity = -std::numeric_limits<double>::infinity();
     for (std::int64_t kv_head = 0; kv_head < c.kv_heads; kv_head++) {
         const std::int64_t row = c.row_of(kv_head);
         const auto& row_offsets = b.sequence.host_offsets[static_cast<std::size_t>(1 + row)];
@@ -548,59 +622,80 @@ reference_attention(const attention_batch& b, double scale, const mask_function&
                 continue;
             }
             const request_keys keys = gather_keys(b, kv_head, request);
-            const bool per_token = count <= c.draft_slots;
-            const std::int64_t first_block = row_offsets[request] - row_offsets.front();
-            const std::int64_t last_block = row_offsets[request + 1] - row_offsets.front();
-            auto mass_index = [&](std::int64_t block, std::int64_t column, std::int64_t g) {
-                return static_cast<std::size_t>(
-                    expected.mass_starts[1 + row] + (block * c.draft_slots + column) * c.mass_column_stride +
-                    c.mass_head_offset + g
-                );
-            };
-            auto norm_index = [&](std::int64_t block, std::int64_t column) {
-                return static_cast<std::size_t>(expected.norm_starts[1 + row] + block * c.draft_slots + column);
-            };
-            if (!c.weightless(request)) {
-                for (std::int64_t block = first_block; block < last_block; block++) {
-                    for (std::int64_t column = 0; column < (per_token ? count : 1); column++) {
-                        expected.norm_kinds[norm_index(block, column)] = expected_mass::kind_type::value;
-                        for (std::int64_t g = 0; g < c.group; g++) {
-                            expected.mass_kinds[mass_index(block, column, g)] = expected_mass::kind_type::value;
-                        }
-                    }
-                }
+            const std::int64_t first_token = b.host_request_offsets[request];
+            const at::Tensor tokens = at::arange(first_token, first_token + count, at::dtype(at::kLong));
+            const at::Tensor positions = c.rope_positions[row][request] + at::arange(count, at::dtype(at::kLong));
+            const at::Tensor token_mask = mask(keys, kv_head, request, tokens, positions);
+            const at::Tensor queries = host_q.slice(0, first_token, first_token + count)
+                                           .slice(1, kv_head * c.group, (kv_head + 1) * c.group);
+            const at::Tensor rotated = rope_rotate(
+                queries,
+                positions.unsqueeze(1),
+                c.rope.theta,
+                c.rope.partial_rotary_factor,
+                c.rope.llama3_scaling
+            );
+            const at::Tensor scores = at::matmul(rotated, keys.rotated_keys.t()) * scale;  // [tokens, group, keys]
+            const at::Tensor masked = scores.masked_fill(token_mask.logical_not().unsqueeze(1), negative_infinity);
+            output.slice(0, first_token, first_token + count)
+                .slice(1, kv_head * c.group, (kv_head + 1) * c.group)
+                .copy_(at::matmul(at::softmax(masked, 2), keys.values));
+            if (c.weightless(request)) {
+                continue;
             }
-            for (std::int64_t i = 0; i < count; i++) {
-                const std::int64_t token = b.host_request_offsets[request] + i;
-                const std::int64_t position = c.rope_positions[row][request] + i;
-                const key_mask token_mask = mask(keys, kv_head, request, token, position);
-                const auto [scores, attended] = attend(b, keys, token_mask, token, kv_head, position, scale);
-                output[token].slice(0, kv_head * c.group, (kv_head + 1) * c.group).copy_(attended);
-                if (c.weightless(request)) {
-                    continue;
-                }
-                const double weight = weights[token].item<double>();
-                const std::int64_t column = per_token ? i : 0;
-                for (std::int64_t block = first_block; block < last_block; block++) {
-                    std::vector<double> block_max(
-                        static_cast<std::size_t>(c.group),
-                        -std::numeric_limits<double>::infinity()
+            const std::int64_t request_blocks = row_offsets[request + 1] - row_offsets[request];
+            const std::int64_t first_block = row_offsets[request] - row_offsets.front();
+            const bool per_token = count <= c.draft_slots;
+            const std::int64_t columns = per_token ? count : 1;
+            const at::Tensor block_index = keys.request_blocks.view({1, 1, -1}).expand_as(masked);
+            const at::Tensor block_max = at::full(
+                                             {count, c.group, request_blocks},
+                                             negative_infinity,
+                                             at::dtype(at::kDouble)
+            )
+                                             .scatter_reduce(2, block_index, masked.to(at::kDouble), "amax", true);
+            const at::Tensor attended = at::zeros({count, request_blocks}, at::dtype(at::kLong))
+                                            .scatter_reduce(
+                                                1,
+                                                keys.request_blocks.unsqueeze(0).expand_as(token_mask),
+                                                token_mask.to(at::kLong),
+                                                "amax",
+                                                true
+                                            )
+                                            .to(at::kBool);
+            const at::Tensor token_weights = weights.slice(0, first_token, first_token + count);
+            const at::Tensor weighted = at::where(
+                attended.unsqueeze(1),
+                token_weights.view({count, 1, 1}) * block_max,
+                at::zeros({}, at::dtype(at::kDouble))
+            );
+            const at::Tensor column_index = per_token ? at::arange(count, at::dtype(at::kLong))
+                                                      : at::zeros({count}, at::dtype(at::kLong));
+            const at::Tensor column_mass = at::zeros({columns, c.group, request_blocks}, at::dtype(at::kDouble))
+                                               .index_add(0, column_index, weighted);
+            const at::Tensor column_norm = at::zeros({columns, request_blocks}, at::dtype(at::kDouble))
+                                               .index_add(
+                                                   0,
+                                                   column_index,
+                                                   at::where(attended, token_weights.unsqueeze(1), 0.0)
+                                               );
+            const auto mass_values = column_mass.accessor<double, 3>();
+            const auto norm_values = column_norm.accessor<double, 2>();
+            for (std::int64_t block = 0; block < request_blocks; block++) {
+                for (std::int64_t column = 0; column < columns; column++) {
+                    const auto norm_index = static_cast<std::size_t>(
+                        expected.norm_starts[1 + row] + (first_block + block) * c.draft_slots + column
                     );
-                    bool block_attended = false;
-                    for (std::size_t key = 0; key < token_mask.size(); key++) {
-                        if (token_mask[key] && keys.segment_blocks[key] == block) {
-                            block_attended = true;
-                            for (std::int64_t g = 0; g < c.group; g++) {
-                                block_max[g] = std::max(block_max[g], scores[g][key].item<double>());
-                            }
-                        }
-                    }
-                    if (!block_attended) {
-                        continue;
-                    }
-                    expected.norm[norm_index(block, column)] += weight;
+                    expected.norm[norm_index] = norm_values[column][block];
+                    expected.norm_kinds[norm_index] = expected_mass::kind_type::value;
                     for (std::int64_t g = 0; g < c.group; g++) {
-                        expected.mass[mass_index(block, column, g)] += weight * block_max[g];
+                        const auto mass_index = static_cast<std::size_t>(
+                            expected.mass_starts[1 + row] +
+                            ((first_block + block) * c.draft_slots + column) * c.mass_column_stride +
+                            c.mass_head_offset + g
+                        );
+                        expected.mass[mass_index] = mass_values[column][g][block];
+                        expected.mass_kinds[mass_index] = expected_mass::kind_type::value;
                     }
                 }
             }
@@ -609,20 +704,16 @@ reference_attention(const attention_batch& b, double scale, const mask_function&
     return {output, expected};
 }
 
-mask_function causal_masks(const attention_case& c) {
-    return [&c](const request_keys& keys, std::int64_t, std::size_t, std::int64_t, std::int64_t position) {
-        return causal_mask(c, keys, position);
-    };
-}
-
 void require_real_rows_close(const attention_batch& b, const at::Tensor& actual, const at::Tensor& expected) {
     const std::int64_t real_tokens = b.host_request_offsets.back();
     const double tol = tolerance(b.c.dtype);
     REQUIRE(actual.scalar_type() == b.c.dtype);
     REQUIRE((actual.sizes() == b.q.sizes()));
-    REQUIRE(
-        at::allclose(actual.slice(0, 0, real_tokens).cpu().to(at::kFloat), expected.slice(0, 0, real_tokens), tol, tol)
-    );
+    const at::Tensor real_actual = actual.slice(0, 0, real_tokens).cpu().to(at::kFloat);
+    const at::Tensor real_expected = expected.slice(0, 0, real_tokens);
+    const double max_difference = real_tokens == 0 ? 0.0 : (real_actual - real_expected).abs().max().item<double>();
+    CAPTURE(max_difference);
+    REQUIRE(at::allclose(real_actual, real_expected, tol, tol));
 }
 
 /*!
@@ -645,25 +736,49 @@ void require_mass(
     const auto norm_values = host_norm.accessor<float, 1>();
     const double tol = tolerance(b.c.dtype);
     REQUIRE(host_mass.size(0) == static_cast<std::int64_t>(expected.mass.size()));
+    std::int64_t mass_mismatches = 0;
+    std::int64_t first_mass_mismatch = -1;
     for (std::size_t i = 0; i < expected.mass.size(); i++) {
-        const float actual = mass_values[static_cast<std::int64_t>(i)];
-        if (expected.mass_kinds[i] == expected_mass::kind_type::untouched) {
-            REQUIRE(actual == sentinel);
-        } else if (expected.mass_kinds[i] == expected_mass::kind_type::value) {
-            REQUIRE(
+        const double actual = mass_values[static_cast<std::int64_t>(i)];
+        const bool matches = expected.mass_kinds[i] == expected_mass::kind_type::untouched
+            ? actual == sentinel
+            : expected.mass_kinds[i] == expected_mass::kind_type::unchecked ||
                 std::abs(actual - expected.mass[i]) <=
-                tol * static_cast<double>(max_column_tokens) + tol * std::abs(expected.mass[i])
-            );
+                    tol * static_cast<double>(max_column_tokens) + tol * std::abs(expected.mass[i]);
+        if (!matches) {
+            mass_mismatches++;
+            if (first_mass_mismatch < 0) {
+                first_mass_mismatch = static_cast<std::int64_t>(i);
+            }
         }
     }
+    const double first_mass_actual = first_mass_mismatch < 0 ? 0.0 : mass_values[first_mass_mismatch];
+    const double first_mass_expected = first_mass_mismatch < 0
+        ? 0.0
+        : expected.mass[static_cast<std::size_t>(first_mass_mismatch)];
+    CAPTURE(first_mass_mismatch, first_mass_actual, first_mass_expected);
+    REQUIRE(mass_mismatches == 0);
+    std::int64_t norm_mismatches = 0;
+    std::int64_t first_norm_mismatch = -1;
     for (std::size_t i = 0; i < expected.norm.size(); i++) {
-        const float actual = norm_values[static_cast<std::int64_t>(i)];
-        if (expected.norm_kinds[i] == expected_mass::kind_type::untouched) {
-            REQUIRE(actual == sentinel);
-        } else if (expected.norm_kinds[i] == expected_mass::kind_type::value) {
-            REQUIRE(std::abs(actual - expected.norm[i]) <= 1e-5 * (1.0 + expected.norm[i]));
+        const double actual = norm_values[static_cast<std::int64_t>(i)];
+        const bool matches = expected.norm_kinds[i] == expected_mass::kind_type::untouched
+            ? actual == sentinel
+            : expected.norm_kinds[i] == expected_mass::kind_type::unchecked ||
+                std::abs(actual - expected.norm[i]) <= 1e-5 * (1.0 + expected.norm[i]);
+        if (!matches) {
+            norm_mismatches++;
+            if (first_norm_mismatch < 0) {
+                first_norm_mismatch = static_cast<std::int64_t>(i);
+            }
         }
     }
+    const double first_norm_actual = first_norm_mismatch < 0 ? 0.0 : norm_values[first_norm_mismatch];
+    const double first_norm_expected = first_norm_mismatch < 0
+        ? 0.0
+        : expected.norm[static_cast<std::size_t>(first_norm_mismatch)];
+    CAPTURE(first_norm_mismatch, first_norm_actual, first_norm_expected);
+    REQUIRE(norm_mismatches == 0);
 }
 
 double scale_of(const attention_case& c) {
@@ -735,6 +850,17 @@ void check_gqa(const attention_case& c) {
     REQUIRE(measured.counters.eq(0).all().item<bool>());
 }
 
+void require_bitwise_equal(
+    const attention_batch& b,
+    const measured_attention& first,
+    const measured_attention& second
+) {
+    const std::int64_t real_tokens = b.host_request_offsets.back();
+    REQUIRE(at::equal(first.output.slice(0, 0, real_tokens), second.output.slice(0, 0, real_tokens)));
+    REQUIRE(at::equal(first.mass, second.mass));
+    REQUIRE(at::equal(first.norm, second.norm));
+}
+
 /*!
  * @brief Two KV heads over two query heads each, with a decode request, a request verifying drafts, a prefill chunk, a
  * request without input tokens and a slot past the real requests. The block lists differ per KV head, have gaps
@@ -765,6 +891,13 @@ attention_case mixed_case(at::ScalarType dtype) {
         0,
         std::nullopt,
     };
+}
+
+/*!
+ * @brief A decode, a verify and a prefill request and a request without input tokens, for the shape tests.
+ */
+std::vector<request_spec> mixed_requests() {
+    return {{40, 1}, {7, 3}, {3, 21}, {0, 0}};
 }
 
 }  // namespace
@@ -832,6 +965,63 @@ TEST_CASE("gqa with eight query heads per KV head and a head dim of 128 matches 
     check_gqa(c);
 }
 
+TEST_CASE("gqa with a page size of 32 and head dims of 256 and 512 matches the reference") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(17);
+    for (std::int64_t head_dim : {256, 512}) {
+        for (at::ScalarType dtype : {at::kBFloat16, at::kHalf}) {
+            CAPTURE(head_dim, dtype);
+            check_gqa(generated_case(dtype, 32, head_dim, 2, 2, 2, 4, 5, mixed_requests(), 2, 0));
+        }
+    }
+}
+
+TEST_CASE("gqa with sixteen query heads per KV head matches the reference") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(18);
+    for (std::int64_t page_size : {16, 32}) {
+        CAPTURE(page_size);
+        check_gqa(generated_case(at::kBFloat16, page_size, 128, 2, 16, 2, 4, 5, mixed_requests(), 2, 0));
+    }
+}
+
+TEST_CASE("gqa decodes on the kernel without splits when the requests times the KV heads fill the device") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(19);
+    std::vector<request_spec> requests;
+    for (std::int64_t r = 0; r < 1024; r++) {
+        requests.push_back(request_spec{(r * 7) % 61, 1});
+    }
+    check_gqa(generated_case(at::kBFloat16, 16, 128, 2, 2, 2, 4, 1024, requests, 0, 0));
+}
+
+namespace {
+
+/*!
+ * @brief A decode request over thousands of keys, a prefill chunk of 700 input tokens after 2000 keys, and a verify
+ * request after 1500 keys.
+ */
+attention_case long_case(at::ScalarType dtype, std::int64_t page_size, std::int64_t head_dim) {
+    return generated_case(dtype, page_size, head_dim, 2, 2, 2, 4, 3, {{3500, 1}, {2000, 700}, {1500, 3}}, 1, 0);
+}
+
+}  // namespace
+
+TEST_CASE("gqa matches the reference over thousands of keys, with key tiles smaller and larger than a page") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(20);
+    check_gqa(long_case(at::kBFloat16, 16, 128));
+    check_gqa(long_case(at::kBFloat16, 32, 512));
+}
+
 TEST_CASE("gqa returns bitwise equal outputs, mass and norms in two runs on the same batch") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
@@ -840,12 +1030,18 @@ TEST_CASE("gqa returns bitwise equal outputs, mass and norms in two runs on the 
     const attention_case c = mixed_case(at::kBFloat16);
     const attention_batch b(c);
     const expected_mass layout = make_expected_mass(b);
-    const measured_attention first = run_gqa(b, layout);
-    const measured_attention second = run_gqa(b, layout);
-    const std::int64_t real_tokens = b.host_request_offsets.back();
-    REQUIRE(at::equal(first.output.slice(0, 0, real_tokens), second.output.slice(0, 0, real_tokens)));
-    REQUIRE(at::equal(first.mass, second.mass));
-    REQUIRE(at::equal(first.norm, second.norm));
+    require_bitwise_equal(b, run_gqa(b, layout), run_gqa(b, layout));
+}
+
+TEST_CASE("gqa returns bitwise equal outputs, mass and norms in two runs over thousands of keys") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(21);
+    const attention_case c = long_case(at::kBFloat16, 32, 512);
+    const attention_batch b(c);
+    const expected_mass layout = make_expected_mass(b);
+    require_bitwise_equal(b, run_gqa(b, layout), run_gqa(b, layout));
 }
 
 TEST_CASE("draft_gqa returns the output of gqa") {
@@ -928,6 +1124,12 @@ at::Tensor run_swa(const attention_batch& b) {
     );
 }
 
+void check_swa(const attention_case& c) {
+    const attention_batch b(c);
+    const auto [expected_output, expected] = reference_attention(b, scale_of(c), causal_masks(c));
+    require_real_rows_close(b, run_swa(b), expected_output);
+}
+
 }  // namespace
 
 TEST_CASE("swa attends the keys in the window of each input token, with every KV head in one block") {
@@ -937,10 +1139,23 @@ TEST_CASE("swa attends the keys in the window of each input token, with every KV
     at::manual_seed(9);
     for (std::int64_t window : {1, 5, 16, 17, 40}) {
         for (at::ScalarType dtype : {at::kBFloat16, at::kHalf}) {
-            const attention_case c = window_case(dtype, window);
-            const attention_batch b(c);
-            const auto [expected_output, expected] = reference_attention(b, scale_of(c), causal_masks(c));
-            require_real_rows_close(b, run_swa(b), expected_output);
+            CAPTURE(window, dtype);
+            check_swa(window_case(dtype, window));
+        }
+    }
+}
+
+TEST_CASE("swa with a page size of 32 and head dims of 256 and 512 matches the reference") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(22);
+    for (std::int64_t head_dim : {256, 512}) {
+        for (std::int64_t window : {7, 40}) {
+            for (at::ScalarType dtype : {at::kBFloat16, at::kHalf}) {
+                CAPTURE(head_dim, window, dtype);
+                check_swa(generated_case(dtype, 32, head_dim, 2, 2, 1, 4, 5, mixed_requests(), 2, window));
+            }
         }
     }
 }
@@ -948,94 +1163,99 @@ TEST_CASE("swa attends the keys in the window of each input token, with every KV
 namespace {
 
 /*!
- * @brief x [rows, dim] rotated to position in the rotate_half convention with the frequencies of rope_parameters, with
- * cos and sin rounded to dtype, as qsa rotates the index queries and the key groups.
+ * @brief x [rows, ..., dim] with row i rotated to positions[i] in the rotate_half convention with the frequencies of
+ * rope_parameters, with cos and sin rounded to dtype, as qsa rotates the index queries and the key groups.
  */
 at::Tensor index_rotate(
     const at::Tensor& x,
-    std::int64_t position,
+    const at::Tensor& positions,
     double theta,
     double partial_rotary_factor,
     at::ScalarType dtype
 ) {
-    const std::int64_t dim = x.size(1);
+    const std::int64_t dim = x.size(-1);
     const std::int64_t half = dim / 2;
     const auto rotated_pairs = static_cast<std::int64_t>(
         std::floor(partial_rotary_factor * static_cast<double>(dim) / 2.0)
     );
-    at::Tensor rotated = x.clone();
-    for (std::int64_t pair = 0; pair < rotated_pairs; pair++) {
-        const double angle = static_cast<double>(position) *
-            std::pow(theta, -2.0 * static_cast<double>(pair) / static_cast<double>(dim));
-        const float cos_angle = at::scalar_tensor(std::cos(angle)).to(dtype).item<float>();
-        const float sin_angle = at::scalar_tensor(std::sin(angle)).to(dtype).item<float>();
-        const at::Tensor lo = x.select(1, pair);
-        const at::Tensor hi = x.select(1, pair + half);
-        rotated.select(1, pair).copy_(lo * cos_angle - hi * sin_angle);
-        rotated.select(1, pair + half).copy_(hi * cos_angle + lo * sin_angle);
+    if (rotated_pairs == 0) {
+        return x;
     }
+    const at::Tensor frequencies = at::pow(
+        theta,
+        at::arange(rotated_pairs, at::dtype(at::kDouble)) * (-2.0 / static_cast<double>(dim))
+    );
+    const at::Tensor angles = positions.to(at::kDouble).unsqueeze(1) * frequencies.unsqueeze(0);
+    std::vector<std::int64_t> shape(static_cast<std::size_t>(x.dim()), 1);
+    shape.front() = x.size(0);
+    shape.back() = rotated_pairs;
+    const at::Tensor cos_angles = at::cos(angles).to(dtype).to(at::kFloat).view(shape);
+    const at::Tensor sin_angles = at::sin(angles).to(dtype).to(at::kFloat).view(shape);
+    const at::Tensor lo = x.narrow(-1, 0, rotated_pairs);
+    const at::Tensor hi = x.narrow(-1, half, rotated_pairs);
+    at::Tensor rotated = x.clone();
+    rotated.narrow(-1, 0, rotated_pairs).copy_(lo * cos_angles - hi * sin_angles);
+    rotated.narrow(-1, half, rotated_pairs).copy_(hi * cos_angles + lo * sin_angles);
     return rotated;
 }
 
 /*!
- * @brief The key group of index key block position in a request, with its score for one input token.
+ * @brief The selection mask of qsa: the keys that each input token of request attends, for kv_head.
+ *
+ * The reference scores every complete key group of the index key row of kv_head, sorts the key groups by score with
+ * the lower position first among equal scores, takes the first min(top_key_groups, complete key groups), adds the key
+ * group that contains the position of the input token, and keeps the keys of the selected key groups at most at that
+ * position.
  */
-struct scored_key_group {
-    double score;
-    std::int64_t first_position;
-};
-
-/*!
- * @brief The selection of qsa: the first positions of the key groups that the input token at position selects, for
- * kv_head and request.
- */
-std::vector<std::int64_t> select_key_groups(
+at::Tensor selection_mask(
     const attention_batch& b,
+    const request_keys& keys,
     std::int64_t kv_head,
     std::size_t request,
-    std::int64_t token,
-    std::int64_t position
+    const at::Tensor& tokens,
+    const at::Tensor& positions
 ) {
     const attention_case& c = b.c;
     const index_case& index = *c.index;
-    const at::Tensor queries = index_rotate(
-        b.index_queries[token].cpu().to(at::kFloat),
-        position,
+    std::vector<at::Tensor> groups;
+    std::vector<at::Tensor> firsts;
+    for (const auto& [offset, start] : b.lists[static_cast<std::size_t>(c.rows() + kv_head)][request]) {
+        groups.push_back(b.host_key_groups(offset));
+        firsts.push_back(at::arange(start, start + c.page_size, index.ratio, at::dtype(at::kLong)));
+    }
+    const at::Tensor group_firsts = at::cat(firsts);  // [key groups]
+    const at::Tensor rotated_groups = index_rotate(
+        at::cat(groups),
+        group_firsts,
         index.index_theta,
         index.index_partial_rotary_factor,
         c.dtype
     );
-    std::vector<scored_key_group> complete;
-    std::vector<std::int64_t> selected;
-    for (const auto& [offset, start] : b.lists[static_cast<std::size_t>(c.rows() + kv_head)][request]) {
-        const at::Tensor groups = b.key_groups(offset).cpu().to(at::kFloat);
-        for (std::int64_t g = 0; g < groups.size(0); g++) {
-            const std::int64_t first = start + g * index.ratio;
-            if (first <= position && position < first + index.ratio) {
-                selected.push_back(first);
-            }
-            if (first + index.ratio - 1 > position) {
-                continue;
-            }
-            const at::Tensor key_group = index_rotate(
-                groups[g].unsqueeze(0),
-                first,
-                index.index_theta,
-                index.index_partial_rotary_factor,
-                c.dtype
-            );
-            const double score = index.index_scale * at::relu(at::matmul(queries, key_group[0])).sum().item<double>();
-            complete.push_back(scored_key_group{score, first});
-        }
-    }
-    std::stable_sort(complete.begin(), complete.end(), [](const scored_key_group& a, const scored_key_group& z) {
-        return a.score > z.score || (a.score == z.score && a.first_position < z.first_position);
-    });
-    const std::size_t taken = std::min(complete.size(), static_cast<std::size_t>(index.top_key_groups));
-    for (std::size_t i = 0; i < taken; i++) {
-        selected.push_back(complete[i].first_position);
-    }
-    return selected;
+    const at::Tensor queries = index_rotate(
+        b.index_queries.cpu().to(at::kFloat).index_select(0, tokens),
+        positions,
+        index.index_theta,
+        index.index_partial_rotary_factor,
+        c.dtype
+    );  // [tokens, index heads, dim]
+    const at::Tensor scores = at::relu(at::matmul(queries, rotated_groups.t())).sum(1).to(at::kDouble) *
+        index.index_scale;  // [tokens, groups]
+    const at::Tensor complete = (group_firsts + index.ratio - 1).unsqueeze(0) <= positions.unsqueeze(1);
+    const at::Tensor ranked = scores.masked_fill(complete.logical_not(), -std::numeric_limits<double>::infinity());
+    const auto [sorted, order] = at::sort(ranked, true, 1, true);
+    const at::Tensor taken = at::minimum(
+        complete.sum(1),
+        at::full({tokens.size(0)}, index.top_key_groups, at::dtype(at::kLong))
+    );
+    const at::Tensor in_rank = at::arange(group_firsts.size(0), at::dtype(at::kLong)).unsqueeze(0) < taken.unsqueeze(1);
+    at::Tensor selected = at::zeros_like(in_rank).scatter(1, order, in_rank);
+    const at::Tensor containing = (group_firsts.unsqueeze(0) <= positions.unsqueeze(1)) &
+        (positions.unsqueeze(1) < (group_firsts + index.ratio).unsqueeze(0));
+    selected = selected | containing;
+    const at::Tensor key_group_firsts = keys.block_starts +
+        at::div(keys.positions - keys.block_starts, index.ratio, "floor") * index.ratio;
+    const at::Tensor key_groups = at::searchsorted(group_firsts, key_group_firsts);
+    return selected.index_select(1, key_groups) & (keys.positions.unsqueeze(0) <= positions.unsqueeze(1));
 }
 
 mask_function selection_masks(const attention_batch& b) {
@@ -1043,30 +1263,17 @@ mask_function selection_masks(const attention_batch& b) {
                const request_keys& keys,
                std::int64_t kv_head,
                std::size_t request,
-               std::int64_t token,
-               std::int64_t position
-           ) {
-        const std::vector<std::int64_t> selected = select_key_groups(b, kv_head, request, token, position);
-        const std::int64_t ratio = b.c.index->ratio;
-        key_mask mask;
-        for (std::size_t key = 0; key < keys.positions.size(); key++) {
-            const std::int64_t start = keys.block_starts[key];
-            const std::int64_t first = start + (keys.positions[key] - start) / ratio * ratio;
-            mask.push_back(
-                keys.positions[key] <= position && std::find(selected.begin(), selected.end(), first) != selected.end()
-            );
-        }
-        return mask;
-    };
+               const at::Tensor& tokens,
+               const at::Tensor& positions
+           ) { return selection_mask(b, keys, kv_head, request, tokens, positions); };
 }
 
 /*!
- * @brief The mixed batch of gqa with one index key row per KV head, a ratio of 4 and up to 3 complete key groups per
- * input token.
+ * @brief The mixed batch of gqa with one index key row per KV head and a ratio of 4.
  */
 attention_case qsa_case(at::ScalarType dtype, index_fill_type fill, std::int64_t top_key_groups) {
     attention_case c = mixed_case(dtype);
-    c.index = index_case{4, 2, 32, top_key_groups, 10000.0, 0.0, 1.0, fill};
+    c.index = index_case{4, 2, 32, top_key_groups, 10000.0, 0.0, 1.0, fill, 256};
     return c;
 }
 
@@ -1094,7 +1301,7 @@ attention_case aligned_qsa_case(at::ScalarType dtype) {
         0,
         2,
         0,
-        index_case{4, 2, 32, 2, 10000.0, 1.0, 1.0, index_fill_type::aligned_phases},
+        index_case{4, 2, 32, 2, 10000.0, 1.0, 1.0, index_fill_type::aligned_phases, 256},
     };
 }
 
@@ -1119,7 +1326,7 @@ measured_attention run_qsa(const attention_batch& b, const expected_mass& layout
         b.key_group_offset(),
         index.ratio,
         index.top_key_groups,
-        256,
+        index.max_context_window,
         c.rope.theta,
         c.rope.partial_rotary_factor,
         c.rope.llama3_scaling,
@@ -1144,6 +1351,31 @@ void check_qsa(const attention_case& c) {
     require_real_rows_close(b, measured.output, expected_output);
     require_mass(b, expected, measured.mass, measured.norm);
     REQUIRE(measured.counters.eq(0).all().item<bool>());
+}
+
+/*!
+ * @brief A generated case of two KV heads with one index key row per KV head, integer scores and ratio, top_key_groups
+ * and max_context_window as given.
+ */
+attention_case generated_qsa_case(
+    const std::vector<request_spec>& requests,
+    std::int64_t ratio,
+    std::int64_t top_key_groups,
+    std::int64_t max_context_window
+) {
+    attention_case c = generated_case(at::kBFloat16, 16, 64, 2, 2, 2, 4, requests.size() + 1, requests, 2, 0);
+    c.index = index_case{
+        ratio,
+        2,
+        32,
+        top_key_groups,
+        10000.0,
+        0.0,
+        1.0,
+        index_fill_type::integer_scores,
+        max_context_window,
+    };
+    return c;
 }
 
 }  // namespace
@@ -1173,6 +1405,14 @@ TEST_CASE("qsa attends every earlier key when top_key_groups exceeds the number 
     check_qsa(qsa_case(at::kBFloat16, index_fill_type::integer_scores, 100));
 }
 
+TEST_CASE("qsa attends only the key group that contains the position of an input token when top_key_groups is 0") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(23);
+    check_qsa(qsa_case(at::kBFloat16, index_fill_type::integer_scores, 0));
+}
+
 TEST_CASE("qsa rotates the index queries to their positions and the key groups to their first positions") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
@@ -1180,6 +1420,50 @@ TEST_CASE("qsa rotates the index queries to their positions and the key groups t
     at::manual_seed(13);
     check_qsa(aligned_qsa_case(at::kBFloat16));
     check_qsa(aligned_qsa_case(at::kHalf));
+}
+
+TEST_CASE("qsa selects among more than 1024 complete key groups of one input token") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(24);
+    check_qsa(generated_qsa_case({{2100, 1}, {1500, 3}, {1300, 9}}, 1, 64, 4096));
+}
+
+namespace {
+
+/*!
+ * @brief A prefill chunk of 300 input tokens, a verify request and a decode request, with ratio 1 and a
+ * max_context_window of 2^17, so that the scores of all input tokens do not fit one chunk of 2^26 scores.
+ */
+attention_case chunked_qsa_case() {
+    return generated_qsa_case({{100, 300}, {50, 3}, {80, 1}}, 1, 16, std::int64_t{1} << 17);
+}
+
+}  // namespace
+
+TEST_CASE("qsa scores the input tokens in several chunks, with prefill and verify requests") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(25);
+    const attention_case c = chunked_qsa_case();
+    const std::int64_t max_groups = c.index->max_context_window / c.index->ratio + 1;
+    const std::int64_t chunk_tokens = (std::int64_t{1} << 26) / (c.rows() * max_groups);
+    CAPTURE(chunk_tokens);
+    REQUIRE(chunk_tokens < c.total_tokens());
+    check_qsa(c);
+}
+
+TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs over several score chunks") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(26);
+    const attention_case c = chunked_qsa_case();
+    const attention_batch b(c);
+    const expected_mass layout = make_expected_mass(b);
+    require_bitwise_equal(b, run_qsa(b, layout), run_qsa(b, layout));
 }
 
 TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs, and draft_qsa returns the output of qsa") {
@@ -1191,11 +1475,7 @@ TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs, and dr
     const attention_batch b(c);
     const expected_mass layout = make_expected_mass(b);
     const measured_attention first = run_qsa(b, layout);
-    const measured_attention second = run_qsa(b, layout);
-    const std::int64_t real_tokens = b.host_request_offsets.back();
-    REQUIRE(at::equal(first.output.slice(0, 0, real_tokens), second.output.slice(0, 0, real_tokens)));
-    REQUIRE(at::equal(first.mass, second.mass));
-    REQUIRE(at::equal(first.norm, second.norm));
+    require_bitwise_equal(b, first, run_qsa(b, layout));
     const index_case& index = *c.index;
     const at::Tensor draft = cuda::attention::draft_qsa(
         b.q,
@@ -1212,7 +1492,7 @@ TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs, and dr
         b.key_group_offset(),
         index.ratio,
         index.top_key_groups,
-        256,
+        index.max_context_window,
         c.rope.theta,
         c.rope.partial_rotary_factor,
         c.rope.llama3_scaling,
@@ -1221,6 +1501,7 @@ TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs, and dr
         index.index_partial_rotary_factor,
         index.index_scale
     );
+    const std::int64_t real_tokens = b.host_request_offsets.back();
     REQUIRE(at::equal(draft.slice(0, 0, real_tokens), first.output.slice(0, 0, real_tokens)));
 }
 
