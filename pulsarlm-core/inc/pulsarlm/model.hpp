@@ -3,6 +3,7 @@
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -99,6 +100,27 @@ using block_descriptor = std::variant<
     recurrent_state_block_descriptor,
     index_key_block_descriptor,
     draft_kv_block_descriptor>;
+
+/*!
+ * @brief Places tensors one after another in a block. Each tensor starts at the smallest multiple of 16 bytes that is
+ * not before the end of the previous tensor.
+ *
+ * @param tensor_bytes The number of bytes of each tensor, in the order of the tensors in the block.
+ * @return The byte offset of each tensor in the block, followed by the number of bytes of the block, which is the end
+ * of the last tensor rounded up to a multiple of 16.
+ */
+template <std::size_t tensors>
+constexpr std::array<std::size_t, tensors + 1> block_offsets(const std::size_t (&tensor_bytes)[tensors]) {
+    constexpr std::size_t alignment = 16;
+    std::array<std::size_t, tensors + 1> offsets{};
+    std::size_t end = 0;
+    for (std::size_t tensor = 0; tensor < tensors; tensor++) {
+        offsets[tensor] = (end + alignment - 1) / alignment * alignment;
+        end = offsets[tensor] + tensor_bytes[tensor];
+    }
+    offsets[tensors] = (end + alignment - 1) / alignment * alignment;
+    return offsets;
+}
 
 struct batch {
     /*!
