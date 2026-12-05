@@ -870,9 +870,12 @@ template <typename scalar_t, int page_size, int head_dim> constexpr std::size_t 
  * and a fixed order of additions.
  */
 template <typename scalar_t, int page_size, int head_dim, bool bf16>
-__global__ void __launch_bounds__(
-    mass_warps * 32
-) tile_mass(const block_attention_params<scalar_t> p, int min_tokens, const key_group_selection selection) {
+__global__ void __launch_bounds__(mass_warps * 32) tile_mass(
+    const block_attention_params<scalar_t> p,
+    int min_tokens,
+    const key_group_selection selection,
+    const std::int32_t* __restrict__ chunk_offsets
+) {
     wait_for_prior_kernels();
     allow_next_kernel();
     constexpr int threads = mass_warps * 32;
@@ -891,41 +894,23 @@ __global__ void __launch_bounds__(
     __shared__ float row_weight[16];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
-    const std::int32_t* last_row = p.sequence_offsets + static_cast<std::int64_t>(p.rows - 1) * (p.requests + 1);
-    const int first_block = p.sequence_offsets[0];
-    const int end_block = last_row[p.requests];
+    const int entries = p.rows * p.requests;
+    const int chunks = chunk_offsets[entries];
 
-    for (int flat = first_block + blockIdx.x; flat < end_block; flat += gridDim.x) {
-        int k = 0;
-        while (k + 1 < p.rows && p.sequence_offsets[static_cast<std::int64_t>(k + 1) * (p.requests + 1)] <= flat) {
-            ++k;
-        }
-        const std::int32_t* row_offsets = p.sequence_offsets + static_cast<std::int64_t>(k) * (p.requests + 1);
+    for (int chunk = blockIdx.x; chunk < chunks; chunk += gridDim.x) {
         int low = 0;
-        int high = p.requests;
-        while (high - low > 1) {
+        int high = entries - 1;
+        while (low < high) {
             const int middle = (low + high) / 2;
-            if (row_offsets[middle] <= flat) {
-                low = middle;
-            } else {
+            if (chunk_offsets[middle + 1] > chunk) {
                 high = middle;
+            } else {
+                low = middle + 1;
             }
         }
-        const int first_chunk_block = flat - row_offsets[low];
-        if (first_chunk_block % chunk_blocks != 0) {
-            continue;
-        }
-        const request_blocks request = find_request_blocks<scalar_t, page_size>(p, low, k);
-        if (request.tokens < min_tokens) {
-            continue;
-        }
-        bool weighted = false;
-        for (int t = tid; t < request.tokens; t += threads) {
-            weighted = weighted || p.mass_weights[request.first_token + t] > 0.0f;
-        }
-        if (!__syncthreads_or(weighted)) {
-            continue;
-        }
+        const int k = low / p.requests;
+        const request_blocks request = find_request_blocks<scalar_t, page_size>(p, low % p.requests, k);
+        const int first_chunk_block = (chunk - chunk_offsets[low]) * chunk_blocks;
         const int blocks = min(chunk_blocks, request.blocks - first_chunk_block);
         const int first_key = first_chunk_block * page_size;
         const int valid_keys = min(blocks * page_size, max(0, request.key_count - first_key));
@@ -1502,6 +1487,58 @@ __global__ void __launch_bounds__(
     });
 }
 
+/*!
+ * @brief One CTA of select_threads threads: chunk_offsets[k × requests + r] is the number of chunks of chunk_blocks
+ * blocks that tile_mass measures before the request r of row k, and chunk_offsets[rows × requests] is their total. A
+ * request has chunks when it has at least min_tokens input tokens and a mass weight above 0.
+ */
+template <typename scalar_t>
+__global__ void __launch_bounds__(select_threads) count_mass_chunks(
+    const block_attention_params<scalar_t> p,
+    int min_tokens,
+    int chunk_blocks,
+    std::int32_t* __restrict__ chunk_offsets
+) {
+    wait_for_prior_kernels();
+    allow_next_kernel();
+    __shared__ int warp_sums[select_threads / 32];
+    __shared__ int carried;
+    const int entries = p.rows * p.requests;
+    if (threadIdx.x == 0) {
+        carried = 0;
+    }
+    __syncthreads();
+    for (int first = 0; first < entries; first += select_threads) {
+        const int entry = first + static_cast<int>(threadIdx.x);
+        int chunks = 0;
+        if (entry < entries) {
+            const int k = entry / p.requests;
+            const int r = entry % p.requests;
+            const int first_token = p.request_offsets[r];
+            const int tokens = p.request_offsets[r + 1] - first_token;
+            bool weighted = false;
+            for (int t = 0; t < tokens && tokens >= min_tokens && !weighted; ++t) {
+                weighted = p.mass_weights[first_token + t] > 0.0f;
+            }
+            const std::int32_t* offsets = p.sequence_offsets + static_cast<std::int64_t>(k) * (p.requests + 1);
+            const int blocks = offsets[r + 1] - offsets[r];
+            chunks = weighted ? (blocks + chunk_blocks - 1) / chunk_blocks : 0;
+        }
+        const int before = block_exclusive_sum(chunks, warp_sums);
+        if (entry < entries) {
+            chunk_offsets[entry] = carried + before;
+        }
+        __syncthreads();
+        if (threadIdx.x == select_threads - 1) {
+            carried += before + chunks;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        chunk_offsets[entries] = carried;
+    }
+}
+
 }  // namespace kernel
 
 namespace {
@@ -1858,6 +1895,19 @@ void launch_tile_mass(
     cudaStream_t stream
 ) {
     constexpr std::size_t smem = kernel::tile_mass_bytes<scalar_t, page_size, head_dim>();
+    constexpr int chunk_blocks = kernel::mass_chunk_keys(page_size, head_dim) / page_size;
+    const at::Tensor chunk_offsets = at::empty({call.rows * call.requests + 1}, call.q.options().dtype(at::kInt));
+    launch_dependent(
+        kernel::count_mass_chunks<scalar_t>,
+        1,
+        kernel::select_threads,
+        0,
+        stream,
+        call.params<scalar_t>(),
+        min_tokens,
+        chunk_blocks,
+        chunk_offsets.data_ptr<std::int32_t>()
+    );
     const auto mass_kernel = kernel::tile_mass<scalar_t, page_size, head_dim, bf16>;
     allow_shared_memory(mass_kernel, smem);
     launch_dependent(
@@ -1868,7 +1918,8 @@ void launch_tile_mass(
         stream,
         call.params<scalar_t>(),
         min_tokens,
-        selection
+        selection,
+        static_cast<const std::int32_t*>(chunk_offsets.data_ptr<std::int32_t>())
     );
 }
 
