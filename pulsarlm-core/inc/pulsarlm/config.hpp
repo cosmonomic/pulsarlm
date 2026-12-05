@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pulsarlm/engine/engine_config.hpp"
-#include "pulsarlm/engine/eviction_policy.hpp"
-#include "pulsarlm/engine/model/config.hpp"
-#include "pulsarlm/engine/sampling_params.hpp"
+#include "pulsarlm/engine_config.hpp"
+#include "pulsarlm/eviction_policy.hpp"
+#include "pulsarlm/model.hpp"
+#include "pulsarlm/sampling_params.hpp"

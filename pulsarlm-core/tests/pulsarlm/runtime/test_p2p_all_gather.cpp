@@ -1,4 +1,4 @@
-#include "pulsarlm/engine/p2p_group.hpp"
+#include "pulsarlm/p2p_group.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAGraph.h>

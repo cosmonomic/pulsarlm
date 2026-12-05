@@ -1,4 +1,4 @@
-#include "pulsarlm/engine/communicator.hpp"
+#include "pulsarlm/communicator.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>

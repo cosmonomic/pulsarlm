@@ -1,4 +1,4 @@
-#include "pulsarlm/engine/event_loop.hpp"
+#include "pulsarlm/event_loop.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -254,8 +254,11 @@ task<void> acquire_and_record(semaphore* target, std::size_t index, std::vector<
     acquired->push_back(index);
 }
 
-task<void> release_and_record(semaphore* target, const std::vector<std::size_t>* acquired,
-                              std::vector<std::vector<std::size_t>>* snapshots) {
+task<void> release_and_record(
+    semaphore* target,
+    const std::vector<std::size_t>* acquired,
+    std::vector<std::vector<std::size_t>>* snapshots
+) {
     snapshots->push_back(*acquired);
     for (std::size_t i = 0; i < semaphore_waiter_count - semaphore_count; i++) {
         target->release();
