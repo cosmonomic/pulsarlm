@@ -1,10 +1,7 @@
 #pragma once
 
 #include <cstddef>
-#include <span>
 #include <vector>
-
-#include "pulsarlm/model.hpp"
 
 namespace pulsarlm::core {
 
@@ -41,16 +38,5 @@ struct block_layout {
      */
     std::vector<block_offsets> layers;  // [cache layers]
 };
-
-/*!
- * @brief Computes the block layout of this GPU.
- *
- * make_block_layout rounds the size of each layer's block up to the next size class. A size class is 2^n, 1.25 × 2^n,
- * 1.5 × 2^n or 1.75 × 2^n bytes for some n ≥ 7.
- *
- * @param descriptors The descriptors of the model's cache layers, followed by the descriptor of the draft layer when
- * there is a draft layer.
- */
-block_layout make_block_layout(std::span<const layer_cache_descriptor> descriptors);
 
 }  // namespace pulsarlm::core

@@ -1,84 +1,100 @@
 #pragma once
 
 #include <ATen/core/Tensor.h>
-#include <c10/core/ScalarType.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
-#include <utility>
+#include <variant>
 #include <vector>
 
-#include "pulsarlm/engine/communicator.hpp"
-#include "pulsarlm/engine/model/config.hpp"
+#include "pulsarlm/communicator.hpp"
+#include "pulsarlm/models/dense_config.hpp"
+#include "pulsarlm/models/gemma4_config.hpp"
+#include "pulsarlm/models/qwen3_5_config.hpp"
+#include "pulsarlm/models/qwen3_5_moe_config.hpp"
+#include "pulsarlm/models/qwen4_exp_config.hpp"
 
 namespace pulsarlm {
 
 /*!
- * @brief The shape and the dtype of one tensor that each block of a cache layer contains.
+ * @brief A layout of blocks that contain the keys and values of one KV head, one page per block.
  *
- * The shape covers all GPUs together. layer_cache_descriptor::shard_ranges gives the part of the tensor that is on
- * this GPU.
+ * The engine measures the attention mass of each block of this layout and evicts the blocks by that mass.
  */
-struct tensor_descriptor {
-    std::vector<std::int64_t> sizes;
-    at::ScalarType dtype;
+struct kv_block_descriptor {
+    /*!
+     * @brief The number of bytes of one block on this GPU.
+     */
+    std::size_t bytes;
+    /*!
+     * @brief The global id of the layout. A page digest and a layout id identify the same block content on every GPU
+     * and in the block store, so a layout whose content depends on the tensor-parallel degree or rank has an id that
+     * depends on them too.
+     */
+    std::uint32_t layout_id;
+    /*!
+     * @brief The number of query heads that read a block of this layout, over every attention layer that reads it and
+     * over every GPU.
+     */
+    std::size_t query_heads;
 };
 
 /*!
- * @brief The tensors that each block of one cache layer contains, for all GPUs together.
+ * @brief A layout of blocks that contain one page each, where each input token attends only to the last window
+ * positions.
  *
- * A tensor that the layer does not store is empty.
+ * The engine releases a block once the history position of the request passes the end of the block plus the window.
  */
-struct layer_cache_descriptor {
-    std::optional<tensor_descriptor> keys;  // [page_size, KV heads, head_dim]
-    /*!
-     * @brief Empty when the layer uses the keys as the values too.
-     */
-    std::optional<tensor_descriptor> values;  // [page_size, KV heads, head_dim]
-    /*!
-     * @brief The keys of indexed attention. Empty when the layer does not use indexed attention.
-     */
-    std::optional<tensor_descriptor> index_keys;  // [page_size, index_head_dim]
-    /*!
-     * @brief Only for the draft layer. The hidden state of the target model at the latest position that
-     * model::forward wrote into the block. model::forward writes this tensor.
-     */
-    std::optional<tensor_descriptor> last_hidden;  // [hidden dim]
-    /*!
-     * @brief Only for a recurrent layer. A recurrent layer stores no other tensor.
-     */
-    std::optional<tensor_descriptor> states;  // [state sizes...]
-    /*!
-     * @brief When the window is set, each input token attends only to the last window KVs.
-     */
-    std::optional<std::size_t> window;
-    /*!
-     * @brief The number of query heads of each attention layer that reads these KVs, or 0 for a recurrent layer.
-     */
-    std::size_t n_query_heads;
-    /*!
-     * @brief The number of attention layers that read these KVs, or 0 for a recurrent layer. The number is more than
-     * one when several attention layers share the same KVs.
-     */
-    std::size_t n_attention_layers;
-    /*!
-     * @brief For each stored tensor, the range [first, last) of the tensor's first sharded dimension that is on this
-     * GPU. The first sharded dimension is the KV heads for keys and values, and the first size for a state.
-     */
-    std::vector<std::pair<std::size_t, std::size_t>> shard_ranges;
+struct sliding_window_block_descriptor {
+    std::size_t bytes;
+    std::uint32_t layout_id;
+    std::size_t window;
 };
 
 /*!
- * @throws std::invalid_argument When descriptor describes a combination of tensors that no layer can have, for
- * example a state together with keys, or values without keys.
+ * @brief A layout of blocks that contain one recurrent state or one input window of a request.
+ *
+ * A request has draft_slots blocks of this layout for the step, the block of the state at the end of the head page,
+ * and the block of the state at the end of a page that a step crossing that page end writes.
  */
-void validate(const layer_cache_descriptor& descriptor);
+struct recurrent_state_block_descriptor {
+    std::size_t bytes;
+    std::uint32_t layout_id;
+};
+
+/*!
+ * @brief A layout of blocks that contain the index keys of one page.
+ *
+ * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays.
+ */
+struct index_key_block_descriptor {
+    std::size_t bytes;
+    std::uint32_t layout_id;
+    std::vector<std::uint32_t> followed_layout_ids;
+};
+
+/*!
+ * @brief A layout of blocks of a draft head that contain the keys and values of one KV head, one page per block.
+ *
+ * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays.
+ */
+struct draft_kv_block_descriptor {
+    std::size_t bytes;
+    std::uint32_t layout_id;
+    std::vector<std::uint32_t> followed_layout_ids;
+};
+
+using block_descriptor = std::variant<
+    kv_block_descriptor,
+    sliding_window_block_descriptor,
+    recurrent_state_block_descriptor,
+    index_key_block_descriptor,
+    draft_kv_block_descriptor>;
 
 struct batch {
     /*!
@@ -87,61 +103,72 @@ struct batch {
     at::Tensor request_token_ids;  // int64 [input tokens]
     /*!
      * @brief The weight of each input token in the attention mass. The weight is the mass window mask, and for the
-     * input tokens of a prefill chunk, the weight is the mass window mask times the EMA weight.
+     * input tokens of a prefill chunk, the weight is the mass window mask times the EMA weight. A prefill chunk with
+     * at most draft_slots input tokens also has these weights.
      */
     at::Tensor request_mass_weights;  // fp32 [input tokens]
     /*!
-     * @brief The input tokens of request r are [request_offsets[r], request_offsets[r + 1]). The last entry is the
+     * @brief The input tokens of request r are [request_offsets[r], request_offsets[r + 1]). The requests after the
+     * last request of the step have no input tokens, and the model writes nothing for them. The last entry is the
      * position where the padding starts.
      */
-    at::Tensor request_offsets;  // int32 [requests + 1]
+    at::Tensor request_offsets;  // int32 [max_running_requests + 1]
     /*!
      * @brief The history position of each request's first input token.
      */
-    at::Tensor request_history_positions;  // int64 [requests]
+    at::Tensor request_history_positions;  // int64 [max_running_requests]
     /*!
      * @brief The RoPE position of each request's first input token. The RoPE position of input token i of the
      * request is this position plus i.
      */
-    at::Tensor request_rope_positions;  // int64 [requests]
-
+    at::Tensor request_rope_positions;  // int64 [max_running_requests]
     /*!
-     * @brief The blocks of every request and every cache layer, which sequence_offsets splits.
+     * @brief The blocks of every layout and every request, which sequence_offsets splits.
      *
-     * For an attention layer, the blocks contain the KVs in page order. The last blocks can lie past the end of the
-     * request, and the kernels stop at the end of the request. For a recurrent layer, the blocks are the draft_slots
-     * states, then the state at the end of the head page, and then the state at the end of a page that a step writes
-     * when the step crosses the end of a page.
+     * The blocks of a page layout are in page order. The last blocks can lie past the end of the request, and the
+     * kernels stop at the end of the request. The blocks of a recurrent state layout are the draft_slots blocks of
+     * the step, then the block of the state at the end of the head page, and then the block of the state at the end
+     * of the page that the step crosses, when the step crosses the end of a page. The tensor has padding at the end.
      */
     at::Tensor sequence_block_ptrs;  // int64 [sequence blocks]
     /*!
-     * @brief The RoPE position of the first KV in each block.
+     * @brief The RoPE position of the first token in each block.
      */
     at::Tensor sequence_rope_positions;  // int32 [sequence blocks]
     /*!
-     * @brief The offsets that split sequence_block_ptrs by request and by cache layer. The cache layers are in the
-     * order of model::layer_cache_descriptors(), followed by the draft layer when there is a draft layer.
+     * @brief The blocks of layout d and request r are [sequence_offsets[d, r], sequence_offsets[d, r + 1]). The
+     * layouts are in the order of model::block_descriptors(), followed by draft_head::block_descriptors() when the
+     * model has a draft head.
      */
-    at::Tensor sequence_offsets;  // int32 [requests, cache layers + 1]
+    at::Tensor sequence_offsets;  // int32 [layouts, max_running_requests + 1]
 };
 
 struct batch_output {
     /*!
      * @brief The logits of the last min(n_r, draft_slots) input tokens of each request, in request order, where n_r
-     * is the number of input tokens of request r.
+     * is the number of input tokens of request r. The tensor has padding at the end, up to min(input tokens,
+     * max_running_requests × draft_slots) rows.
      */
-    at::Tensor logits;  // [sum over requests of min(n_r, draft_slots), vocab]
+    at::Tensor logits;  // [min(input tokens, max_running_requests × draft_slots), vocab]
     /*!
      * @brief The hidden state of each input token, including the padding tokens. The draft passes of the step read
      * this tensor.
      */
     at::Tensor hidden;  // [input tokens, hidden dim]
     /*!
-     * @brief Column j contains the mass from input token j of a decode request. For a prefill chunk, the mass from
-     * all input tokens adds into column 0.
+     * @brief The mass of the blocks of every kv layout, one segment per kv layout in the order of the layouts.
+     *
+     * The segment of kv layout d is [blocks of d, draft_slots, query_heads of d], and its blocks are in the order of
+     * sequence_offsets. A layout of another kind has no segment. Column j contains the mass from input token j of a
+     * request with at most draft_slots input tokens. For a request with more input tokens, the mass from all input
+     * tokens adds into column 0. When every input token of a request has the mass weight 0, the rows of the request
+     * have undefined contents. The tensor has padding at the end.
      */
-    at::Tensor sequence_mass;  // fp32 [sequence blocks, draft_slots, attention layers × query heads]
-    at::Tensor sequence_mass_norm;  // fp32 [sequence blocks, draft_slots]
+    at::Tensor sequence_mass;  // fp32 [mass elements]
+    /*!
+     * @brief The norm of the mass, one segment [blocks of d, draft_slots] per kv layout d, laid out as sequence_mass.
+     */
+    at::Tensor sequence_mass_norm;  // fp32 [mass norm elements]
 };
 
 class draft_head {
@@ -149,19 +176,19 @@ class draft_head {
     virtual ~draft_head() = default;
 
     /*!
-     * @brief The descriptor of the draft layer, with last_hidden set.
-     *
-     * The draft layer contains exactly the pages that the attention layers of the model contain, and the draft layer
-     * measures no mass. The draft layer is not one of model::layer_cache_descriptors().
+     * @brief The layouts of the blocks of the draft head on this GPU.
      */
-    virtual pulsarlm::layer_cache_descriptor layer_cache_descriptor() const = 0;
-    virtual std::int64_t hidden_dim() const = 0;
+    virtual std::span<const block_descriptor> block_descriptors() const = 0;
+    virtual std::size_t hidden_dim() const = 0;
     /*!
      * @brief Queues one draft pass on stream.
      *
-     * Input token i of b reads hidden[i], which is the hidden state of the target model at the position before input
-     * token i. The draft pass writes the KVs of the pass into the blocks of the draft layer, and returns the logits of
-     * the pass.
+     * Each input token of b reads the hidden state of the target model at the position before the input token. When
+     * the forward of the same step computed that position, the draft pass reads the hidden state from hidden, the
+     * batch_output::hidden of that forward. Otherwise the draft pass reads the hidden state that an earlier forward
+     * wrote into the block of the draft head that contains that position. The draft pass writes the keys and values
+     * of the pass into the blocks of the draft head, and returns the logits of the pass. The mass weights of b are
+     * empty, and the draft pass measures no mass, so the mass and the norm in the result are undefined.
      */
     virtual batch_output draft(const batch& b, const at::Tensor& hidden, c10::cuda::CUDAStream stream) = 0;
 };
@@ -171,14 +198,22 @@ class model {
     virtual ~model() = default;
 
     /*!
-     * @brief One per cache layer of the target, without the draft layer.
+     * @brief The layouts of the blocks of the model on this GPU, without the blocks of the draft head.
+     *
+     * The followed_layout_ids of a descriptor can name a layout that itself follows other layouts, of the model or
+     * of the draft head. A chain of followed layouts has at most 2 links, for example from index keys of the draft
+     * head to its keys and values and from those to the keys and values of the model. The engine throws
+     * std::invalid_argument at construction when a chain is longer or when a followed layout id names no layout on
+     * this GPU.
      */
-    virtual std::span<const pulsarlm::layer_cache_descriptor> layer_cache_descriptors() const = 0;
+    virtual std::span<const block_descriptor> block_descriptors() const = 0;
     /*!
-     * @brief Queues the work of the batch on stream, and returns before the work runs, without suspending.
+     * @brief Queues the work of the batch on stream, and returns before the work runs.
      *
      * forward reads nothing on the host, so the shard can capture the whole forward in one CUDA graph per size
-     * bucket. When the model has a draft head, forward also writes last_hidden into the blocks of the draft layer.
+     * bucket. When the model has a draft head, forward also writes the hidden state that the draft head reads into
+     * the blocks of the draft head. forward can queue work on streams of the model, and joins all of that work into
+     * stream before it returns.
      */
     virtual batch_output forward(const batch& b, c10::cuda::CUDAStream stream) = 0;
     /*!
@@ -187,13 +222,39 @@ class model {
     virtual pulsarlm::draft_head* draft_head() const = 0;
 };
 
+/*!
+ * @brief architecture is "qwen2", "qwen3" or "llama".
+ */
+struct model_config {
+    std::string architecture;
+    models::dense_config dense_model;
+};
+
+using any_model_config = std::variant<
+    model_config,
+    models::gemma4_config,
+    models::qwen3_5_config,
+    models::qwen3_5_moe_config,
+    models::qwen4_exp_config>;
+
+std::size_t vocab_size(const any_model_config& config);
+
+/*!
+ * @param weights The weights with the names of Hugging Face, on the device of the model. When comm has more than one
+ * rank, the weights are the slices of the rank of comm.
+ * @param draft_slots The largest number of input tokens of one decode request, which is the pending token plus the
+ * drafts.
+ * @param max_running_requests The largest number of requests in one batch.
+ * @param max_context_window The largest number of tokens in the history of one request.
+ */
 std::unique_ptr<model> make_model(
     const any_model_config& config,
     const std::unordered_map<std::string, at::Tensor>& weights,
-    communicator comm,
-    std::int64_t page_size,
-    std::int64_t draft_slots,
-    std::int64_t max_running_requests
+    communicator&& comm,
+    std::size_t page_size,
+    std::size_t draft_slots,
+    std::size_t max_running_requests,
+    std::size_t max_context_window
 );
 
 }  // namespace pulsarlm
