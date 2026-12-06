@@ -552,25 +552,42 @@ __global__ void decode_combine(
     }
 }
 
+/*!
+ * @return The 16-row MMA blocks of one query tile of the prefill kernel. More rows rotate each key tile for more
+ * queries, and fewer rows keep the output accumulators of the larger head dims in registers.
+ */
+constexpr int prefill_row_blocks(int head_dim) {
+    return head_dim <= 128 ? 4 : head_dim <= 256 ? 2 : 1;
+}
+
+/*!
+ * @return The factor of the tuned prefill warps for one query tile. Only head dims up to 128 gain from more warps per
+ * tile, because their output accumulators then fit the registers at full occupancy.
+ */
+constexpr int prefill_warp_factor(int head_dim) {
+    return head_dim <= 128 ? 4 : 1;
+}
+
 template <typename scalar_t, int page_size, int head_dim, int key_pages> constexpr std::size_t prefill_tile_bytes() {
     constexpr std::size_t key_tile = static_cast<std::size_t>(page_size) * key_pages;
-    return sizeof(scalar_t) * (16 * head_dim + 2 * key_tile * head_dim + 16 * key_tile) +
-        sizeof(float) * 16 * (key_tile + 1);
+    constexpr std::size_t rows = 16 * prefill_row_blocks(head_dim);
+    return sizeof(scalar_t) * (rows * head_dim + 2 * key_tile * head_dim + rows * key_tile) +
+        sizeof(float) * rows * (key_tile + 1);
 }
 
 /*!
  * @brief Sets r and first_row to the request and the first input token of query tile tile, where the query tiles
- * are the groups of 16 input tokens of the requests with at least 2 input tokens, in request order. Returns false
+ * are the groups of rows input tokens of the requests with at least 2 input tokens, in request order. Returns false
  * past the last query tile.
  */
 template <typename scalar_t>
 __device__ __forceinline__ bool
-find_query_tile(const block_attention_params<scalar_t>& p, int tile, int& r, int& first_row) {
+find_query_tile(const block_attention_params<scalar_t>& p, int rows, int tile, int& r, int& first_row) {
     for (r = 0; r < p.requests; ++r) {
         const int tokens = p.request_offsets[r + 1] - p.request_offsets[r];
-        const int tiles = tokens >= 2 ? (tokens + 15) / 16 : 0;
+        const int tiles = tokens >= 2 ? (tokens + rows - 1) / rows : 0;
         if (tile < tiles) {
-            first_row = tile * 16;
+            first_row = tile * rows;
             return true;
         }
         tile -= tiles;
@@ -584,11 +601,13 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
     allow_next_kernel();
     constexpr int key_tile = page_size * key_pages;
     constexpr int score_stride = key_tile + 1;
+    constexpr int row_blocks = prefill_row_blocks(head_dim);
+    constexpr int rows = 16 * row_blocks;
     constexpr int sweep_lanes = 4;
     constexpr int sweep_cols = key_tile / sweep_lanes;
-    constexpr int sweep_threads = 16 * sweep_lanes;
     constexpr int threads = nwarps * 32;
-    static_assert(sweep_threads % 32 == 0 && sweep_threads <= threads, "the sweep groups must fill whole warps");
+    constexpr int sweep_rows = threads / sweep_lanes;
+    static_assert(rows % 8 == 0 && threads % 32 == 0, "the sweep groups of a warp must lie in one pass");
     static_assert(key_tile % sweep_lanes == 0, "key tile must split over a group");
     constexpr int half = head_dim / 2;
     static_assert(sizeof(scalar_t) == 2, "the tile staging copies 8 elements at a time");
@@ -602,35 +621,34 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int sweep_row = tid / sweep_lanes;
     const int sweep_lane = tid % sweep_lanes;
     const int h = blockIdx.x % p.n_q_heads;
     const int g = h / p.group;
     int r;
     int first_row;
-    if (!find_query_tile(p, blockIdx.x / p.n_q_heads, r, first_row)) {
+    if (!find_query_tile(p, rows, blockIdx.x / p.n_q_heads, r, first_row)) {
         return;
     }
     const request_blocks request = find_request_blocks<scalar_t, page_size>(p, r, g);
     const int key_count = request.key_count;
     const int first_key_of_request = key_count - request.tokens;
-    const int tile_rows = min(16, request.tokens - first_row);
+    const int tile_rows = min(rows, request.tokens - first_row);
     const int last_key = first_key_of_request + first_row + tile_rows - 1;
     const int key_tiles = last_key / key_tile + 1;
 
     extern __shared__ __align__(16) unsigned char shared_memory[];
     scalar_t* sQ = reinterpret_cast<scalar_t*>(shared_memory);
-    scalar_t* sK = sQ + 16 * head_dim;
+    scalar_t* sK = sQ + rows * head_dim;
     scalar_t* sV = sK + key_tile * head_dim;
     scalar_t* sP = sV + key_tile * head_dim;
-    float* sS = reinterpret_cast<float*>(sP + 16 * key_tile);
-    __shared__ float Mrow[16];
-    __shared__ float Lrow[16];
-    __shared__ float row_rescale[16];
-    __shared__ int row_key[16];
-    __shared__ int row_first_key[16];
+    float* sS = reinterpret_cast<float*>(sP + rows * key_tile);
+    __shared__ float Mrow[rows];
+    __shared__ float Lrow[rows];
+    __shared__ float row_rescale[rows];
+    __shared__ int row_key[rows];
+    __shared__ int row_first_key[rows];
 
-    for (int i = tid; i < 16 * half; i += threads) {
+    for (int i = tid; i < rows * half; i += threads) {
         const int row = i / half;
         const int pair = i % half;
         scalar_t lo = static_cast<scalar_t>(0);
@@ -643,17 +661,17 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
         sQ[attn::swizzled_offset<head_dim>(row, pair + half)] = hi;
     }
     constexpr int slabs = attn::pv_slabs_per_warp<head_dim, nwarps>();
-    float out_acc[slabs * attn::pv_slab_accums] = {};
-    for (int i = tid; i < 16 * key_tile; i += threads) {
+    float out_acc[row_blocks][slabs * attn::pv_slab_accums] = {};
+    for (int i = tid; i < rows * key_tile; i += threads) {
         sP[i] = static_cast<scalar_t>(0);
     }
-    if (tid < 16) {
-        Mrow[tid] = -CUDART_INF_F;
-        Lrow[tid] = 0.0f;
-        row_rescale[tid] = 1.0f;
-        const int token = first_row + tid;
-        row_key[tid] = tid < tile_rows ? first_key_of_request + token : -1;
-        row_first_key[tid] = tid < tile_rows
+    for (int row = tid; row < rows; row += threads) {
+        Mrow[row] = -CUDART_INF_F;
+        Lrow[row] = 0.0f;
+        row_rescale[row] = 1.0f;
+        const int token = first_row + row;
+        row_key[row] = row < tile_rows ? first_key_of_request + token : -1;
+        row_first_key[row] = row < tile_rows
             ? first_attended_key<scalar_t, page_size>(p, request, request.first_position + token)
             : std::numeric_limits<int>::max();
     }
@@ -768,11 +786,27 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
         rotate_keys(t);
         __syncthreads();
 
-        attn::tile_qkt<scalar_t, key_tile, head_dim, bf16, score_stride, true>(sQ, sK, sS, warp, nwarps);
+#pragma unroll
+        for (int block = 0; block < row_blocks; ++block) {
+            if (block * 16 >= tile_rows) {
+                break;
+            }
+            attn::tile_qkt<scalar_t, key_tile, head_dim, bf16, score_stride, true>(
+                sQ + block * 16 * head_dim,
+                sK,
+                sS + block * 16 * score_stride,
+                warp,
+                nwarps
+            );
+        }
         __syncthreads();
         stage_keys(t + 1);
 
-        if (tid < sweep_threads) {
+        for (int base = 0; base < rows; base += sweep_rows) {
+            const int sweep_row = base + tid / sweep_lanes;
+            if (sweep_row >= rows) {
+                break;
+            }
             float tmax = -CUDART_INF_F;
 #pragma unroll
             for (int j = 0; j < sweep_cols; ++j) {
@@ -793,7 +827,7 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
         }
         __syncthreads();
 
-        for (int i = tid; i < 16 * key_tile; i += threads) {
+        for (int i = tid; i < min(rows, (tile_rows + 15) / 16 * 16) * key_tile; i += threads) {
             const int m = i / key_tile;
             const int c = i % key_tile;
             float& score = sS[m * score_stride + c];
@@ -803,7 +837,11 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
         }
         __syncthreads();
 
-        if (tid < sweep_threads) {
+        for (int base = 0; base < rows; base += sweep_rows) {
+            const int sweep_row = base + tid / sweep_lanes;
+            if (sweep_row >= rows) {
+                break;
+            }
             float lsum = 0.0f;
 #pragma unroll
             for (int j = 0; j < sweep_cols; ++j) {
@@ -820,22 +858,37 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
         attn::cp_async_wait<1>();
         __syncthreads();
 
-        attn::tile_pv_registers<scalar_t, key_tile, head_dim, bf16, nwarps, true>(sP, sV, row_rescale, out_acc, warp);
+#pragma unroll
+        for (int block = 0; block < row_blocks; ++block) {
+            if (block * 16 >= tile_rows) {
+                break;
+            }
+            attn::tile_pv_registers<scalar_t, key_tile, head_dim, bf16, nwarps, true>(
+                sP + block * 16 * key_tile,
+                sV,
+                row_rescale + block * 16,
+                out_acc[block],
+                warp
+            );
+        }
         __syncthreads();
         stage_values(t + 1);
     }
 
     const int gid = lane >> 2;
-    const float inv_low = 1.0f / Lrow[gid];
-    const float inv_high = 1.0f / Lrow[gid + 8];
-    attn::for_each_pv_register<head_dim, nwarps>(out_acc, warp, [&](int row, int col, float value) {
-        if (row < tile_rows) {
-            const std::int64_t token = request.first_token + first_row + row;
-            p.o[(token * p.n_q_heads + h) * head_dim + col] = static_cast<scalar_t>(
-                value * (row < 8 ? inv_low : inv_high)
-            );
-        }
-    });
+#pragma unroll
+    for (int block = 0; block < row_blocks; ++block) {
+        const float inv_low = 1.0f / Lrow[block * 16 + gid];
+        const float inv_high = 1.0f / Lrow[block * 16 + gid + 8];
+        attn::for_each_pv_register<head_dim, nwarps>(out_acc[block], warp, [&](int row, int col, float value) {
+            if (block * 16 + row < tile_rows) {
+                const std::int64_t token = request.first_token + first_row + block * 16 + row;
+                p.o[(token * p.n_q_heads + h) * head_dim + col] = static_cast<scalar_t>(
+                    value * (row < 8 ? inv_low : inv_high)
+                );
+            }
+        });
+    }
 }
 
 /*!
@@ -1945,13 +1998,13 @@ template <typename scalar_t, bool bf16, int page_size, int head_dim>
 void launch_prefill(const block_attention_call& call, cudaStream_t stream) {
     attn::dispatch_attn_tuning([&](auto row_tag) {
         constexpr attn::attn_tuning tuning = attn::attn_tuning_table[decltype(row_tag)::value];
-        constexpr int nwarps = tuning.prefill_warps;
+        constexpr int nwarps = tuning.prefill_warps * kernel::prefill_warp_factor(head_dim);
         constexpr int tuned_key_pages = tuning.prefill_key_pages;
         constexpr std::size_t
             tuned_bytes = kernel::prefill_tile_bytes<scalar_t, page_size, head_dim, tuned_key_pages>();
         constexpr int key_pages = tuned_bytes + 1024 <= shared_memory_without_opt_in ? tuned_key_pages : 1;
         constexpr std::size_t smem = kernel::prefill_tile_bytes<scalar_t, page_size, head_dim, key_pages>();
-        const std::int64_t tiles = call.q.size(0) / 16 + call.requests;
+        const std::int64_t tiles = call.q.size(0) / (16 * kernel::prefill_row_blocks(head_dim)) + call.requests;
         const std::int64_t grid = tiles * call.n_q_heads;
         TORCH_CHECK(grid <= int32_max, "attention: the prefill grid must fit a 32-bit index");
         if (grid == 0) {
