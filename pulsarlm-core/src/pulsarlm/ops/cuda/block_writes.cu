@@ -15,45 +15,46 @@ namespace kernel {
 constexpr int block_write_threads = 128;
 
 /*!
+ * @brief The inputs of one launch of write_blocks, where row k of tokens and blocks belongs to row k of source, and
+ * the entry of an input token starts at offset bytes in its block.
+ */
+struct write_blocks_params {
+    const std::uint8_t* source;
+    std::int64_t token_stride_bytes;
+    std::int64_t row_stride_bytes;
+    std::int64_t entry_bytes;
+    attention::kernel::token_list tokens;
+    attention::kernel::block_list blocks;
+    std::int64_t offset;
+};
+
+/*!
  * @brief One CTA per (input token, row) copies the entry of the input token into its block, 16 bytes per thread.
  */
-__global__ void __launch_bounds__(block_write_threads) write_blocks(
-    const std::uint8_t* __restrict__ source,
-    std::int64_t token_stride_bytes,
-    std::int64_t row_stride_bytes,
-    std::int64_t entry_bytes,
-    const std::int32_t* __restrict__ request_offsets,
-    const std::int64_t* __restrict__ request_rope_positions,
-    const std::int64_t* __restrict__ block_ptrs,
-    const std::int32_t* __restrict__ block_rope_positions,
-    const std::int32_t* __restrict__ sequence_offsets,
-    int requests,
-    int rows,
-    std::int64_t offset
-) {
+__global__ void __launch_bounds__(block_write_threads) write_blocks(const write_blocks_params p) {
     wait_for_prior_kernels();
     allow_next_kernel();
-    const int token = blockIdx.x / rows;
-    const int row = blockIdx.x % rows;
-    if (token >= request_offsets[requests]) {
+    const int token = blockIdx.x / p.blocks.rows;
+    const int row = blockIdx.x % p.blocks.rows;
+    if (token >= p.tokens.offsets[p.tokens.requests]) {
         return;
     }
     int block;
     int index;
     attention::kernel::find_token_block(
-        request_offsets,
-        request_rope_positions,
-        block_rope_positions,
-        sequence_offsets,
-        requests,
+        p.tokens.offsets,
+        p.tokens.rope_positions,
+        p.blocks.rope_positions,
+        p.blocks.offsets,
+        p.tokens.requests,
         row,
         token,
         block,
         index
     );
-    auto* destination = reinterpret_cast<std::uint8_t*>(block_ptrs[block] + offset) + index * entry_bytes;
-    const std::uint8_t* entry = source + token * token_stride_bytes + row * row_stride_bytes;
-    for (std::int64_t byte = threadIdx.x * 16; byte < entry_bytes; byte += block_write_threads * 16) {
+    auto* destination = reinterpret_cast<std::uint8_t*>(p.blocks.block_ptrs[block] + p.offset) + index * p.entry_bytes;
+    const std::uint8_t* entry = p.source + token * p.token_stride_bytes + row * p.row_stride_bytes;
+    for (std::int64_t byte = threadIdx.x * 16; byte < p.entry_bytes; byte += block_write_threads * 16) {
         *reinterpret_cast<uint4*>(destination + byte) = *reinterpret_cast<const uint4*>(entry + byte);
     }
 }
@@ -141,18 +142,26 @@ void write_blocks(
         kernel::block_write_threads,
         0,
         at::cuda::getCurrentCUDAStream(),
-        static_cast<const std::uint8_t*>(source.data_ptr()),
-        source.stride(0) * source.element_size(),
-        source.stride(1) * source.element_size(),
-        entry_bytes,
-        request_offsets.data_ptr<std::int32_t>(),
-        request_rope_positions.data_ptr<std::int64_t>(),
-        sequence_block_ptrs.data_ptr<std::int64_t>(),
-        sequence_rope_positions.data_ptr<std::int32_t>(),
-        sequence_offsets.data_ptr<std::int32_t>(),
-        static_cast<int>(requests),
-        static_cast<int>(rows),
-        offset
+        kernel::write_blocks_params{
+            .source = static_cast<const std::uint8_t*>(source.data_ptr()),
+            .token_stride_bytes = source.stride(0) * source.element_size(),
+            .row_stride_bytes = source.stride(1) * source.element_size(),
+            .entry_bytes = entry_bytes,
+            .tokens =
+                {
+                    .offsets = request_offsets.data_ptr<std::int32_t>(),
+                    .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
+                    .requests = static_cast<int>(requests),
+                },
+            .blocks =
+                {
+                    .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
+                    .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
+                    .offsets = sequence_offsets.data_ptr<std::int32_t>(),
+                    .rows = static_cast<int>(rows),
+                },
+            .offset = offset,
+        }
     );
 }
 
