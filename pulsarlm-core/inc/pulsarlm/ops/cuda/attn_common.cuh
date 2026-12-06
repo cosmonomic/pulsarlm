@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace pulsarlm::ops::cuda::attn {
 
@@ -21,21 +22,34 @@ template <typename Fn> void dispatch_tensor_core_dtype(at::ScalarType dtype, Fn&
 }
 
 /*!
- * @brief Calls fn with std::integral_constant<int, size> for the size of sizes that equals value, where sizes are the
- * sizes that the kernels of the caller are compiled for.
+ * @brief The sizes that kernels are compiled for.
+ */
+template <int... values> struct size_list {
+    template <typename fn_type>
+    static void dispatch(const char* op, const char* name, std::int64_t value, fn_type&& fn) {
+        const bool dispatched = ((value == values ? (fn(std::integral_constant<int, values>{}), true) : false) || ...);
+        if (!dispatched) {
+            std::string list;
+            ((list += (list.empty() ? "" : ", ") + std::to_string(values)), ...);
+            TORCH_CHECK(false, op, ": unsupported ", name, " ", value, " (supported: ", list, ")");
+        }
+    }
+};
+
+using supported_page_sizes = size_list<16, 32>;
+using supported_head_dim_sizes = size_list<64, 128, 256, 512>;
+using supported_index_head_dim_sizes = size_list<64, 128, 256, 512>;
+
+/*!
+ * @brief Calls fn with std::integral_constant<int, size> for the size of sizes_type that equals value.
  *
  * @param op The name of the op in the error message.
  * @param name The name of the size in the error message.
- * @throws c10::Error When no size of sizes equals value, with a message that lists the sizes.
+ * @throws c10::Error When no size of sizes_type equals value, with a message that lists the sizes.
  */
-template <int... sizes, typename fn_type>
-void dispatch_size(const char* op, const char* name, std::int64_t value, fn_type&& fn) {
-    const bool dispatched = ((value == sizes ? (fn(std::integral_constant<int, sizes>{}), true) : false) || ...);
-    if (!dispatched) {
-        std::string list;
-        ((list += (list.empty() ? "" : ", ") + std::to_string(sizes)), ...);
-        TORCH_CHECK(false, op, ": unsupported ", name, " ", value, " (supported: ", list, ")");
-    }
+template <typename sizes_type, typename fn_type>
+void dispatch(const char* op, const char* name, std::int64_t value, fn_type&& fn) {
+    sizes_type::dispatch(op, name, value, std::forward<fn_type>(fn));
 }
 
 }  // namespace pulsarlm::ops::cuda::attn

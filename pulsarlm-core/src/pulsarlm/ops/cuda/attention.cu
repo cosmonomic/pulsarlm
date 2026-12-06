@@ -1755,8 +1755,8 @@ void run(const block_attention_call& call) {
     attn::dispatch_tensor_core_dtype(call.q.scalar_type(), [&](auto type_tag, auto bf16_tag) {
         using scalar_t = typename decltype(type_tag)::type;
         constexpr bool bf16 = decltype(bf16_tag)::value;
-        attn::dispatch_size<16, 32>("attention", "page size", call.page_size, [&](auto page_tag) {
-            attn::dispatch_size<64, 128, 256, 512>("attention", "head dim", call.head_dim, [&](auto head_tag) {
+        attn::dispatch<attn::supported_page_sizes>("attention", "page size", call.page_size, [&](auto page_tag) {
+            attn::dispatch<attn::supported_head_dim_sizes>("attention", "head dim", call.head_dim, [&](auto head_tag) {
                 constexpr int page_size = decltype(page_tag)::value;
                 constexpr int head_dim = decltype(head_tag)::value;
                 constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
@@ -2105,8 +2105,8 @@ at::Tensor run_selected(
         using scalar_t = typename decltype(type_tag)::type;
         constexpr bool bf16 = decltype(bf16_tag)::value;
         const auto index_params = index_call.params<scalar_t>();
-        attn::dispatch_size<16, 32>(op, "page size", call.page_size, [&](auto page_tag) {
-            attn::dispatch_size<64, 128, 256, 512>(op, "index head dim", dim, [&](auto dim_tag) {
+        attn::dispatch<attn::supported_page_sizes>(op, "page size", call.page_size, [&](auto page_tag) {
+            attn::dispatch<attn::supported_index_head_dim_sizes>(op, "index head dim", dim, [&](auto dim_tag) {
                 constexpr int page_size = decltype(page_tag)::value;
                 constexpr int index_head_dim = decltype(dim_tag)::value;
                 const auto score_kernel = kernel::score_key_groups<scalar_t, page_size, index_head_dim, bf16>;
@@ -2167,8 +2167,8 @@ at::Tensor run_selected(
                 }
             });
         });
-        attn::dispatch_size<16, 32>(op, "page size", call.page_size, [&](auto page_tag) {
-            attn::dispatch_size<64, 128, 256, 512>(op, "head dim", call.head_dim, [&](auto head_tag) {
+        attn::dispatch<attn::supported_page_sizes>(op, "page size", call.page_size, [&](auto page_tag) {
+            attn::dispatch<attn::supported_head_dim_sizes>(op, "head dim", call.head_dim, [&](auto head_tag) {
                 constexpr int page_size = decltype(page_tag)::value;
                 constexpr int head_dim = decltype(head_tag)::value;
                 launch_attention<scalar_t, bf16, page_size, head_dim, 1, true>(call, selection, 1, stream);
