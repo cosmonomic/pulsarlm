@@ -1755,8 +1755,10 @@ void run(const block_attention_call& call) {
     attn::dispatch_tensor_core_dtype(call.q.scalar_type(), [&](auto type_tag, auto bf16_tag) {
         using scalar_t = typename decltype(type_tag)::type;
         constexpr bool bf16 = decltype(bf16_tag)::value;
-        attn::dispatch<attn::supported_page_sizes>("attention", "page size", call.page_size, [&](auto page_tag) {
-            attn::dispatch<attn::supported_head_dim_sizes>("attention", "head dim", call.head_dim, [&](auto head_tag) {
+        attn::dispatch<attn::supported_page_sizes, attn::supported_head_dims>(
+            "attention",
+            {call.page_size, call.head_dim},
+            [&](auto page_tag, auto head_tag) {
                 constexpr int page_size = decltype(page_tag)::value;
                 constexpr int head_dim = decltype(head_tag)::value;
                 constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
@@ -1767,8 +1769,8 @@ void run(const block_attention_call& call) {
                     std::max<std::int64_t>(1, 16 * row_blocks / group),
                     stream
                 );
-            });
-        });
+            }
+        );
     });
 }
 
@@ -2105,8 +2107,10 @@ at::Tensor run_selected(
         using scalar_t = typename decltype(type_tag)::type;
         constexpr bool bf16 = decltype(bf16_tag)::value;
         const auto index_params = index_call.params<scalar_t>();
-        attn::dispatch<attn::supported_page_sizes>(op, "page size", call.page_size, [&](auto page_tag) {
-            attn::dispatch<attn::supported_index_head_dim_sizes>(op, "index head dim", dim, [&](auto dim_tag) {
+        attn::dispatch<attn::supported_page_sizes, attn::supported_index_head_dims>(
+            op,
+            {call.page_size, dim},
+            [&](auto page_tag, auto dim_tag) {
                 constexpr int page_size = decltype(page_tag)::value;
                 constexpr int index_head_dim = decltype(dim_tag)::value;
                 const auto score_kernel = kernel::score_key_groups<scalar_t, page_size, index_head_dim, bf16>;
@@ -2165,15 +2169,17 @@ at::Tensor run_selected(
                         counts.data_ptr<std::int32_t>()
                     );
                 }
-            });
-        });
-        attn::dispatch<attn::supported_page_sizes>(op, "page size", call.page_size, [&](auto page_tag) {
-            attn::dispatch<attn::supported_head_dim_sizes>(op, "head dim", call.head_dim, [&](auto head_tag) {
+            }
+        );
+        attn::dispatch<attn::supported_page_sizes, attn::supported_head_dims>(
+            op,
+            {call.page_size, call.head_dim},
+            [&](auto page_tag, auto head_tag) {
                 constexpr int page_size = decltype(page_tag)::value;
                 constexpr int head_dim = decltype(head_tag)::value;
                 launch_attention<scalar_t, bf16, page_size, head_dim, 1, true>(call, selection, 1, stream);
-            });
-        });
+            }
+        );
     });
     return call.o;
 }
