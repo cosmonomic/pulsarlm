@@ -1,6 +1,7 @@
 #include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
+#include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/gating.hpp"
 #include "pulsarlm/ops/small_batch_linear.hpp"
 
@@ -121,24 +122,7 @@ __global__ void __launch_bounds__(cta_threads) small_batch_linear(
 
 namespace {
 
-template <typename Body> void dispatch_tokens(int64_t tokens, Body body) {
-    switch (tokens) {
-    case 1:
-        body(std::integral_constant<int, 1>{});
-        break;
-    case 2:
-        body(std::integral_constant<int, 2>{});
-        break;
-    case 3:
-        body(std::integral_constant<int, 3>{});
-        break;
-    case 4:
-        body(std::integral_constant<int, 4>{});
-        break;
-    default:
-        TORCH_CHECK(false, "small_batch_linear: the kernel takes 1 to 4 tokens, got ", tokens);
-    }
-}
+using supported_token_dims = dim_list<"tokens", 1, 2, 3, 4>;
 
 // Whether x and weight take the matrix-vector kernel.
 bool fits(const at::Tensor& x, const at::Tensor& weight) {
@@ -157,7 +141,7 @@ template <bool gated> at::Tensor launch(const at::Tensor& x, const at::Tensor& w
     }
     auto stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "small_batch_linear", [&] {
-        dispatch_tokens(tokens, [&](auto tokens_tag) {
+        dispatch<supported_token_dims>("small_batch_linear", {tokens}, [&](auto tokens_tag) {
             launch_dependent(
                 kernel::small_batch_linear<scalar_t, decltype(tokens_tag)::value, gated>,
                 static_cast<unsigned>((columns + rows - 1) / rows),

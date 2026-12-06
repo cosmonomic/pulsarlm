@@ -2,6 +2,7 @@
 #include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
+#include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/gated_deltanet.hpp"
 
 #include <ATen/ATen.h>
@@ -973,19 +974,7 @@ kernel::state_lines make_state_lines(
     };
 }
 
-template <typename Fn> void dispatch_key_dim(int64_t key_dim, Fn&& fn) {
-    if (key_dim == 32) {
-        fn(std::integral_constant<int, 32>{});
-    } else if (key_dim == 64) {
-        fn(std::integral_constant<int, 64>{});
-    } else if (key_dim == 128) {
-        fn(std::integral_constant<int, 128>{});
-    } else if (key_dim == 256) {
-        fn(std::integral_constant<int, 256>{});
-    } else {
-        TORCH_CHECK(false, "gated_delta_rule: unsupported key head dim ", key_dim, " (compiled for 32, 64, 128, 256)");
-    }
-}
+using supported_key_dims = dim_list<"key head dim", 32, 64, 128, 256>;
 
 }  // namespace
 
@@ -1249,7 +1238,7 @@ at::Tensor gated_delta_rule(
     }
     auto stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "gated_delta_rule", [&] {
-        dispatch_key_dim(key_dim, [&](auto key_dim_tag) {
+        dispatch<supported_key_dims>("gated_delta_rule", {key_dim}, [&](auto key_dim_tag) {
             constexpr int key_dim = decltype(key_dim_tag)::value;
             const scalar_t* x_data = x.const_data_ptr<scalar_t>();
             const scalar_t* a_data = a.const_data_ptr<scalar_t>();

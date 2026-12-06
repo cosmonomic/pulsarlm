@@ -1,6 +1,7 @@
 #include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
+#include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/hyper_connection.hpp"
 #include "pulsarlm/ops/normalization.hpp"
 
@@ -404,24 +405,7 @@ __global__ void __launch_bounds__(cta_threads) hyper_connection_mix_linear(
 namespace {
 
 // Calls body with std::integral_constant<int, tokens> for tokens from 1 to vector_tokens.
-template <typename Body> void dispatch_tokens(int64_t tokens, Body body) {
-    switch (tokens) {
-    case 1:
-        body(std::integral_constant<int, 1>{});
-        break;
-    case 2:
-        body(std::integral_constant<int, 2>{});
-        break;
-    case 3:
-        body(std::integral_constant<int, 3>{});
-        break;
-    case 4:
-        body(std::integral_constant<int, 4>{});
-        break;
-    default:
-        TORCH_CHECK(false, "hyper_connection: the kernel takes 1 to 4 tokens, got ", tokens);
-    }
-}
+using supported_token_dims = dim_list<"tokens", 1, 2, 3, 4>;
 
 std::tuple<at::Tensor, at::Tensor>
 mix_streams(const at::Tensor& normed, const at::Tensor& gate_logits, const at::Tensor& inject_logits) {
@@ -528,7 +512,7 @@ void launch_norm_linear(
     const int64_t rows = weight.size(0);
     auto stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "stream_rmsnorm_linear", [&] {
-        dispatch_tokens(x.size(0), [&](auto tokens_tag) {
+        dispatch<supported_token_dims>("stream_rmsnorm_linear", {x.size(0)}, [&](auto tokens_tag) {
             launch_dependent(
                 kernel::stream_rmsnorm_linear<scalar_t, decltype(tokens_tag)::value, 4, has_injection>,
                 static_cast<unsigned>((rows + linear_rows - 1) / linear_rows),
@@ -671,7 +655,7 @@ std::tuple<at::Tensor, at::Tensor> hyper_connection_mix(
     const size_t shared = static_cast<size_t>(tokens * rank) * normed.element_size();
     auto stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_REDUCED_FLOATING_TYPES(normed.scalar_type(), "hyper_connection_mix", [&] {
-        dispatch_tokens(tokens, [&](auto tokens_tag) {
+        dispatch<supported_token_dims>("hyper_connection_mix", {tokens}, [&](auto tokens_tag) {
             auto kernel = kernel::hyper_connection_mix_linear<scalar_t, decltype(tokens_tag)::value, 4>;
             allow_shared_memory(kernel, shared);
             launch_dependent(
