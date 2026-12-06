@@ -1,4 +1,5 @@
 #include "pulsarlm/ops/cuda/dependent_launch.cuh"
+#include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/sampling.hpp"
 
@@ -29,9 +30,9 @@ __device__ __forceinline__ unsigned long long race_key(float score, int64_t inde
 // CTA (row, chunk) races the chunk's race_elements_per_cta scores and merges its best into best[row] by atomicMax.
 // Philox is keyed by the row's seed and counts (element / 4, the row's draw count), so equal seeds and draw counts
 // draw equal noise.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void gumbel_race(
-    const scalar_t* __restrict__ scores,
+    const scalar_type* __restrict__ scores,
     const float* __restrict__ temperatures,
     const int64_t* __restrict__ draws,
     int64_t rows,
@@ -41,7 +42,7 @@ __global__ void gumbel_race(
     wait_for_prior_kernels();
     allow_next_kernel();
     const int64_t row = blockIdx.y;
-    const scalar_t* row_scores = scores + row * vocab;
+    const scalar_type* row_scores = scores + row * vocab;
     const float temperature = temperatures[row];
     const auto seed = static_cast<uint64_t>(draws[row]);
     const auto count = static_cast<uint64_t>(draws[rows + row]);
@@ -116,14 +117,15 @@ at::Tensor gumbel_race(const at::Tensor& scores, const at::Tensor& temperatures,
         static_cast<unsigned>((vocab + race_elements_per_cta - 1) / race_elements_per_cta),
         static_cast<unsigned>(rows)
     );
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, scores.scalar_type(), "gumbel_race", [&] {
+    dispatch<floating_dtypes>("gumbel_race", {scores.scalar_type()}, [&](auto dtype_tag) {
+        using scalar_type = typename decltype(dtype_tag)::type;
         launch_dependent(
-            kernel::gumbel_race<scalar_t>,
+            kernel::gumbel_race<scalar_type>,
             grid,
             race_threads,
             0,
             at::cuda::getCurrentCUDAStream(),
-            scores.data_ptr<scalar_t>(),
+            scores.data_ptr<scalar_type>(),
             temperatures.data_ptr<float>(),
             draws.data_ptr<int64_t>(),
             rows,

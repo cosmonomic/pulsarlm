@@ -15,9 +15,9 @@ namespace pulsarlm::ops::cuda::attention::kernel {
  * reads row g and head_stride is 0. When rows is 1, one block contains every KV head, and KV head g starts at
  * g × head_stride elements in each position of the block. mass is null when the call measures no mass.
  */
-template <typename scalar_t> struct block_attention_params {
-    const scalar_t* q;  // [input tokens, n_q_heads, head_dim], unrotated
-    scalar_t* o;  // [input tokens, n_q_heads, head_dim]
+template <typename scalar_type> struct block_attention_params {
+    const scalar_type* q;  // [input tokens, n_q_heads, head_dim], unrotated
+    scalar_type* o;  // [input tokens, n_q_heads, head_dim]
     const std::int32_t* request_offsets;  // [requests + 1]
     const std::int64_t* request_rope_positions;  // [rows, requests]
     const std::int64_t* block_ptrs;  // [sequence blocks]
@@ -159,8 +159,9 @@ __device__ __forceinline__ int first_key_from(const request_blocks& request, std
     return key < request.key_count ? key : request.key_count;
 }
 
-template <typename scalar_t, int page_size>
-__device__ __forceinline__ request_blocks find_request_blocks(const block_attention_params<scalar_t>& p, int r, int g) {
+template <typename scalar_type, int page_size>
+__device__ __forceinline__ request_blocks
+find_request_blocks(const block_attention_params<scalar_type>& p, int r, int g) {
     request_blocks request;
     request.row = p.rows == 1 ? 0 : g;
     const std::int32_t* offsets = p.sequence_offsets + static_cast<std::int64_t>(request.row) * (p.requests + 1);
@@ -236,62 +237,62 @@ __device__ __forceinline__ bool find_tile(
 /*!
  * @return The first key that the input token at position attends.
  */
-template <typename scalar_t, int page_size>
+template <typename scalar_type, int page_size>
 __device__ __forceinline__ int
-first_attended_key(const block_attention_params<scalar_t>& p, const request_blocks& request, std::int64_t position) {
+first_attended_key(const block_attention_params<scalar_type>& p, const request_blocks& request, std::int64_t position) {
     return p.window > 0 ? first_key_from<page_size>(request, position - p.window + 1) : 0;
 }
 
 /*!
  * @return The element d of KV head g at key in the tensor at byte offset of each block.
  */
-template <typename scalar_t, int page_size>
-__device__ __forceinline__ const scalar_t* key_element(
-    const block_attention_params<scalar_t>& p,
+template <typename scalar_type, int page_size>
+__device__ __forceinline__ const scalar_type* key_element(
+    const block_attention_params<scalar_type>& p,
     const request_blocks& request,
     std::int64_t offset,
     int key,
     int g
 ) {
-    const auto block = reinterpret_cast<const scalar_t*>(request.ptrs[key / page_size] + offset);
+    const auto block = reinterpret_cast<const scalar_type*>(request.ptrs[key / page_size] + offset);
     return block + static_cast<std::int64_t>(key % page_size) * p.token_stride +
         static_cast<std::int64_t>(g) * p.head_stride;
 }
 
-template <typename scalar_t>
+template <typename scalar_type>
 __device__ __forceinline__ float*
-mass_entries(const block_attention_params<scalar_t>& p, const request_blocks& request, int block, int column) {
+mass_entries(const block_attention_params<scalar_type>& p, const request_blocks& request, int block, int column) {
     const std::int64_t segment_block = request.segment_block + block;
     return p.mass + p.mass_offsets[request.row * 2] + (segment_block * p.draft_slots + column) * p.mass_column_stride +
         p.mass_head_offset;
 }
 
-template <typename scalar_t>
+template <typename scalar_type>
 __device__ __forceinline__ float*
-norm_entry(const block_attention_params<scalar_t>& p, const request_blocks& request, int block, int column) {
+norm_entry(const block_attention_params<scalar_type>& p, const request_blocks& request, int block, int column) {
     const std::int64_t segment_block = request.segment_block + block;
     return p.mass_norm + p.mass_offsets[request.row * 2 + 1] + segment_block * p.draft_slots + column;
 }
 
 /*!
  * @brief Sets lo and hi to the elements pair and pair + head_dim / 2 of the query of head h of token, rotated to
- * position and rounded to scalar_t.
+ * position and rounded to scalar_type.
  */
-template <typename scalar_t>
+template <typename scalar_type>
 __device__ __forceinline__ void rotate_query(
-    const block_attention_params<scalar_t>& p,
+    const block_attention_params<scalar_type>& p,
     int token,
     int h,
     std::int64_t position,
     int pair,
-    scalar_t& lo,
-    scalar_t& hi
+    scalar_type& lo,
+    scalar_type& hi
 ) {
     const int half = p.head_dim / 2;
-    const scalar_t* row = p.q + (static_cast<std::int64_t>(token) * p.n_q_heads + h) * p.head_dim;
+    const scalar_type* row = p.q + (static_cast<std::int64_t>(token) * p.n_q_heads + h) * p.head_dim;
     float cos_a, sin_a;
     attn::rope_sincos_turns(static_cast<int>(position), p.rope_turns[pair], cos_a, sin_a);
-    const auto rotated = attn::rope_rotate<scalar_t>(
+    const auto rotated = attn::rope_rotate<scalar_type>(
         static_cast<float>(row[pair]),
         static_cast<float>(row[pair + half]),
         cos_a,

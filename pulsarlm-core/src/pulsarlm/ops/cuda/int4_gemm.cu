@@ -156,12 +156,12 @@ __device__ __forceinline__ void bfrag(
 // partial sum and writes it (fp32) into y_partial[kz]; the combine kernel sums the
 // ksplits partials into y. An empty split (kz*cps >= nchunks) runs no MMAs and
 // writes its zero-initialized accumulator, contributing 0 to the reduction.
-template <int bm, typename scalar_t, bool bf16, bool split>
+template <int bm, typename scalar_type, bool bf16, bool split>
 __global__ void __launch_bounds__(nthreads) gemm_int4(
-    const scalar_t* __restrict__ x,
+    const scalar_type* __restrict__ x,
     const int32_t* __restrict__ weight_packed,
     const float* __restrict__ weight_scale,
-    scalar_t* __restrict__ y,
+    scalar_type* __restrict__ y,
     float* __restrict__ y_partial,
     int m,
     int n,
@@ -186,7 +186,7 @@ __global__ void __launch_bounds__(nthreads) gemm_int4(
     const int chunk_end = split ? min((kz + 1) * chunks_per_split, nchunks) : nchunks;
     const int local_nchunks = chunk_end - chunk_begin;  // may be <= 0 (empty)
 
-    __shared__ scalar_t sX[stages][bm * bk];
+    __shared__ scalar_type sX[stages][bm * bk];
     __shared__ int32_t sPack[stages][pack_int32];  // multi-stage cp.async target
 
     const int quad = lane >> 3, rin = lane & 7;
@@ -268,7 +268,7 @@ __global__ void __launch_bounds__(nthreads) gemm_int4(
     }
 
     const int64_t poff = static_cast<int64_t>(kz) * m * n;
-    dequant_gemm::store_acc_tile<scalar_t, split, lsub, mrow, nwarps>(
+    dequant_gemm::store_acc_tile<scalar_type, split, lsub, mrow, nwarps>(
         y,
         y_partial,
         poff,
@@ -286,14 +286,14 @@ __global__ void __launch_bounds__(nthreads) gemm_int4(
 
 namespace {
 
-template <int bm, typename scalar_t, bool bf16, bool split>
+template <int bm, typename scalar_type, bool bf16, bool split>
 void launch(
     const dim3& grid,
     cudaStream_t stream,
-    const scalar_t* x,
+    const scalar_type* x,
     const int32_t* wp,
     const float* ws,
-    scalar_t* y,
+    scalar_type* y,
     float* yp,
     int m,
     int n,
@@ -302,7 +302,7 @@ void launch(
     int cps
 ) {
     launch_dependent(
-        kernel::gemm_int4<bm, scalar_t, bf16, split>,
+        kernel::gemm_int4<bm, scalar_type, bf16, split>,
         grid,
         nthreads,
         0,
@@ -322,15 +322,15 @@ void launch(
 
 // Dispatch the split (grid.z = ksplits, fp32 partials) or non-split (grid.z = 1,
 // direct y) kernel for a given (bm, dtype), then, when splitting, the combine.
-template <int bm, typename scalar_t, bool bf16>
+template <int bm, typename scalar_type, bool bf16>
 void dispatch(
     bool split,
     const dim3& grid,
     cudaStream_t stream,
-    const scalar_t* x,
+    const scalar_type* x,
     const int32_t* wp,
     const float* ws,
-    scalar_t* y,
+    scalar_type* y,
     float* yp,
     int m,
     int n,
@@ -340,10 +340,10 @@ void dispatch(
     int ksplits
 ) {
     if (split) {
-        launch<bm, scalar_t, bf16, true>(grid, stream, x, wp, ws, y, yp, m, n, k, group_size, cps);
+        launch<bm, scalar_type, bf16, true>(grid, stream, x, wp, ws, y, yp, m, n, k, group_size, cps);
         dequant_gemm::launch_combine(y, yp, m, n, ksplits, stream);
     } else {
-        launch<bm, scalar_t, bf16, false>(grid, stream, x, wp, ws, y, nullptr, m, n, k, group_size, cps);
+        launch<bm, scalar_type, bf16, false>(grid, stream, x, wp, ws, y, nullptr, m, n, k, group_size, cps);
     }
 }
 

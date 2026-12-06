@@ -26,15 +26,19 @@ constexpr int rows = 4;
 namespace kernel {
 
 // Adds to sums[t] the dot product of 8 consecutive values of row with those of token t's row of x.
-template <typename scalar_t, int tokens>
-__device__ __forceinline__ void
-add_dots(const scalar_t* __restrict__ row, const scalar_t* __restrict__ x, int64_t x_stride, float (&sums)[tokens]) {
+template <typename scalar_type, int tokens>
+__device__ __forceinline__ void add_dots(
+    const scalar_type* __restrict__ row,
+    const scalar_type* __restrict__ x,
+    int64_t x_stride,
+    float (&sums)[tokens]
+) {
     const uint4 loaded = *reinterpret_cast<const uint4*>(row);
-    const auto* weights = reinterpret_cast<const scalar_t*>(&loaded);
+    const auto* weights = reinterpret_cast<const scalar_type*>(&loaded);
 #pragma unroll
     for (int t = 0; t < tokens; t++) {
         const uint4 x_vector = *reinterpret_cast<const uint4*>(x + t * x_stride);
-        const auto* values = reinterpret_cast<const scalar_t*>(&x_vector);
+        const auto* values = reinterpret_cast<const scalar_type*>(&x_vector);
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             sums[t] += static_cast<float>(weights[i]) * static_cast<float>(values[i]);
@@ -45,16 +49,16 @@ add_dots(const scalar_t* __restrict__ row, const scalar_t* __restrict__ x, int64
 // Each CTA takes rows output columns. With gated, each column c also takes weight row half + c, and the CTA writes
 // silu(x . row c) * (x . row half + c), each rounded as at::linear and ops::cuda::silu_mul round; otherwise x . row c.
 // The warps split the columns of x and their sums meet in shared memory.
-template <typename scalar_t, int tokens, bool gated>
+template <typename scalar_type, int tokens, bool gated>
 __global__ void __launch_bounds__(cta_threads) small_batch_linear(
-    const scalar_t* __restrict__ x,
+    const scalar_type* __restrict__ x,
     int64_t x_stride,
-    const scalar_t* __restrict__ weight,
+    const scalar_type* __restrict__ weight,
     int64_t weight_stride,
     int64_t columns,
     int64_t half,
     int k,
-    scalar_t* __restrict__ out
+    scalar_type* __restrict__ out
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
@@ -71,7 +75,7 @@ __global__ void __launch_bounds__(cta_threads) small_batch_linear(
             for (int r = 0; r < rows; r++) {
                 if (first + r < columns) {
                     const int64_t row = part * half + first + r;
-                    add_dots<scalar_t, tokens>(
+                    add_dots<scalar_type, tokens>(
                         weight + row * weight_stride + column,
                         x + column,
                         x_stride,
@@ -109,11 +113,11 @@ __global__ void __launch_bounds__(cta_threads) small_batch_linear(
             }
             float value = dots[0];
             if constexpr (gated) {
-                const float gate = rounded<scalar_t>(dots[0]);
-                const float up = rounded<scalar_t>(dots[1]);
-                value = __fmul_rn(rounded<scalar_t>(gate / (1.0f + expf(-gate))), up);
+                const float gate = rounded<scalar_type>(dots[0]);
+                const float up = rounded<scalar_type>(dots[1]);
+                value = __fmul_rn(rounded<scalar_type>(gate / (1.0f + expf(-gate))), up);
             }
-            out[t * columns + first + r] = static_cast<scalar_t>(value);
+            out[t * columns + first + r] = static_cast<scalar_type>(value);
         }
     }
 }
@@ -140,25 +144,28 @@ template <bool gated> at::Tensor launch(const at::Tensor& x, const at::Tensor& w
         return out;
     }
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "small_batch_linear", [&] {
-        dispatch<supported_token_dims>("small_batch_linear", {tokens}, [&](auto tokens_tag) {
+    dispatch<reduced_floating_dtypes, supported_token_dims>(
+        "small_batch_linear",
+        {x.scalar_type(), tokens},
+        [&](auto dtype_tag, auto tokens_tag) {
+            using scalar_type = typename decltype(dtype_tag)::type;
             launch_dependent(
-                kernel::small_batch_linear<scalar_t, decltype(tokens_tag)::value, gated>,
+                kernel::small_batch_linear<scalar_type, decltype(tokens_tag)::value, gated>,
                 static_cast<unsigned>((columns + rows - 1) / rows),
                 cta_threads,
                 0,
                 stream,
-                x.const_data_ptr<scalar_t>(),
+                x.const_data_ptr<scalar_type>(),
                 x.stride(0),
-                weight.const_data_ptr<scalar_t>(),
+                weight.const_data_ptr<scalar_type>(),
                 weight.stride(0),
                 columns,
                 columns,
                 static_cast<int>(x.size(1)),
-                out.mutable_data_ptr<scalar_t>()
+                out.mutable_data_ptr<scalar_type>()
             );
-        });
-    });
+        }
+    );
     return out;
 }
 

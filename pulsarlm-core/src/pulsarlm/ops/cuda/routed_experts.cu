@@ -1,5 +1,6 @@
 #include "pulsarlm/ops/cuda/arrival_counters.cuh"
 #include "pulsarlm/ops/cuda/dependent_launch.cuh"
+#include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/mma.cuh"
@@ -103,9 +104,9 @@ __device__ float block_sum(float value) {
 // Token blockIdx.x's top k experts by the softmax of its logits row in fp32, in descending order with the lower expert
 // first among equal probabilities, into chosen [tokens, k], and their probabilities divided by their sum into weights
 // [tokens, k]. probabilities holds experts floats.
-template <typename scalar_t>
+template <typename scalar_type>
 __device__ void route_token(
-    const scalar_t* __restrict__ row,
+    const scalar_type* __restrict__ row,
     int experts,
     int k,
     float* probabilities,
@@ -289,9 +290,9 @@ __global__ void __launch_bounds__(sort_threads) sort_top_experts(
 // One CTA per token, route_token of its row of logits [tokens, experts], then sort_assignments of every token's
 // assignments to the held experts [first_expert, first_expert + held_experts) in the last CTA to finish, found through
 // arrivals.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void __launch_bounds__(sort_threads) route_and_sort(
-    const scalar_t* __restrict__ logits,
+    const scalar_type* __restrict__ logits,
     int64_t logits_row_stride,
     int experts,
     int top_k,
@@ -348,19 +349,19 @@ __device__ __forceinline__ int staged_offset(int row, int vector) {
 // k and writes its fp32 gate and up sums into partial [gridDim.z, rows of every tile, 2 * n]; the last split of a
 // block to finish, found through block_counters [gridDim.x * gridDim.y], sums the splits in split order and writes
 // out.
-template <typename scalar_t, bool bf16, bool gated>
+template <typename scalar_type, bool bf16, bool gated>
 __global__ void __launch_bounds__(gemm_threads) expert_tile_gemm(
-    const scalar_t* __restrict__ x,
+    const scalar_type* __restrict__ x,
     int64_t x_row_stride,
     const int32_t* __restrict__ sorted_token,
-    const scalar_t* __restrict__ weights,
+    const scalar_type* __restrict__ weights,
     int64_t expert_stride,
     int64_t weight_row_stride,
     int n,
     int k,
     const int32_t* __restrict__ tiles,
     expert_activation activation,
-    scalar_t* __restrict__ out,
+    scalar_type* __restrict__ out,
     int chunks_per_split,
     float* partial,
     int64_t partial_rows,
@@ -373,25 +374,25 @@ __global__ void __launch_bounds__(gemm_threads) expert_tile_gemm(
         return;
     }
     const int first_row = tiles[gridDim.x + blockIdx.x];
-    const scalar_t* expert_weights = weights + static_cast<int64_t>(tiles[blockIdx.x]) * expert_stride;
+    const scalar_type* expert_weights = weights + static_cast<int64_t>(tiles[blockIdx.x]) * expert_stride;
     constexpr int block_columns = gated ? tile_weight_rows / 2 : tile_weight_rows;
     const int n0 = static_cast<int>(blockIdx.y) * block_columns;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ __align__(16) scalar_t staged_x[stages][max_tile_rows * chunk_k];
-    __shared__ __align__(16) scalar_t staged_weights[stages][tile_weight_rows * chunk_k];
+    __shared__ __align__(16) scalar_type staged_x[stages][max_tile_rows * chunk_k];
+    __shared__ __align__(16) scalar_type staged_weights[stages][tile_weight_rows * chunk_k];
 
     const int x_row = tid / chunk_vectors;
     const int x_vector = tid % chunk_vectors;
-    const scalar_t* x_source = x;
+    const scalar_type* x_source = x;
     if (x_row < rows) {
         const int64_t source_row = gated ? sorted_token[first_row + x_row] : first_row + x_row;
         x_source = x + source_row * x_row_stride;
     }
     constexpr int weight_vectors_per_thread = tile_weight_rows * chunk_vectors / gemm_threads;
-    const scalar_t* weight_sources[weight_vectors_per_thread];
+    const scalar_type* weight_sources[weight_vectors_per_thread];
     bool weight_valid[weight_vectors_per_thread];
 #pragma unroll
     for (int i = 0; i < weight_vectors_per_thread; i++) {
@@ -453,8 +454,8 @@ __global__ void __launch_bounds__(gemm_threads) expert_tile_gemm(
             stage(next % stages, first_chunk + next);
         }
         __pipeline_commit();
-        const scalar_t* x_tile = staged_x[chunk % stages];
-        const scalar_t* weight_tile = staged_weights[chunk % stages];
+        const scalar_type* x_tile = staged_x[chunk % stages];
+        const scalar_type* weight_tile = staged_weights[chunk % stages];
 #pragma unroll
         for (int step = 0; step < chunk_k / 16; step++) {
             const int vector = 2 * step + lane / 16;
@@ -476,7 +477,7 @@ __global__ void __launch_bounds__(gemm_threads) expert_tile_gemm(
         if (row >= rows) {
             continue;
         }
-        scalar_t* out_row = out + static_cast<int64_t>(first_row + row) * n;
+        scalar_type* out_row = out + static_cast<int64_t>(first_row + row) * n;
         if constexpr (gated) {
             const int column = n0 + 8 * warp + pair + i % 2;
             if (column < n && partial != nullptr) {
@@ -484,17 +485,19 @@ __global__ void __launch_bounds__(gemm_threads) expert_tile_gemm(
                 partial_row[column] = first_fragment[i];
                 partial_row[n + column] = second_fragment[i];
             } else if (column < n) {
-                const float gate = rounded<scalar_t>(first_fragment[i]);
-                const float up = rounded<scalar_t>(second_fragment[i]);
-                out_row[column] = static_cast<scalar_t>(__fmul_rn(rounded<scalar_t>(activated(gate, activation)), up));
+                const float gate = rounded<scalar_type>(first_fragment[i]);
+                const float up = rounded<scalar_type>(second_fragment[i]);
+                out_row[column] = static_cast<scalar_type>(
+                    __fmul_rn(rounded<scalar_type>(activated(gate, activation)), up)
+                );
             }
         } else {
             const int column = n0 + 16 * warp + pair + i % 2;
             if (column < n) {
-                out_row[column] = static_cast<scalar_t>(first_fragment[i]);
+                out_row[column] = static_cast<scalar_type>(first_fragment[i]);
             }
             if (column + 8 < n) {
-                out_row[column + 8] = static_cast<scalar_t>(second_fragment[i]);
+                out_row[column + 8] = static_cast<scalar_type>(second_fragment[i]);
             }
         }
     }
@@ -516,9 +519,10 @@ __global__ void __launch_bounds__(gemm_threads) expert_tile_gemm(
                 gate += partial_row[column];
                 up += partial_row[n + column];
             }
-            out[row * n + column] = static_cast<scalar_t>(
-                __fmul_rn(rounded<scalar_t>(activated(rounded<scalar_t>(gate), activation)), rounded<scalar_t>(up))
-            );
+            out[row * n + column] = static_cast<scalar_type>(__fmul_rn(
+                rounded<scalar_type>(activated(rounded<scalar_type>(gate), activation)),
+                rounded<scalar_type>(up)
+            ));
         }
     }
 }
@@ -565,15 +569,15 @@ __global__ void expert_rows_scalar(
 
 // Sums each token's expert outputs weighted by top_weights in fp32 in top_k order, one thread per (token, column),
 // skipping the assignments without a row.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void combine_experts(
-    const scalar_t* __restrict__ expert_out,
+    const scalar_type* __restrict__ expert_out,
     const float* __restrict__ top_weights,
     const int32_t* __restrict__ position_of,
     int64_t tokens,
     int top_k,
     int hidden,
-    scalar_t* __restrict__ out
+    scalar_type* __restrict__ out
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
@@ -592,7 +596,7 @@ __global__ void combine_experts(
                 static_cast<float>(expert_out[static_cast<int64_t>(position) * hidden + column]);
         }
     }
-    out[index] = static_cast<scalar_t>(sum);
+    out[index] = static_cast<scalar_type>(sum);
 }
 
 }  // namespace kernel
@@ -621,7 +625,7 @@ std::pair<int64_t, int64_t> gate_up_splits(int64_t max_tiles, int64_t intermedia
     return {(chunks + chunks_per_split - 1) / chunks_per_split, chunks_per_split};
 }
 
-template <typename scalar_t, bool bf16>
+template <typename scalar_type, bool bf16>
 void launch_tile_gemms(
     const at::Tensor& h,
     const at::Tensor& gate_up_proj,
@@ -650,22 +654,22 @@ void launch_tile_gemms(
         static_cast<unsigned>(used_splits)
     );
     launch_dependent(
-        kernel::expert_tile_gemm<scalar_t, bf16, true>,
+        kernel::expert_tile_gemm<scalar_type, bf16, true>,
         gate_up_grid,
         gemm_threads,
         0,
         stream,
-        h.const_data_ptr<scalar_t>(),
+        h.const_data_ptr<scalar_type>(),
         h.stride(0),
         sorted_token,
-        gate_up_proj.const_data_ptr<scalar_t>(),
+        gate_up_proj.const_data_ptr<scalar_type>(),
         gate_up_proj.stride(0),
         gate_up_proj.stride(1),
         static_cast<int>(intermediate),
         static_cast<int>(hidden),
         tiles,
         activation,
-        activations.mutable_data_ptr<scalar_t>(),
+        activations.mutable_data_ptr<scalar_type>(),
         static_cast<int>(chunks_per_split),
         used_splits > 1 ? partial.mutable_data_ptr<float>() : nullptr,
         assignments,
@@ -677,22 +681,22 @@ void launch_tile_gemms(
         static_cast<unsigned>((hidden + tile_weight_rows - 1) / tile_weight_rows)
     );
     launch_dependent(
-        kernel::expert_tile_gemm<scalar_t, bf16, false>,
+        kernel::expert_tile_gemm<scalar_type, bf16, false>,
         down_grid,
         gemm_threads,
         0,
         stream,
-        activations.const_data_ptr<scalar_t>(),
+        activations.const_data_ptr<scalar_type>(),
         intermediate,
         sorted_token,
-        down_proj.const_data_ptr<scalar_t>(),
+        down_proj.const_data_ptr<scalar_type>(),
         down_proj.stride(0),
         down_proj.stride(1),
         static_cast<int>(hidden),
         static_cast<int>(intermediate),
         tiles,
         activation,
-        expert_out.mutable_data_ptr<scalar_t>(),
+        expert_out.mutable_data_ptr<scalar_type>(),
         static_cast<int>((intermediate + chunk_k - 1) / chunk_k),
         nullptr,
         assignments,
@@ -853,20 +857,21 @@ at::Tensor run_experts(
         }
     }
 
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, h.scalar_type(), "routed_experts", [&] {
+    dispatch<floating_dtypes>("routed_experts", {h.scalar_type()}, [&](auto dtype_tag) {
+        using scalar_type = typename decltype(dtype_tag)::type;
         launch_dependent(
-            kernel::combine_experts<scalar_t>,
+            kernel::combine_experts<scalar_type>,
             element_blocks(tokens * hidden),
             element_threads,
             0,
             stream,
-            expert_out.const_data_ptr<scalar_t>(),
+            expert_out.const_data_ptr<scalar_type>(),
             top_weights.const_data_ptr<float>(),
             position_of,
             tokens,
             static_cast<int>(top_k),
             static_cast<int>(hidden),
-            out.mutable_data_ptr<scalar_t>()
+            out.mutable_data_ptr<scalar_type>()
         );
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
@@ -970,36 +975,34 @@ at::Tensor routed_experts(
     );
     at::Tensor top_weights = at::empty({tokens, top_k}, h.options().dtype(at::kFloat));
     at::Tensor top_experts = at::empty({tokens, top_k}, h.options().dtype(at::kLong));
-    auto sort = [&](int32_t* position_of,
-                    int32_t* sorted_token,
-                    int32_t* sorted_expert,
-                    int32_t* tiles,
-                    int64_t max_tiles) {
-        AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, router_logits.scalar_type(), "routed_experts", [&] {
-            launch_dependent(
-                kernel::route_and_sort<scalar_t>,
-                static_cast<unsigned>(tokens),
-                sort_threads,
-                std::max(experts, 2 * held_experts) * sizeof(int32_t),
-                at::cuda::getCurrentCUDAStream(),
-                router_logits.const_data_ptr<scalar_t>(),
-                router_logits.stride(0),
-                static_cast<int>(experts),
-                static_cast<int>(top_k),
-                static_cast<int>(first_expert),
-                static_cast<int>(held_experts),
-                static_cast<int>(max_tiles),
-                top_weights.mutable_data_ptr<float>(),
-                top_experts.mutable_data_ptr<int64_t>(),
-                counters.mutable_data_ptr<int32_t>(),
-                position_of,
-                sorted_token,
-                sorted_expert,
-                tiles
-            );
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-        });
-    };
+    auto sort =
+        [&](int32_t* position_of, int32_t* sorted_token, int32_t* sorted_expert, int32_t* tiles, int64_t max_tiles) {
+            dispatch<floating_dtypes>("routed_experts", {router_logits.scalar_type()}, [&](auto dtype_tag) {
+                using scalar_type = typename decltype(dtype_tag)::type;
+                launch_dependent(
+                    kernel::route_and_sort<scalar_type>,
+                    static_cast<unsigned>(tokens),
+                    sort_threads,
+                    std::max(experts, 2 * held_experts) * sizeof(int32_t),
+                    at::cuda::getCurrentCUDAStream(),
+                    router_logits.const_data_ptr<scalar_type>(),
+                    router_logits.stride(0),
+                    static_cast<int>(experts),
+                    static_cast<int>(top_k),
+                    static_cast<int>(first_expert),
+                    static_cast<int>(held_experts),
+                    static_cast<int>(max_tiles),
+                    top_weights.mutable_data_ptr<float>(),
+                    top_experts.mutable_data_ptr<int64_t>(),
+                    counters.mutable_data_ptr<int32_t>(),
+                    position_of,
+                    sorted_token,
+                    sorted_expert,
+                    tiles
+                );
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            });
+        };
     return run_experts(h, top_k, top_weights, gate_up_proj, down_proj, activation, counters, sort);
 }
 

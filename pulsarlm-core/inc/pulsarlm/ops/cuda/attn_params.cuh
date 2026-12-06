@@ -30,19 +30,19 @@ rope_sincos_turns(int position, uint64_t turns_per_position, float& cos_out, flo
     sin_out = __uint_as_float(__float_as_uint(swapped ? cosine : sine) ^ sin_sign);
 }
 
-template <typename scalar_t> struct rotated_pair {
-    scalar_t lo;
-    scalar_t hi;
+template <typename scalar_type> struct rotated_pair {
+    scalar_type lo;
+    scalar_type hi;
 };
 
 // The rotate_half rotation of one frequency pair (x[i], x[i + head_dim/2]), rounded to
 // the pool dtype. The rounding modes are explicit so that every kernel holding the
 // same key computes the same bits.
-template <typename scalar_t>
-__device__ __forceinline__ rotated_pair<scalar_t> rope_rotate(float lo, float hi, float cos_a, float sin_a) {
-    return rotated_pair<scalar_t>{
-        static_cast<scalar_t>(__fsub_rn(__fmul_rn(lo, cos_a), __fmul_rn(hi, sin_a))),
-        static_cast<scalar_t>(__fadd_rn(__fmul_rn(hi, cos_a), __fmul_rn(lo, sin_a))),
+template <typename scalar_type>
+__device__ __forceinline__ rotated_pair<scalar_type> rope_rotate(float lo, float hi, float cos_a, float sin_a) {
+    return rotated_pair<scalar_type>{
+        static_cast<scalar_type>(__fsub_rn(__fmul_rn(lo, cos_a), __fmul_rn(hi, sin_a))),
+        static_cast<scalar_type>(__fadd_rn(__fmul_rn(hi, cos_a), __fmul_rn(lo, sin_a))),
     };
 }
 

@@ -111,23 +111,23 @@ template <int lanes> __device__ __forceinline__ float lane_sum(float value) {
 }
 
 // weight * RMSNorm(o) * activation(z) of each value head's output o.
-template <typename scalar_t> struct output_gate {
-    const scalar_t* z;
+template <typename scalar_type> struct output_gate {
+    const scalar_type* z;
     int64_t z_row_stride;
-    const scalar_t* weight;
+    const scalar_type* weight;
     float eps;
     gate_activation activation;
 };
 
 // y = weight * RMSNorm(x) * activation(z) over dim elements, the normalized x and its product with weight each rounded
-// to scalar_t, the CTA's threads striding them. blockDim.x is a power of two and sums holds blockDim.x floats. y may
+// to scalar_type, the CTA's threads striding them. blockDim.x is a power of two and sums holds blockDim.x floats. y may
 // be x.
-template <typename scalar_t>
+template <typename scalar_type>
 __device__ void gate_row(
-    const scalar_t* x,
-    const scalar_t* __restrict__ z,
-    const output_gate<scalar_t>& gate,
-    scalar_t* y,
+    const scalar_type* x,
+    const scalar_type* __restrict__ z,
+    const output_gate<scalar_type>& gate,
+    scalar_type* y,
     int dim,
     float* sums
 ) {
@@ -146,10 +146,10 @@ __device__ void gate_row(
     }
     const float inv_rms = rsqrtf(sums[0] / static_cast<float>(dim) + gate.eps);
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        const float normed = rounded<scalar_t>(static_cast<float>(x[i]) * inv_rms);
-        const float scaled = rounded<scalar_t>(static_cast<float>(gate.weight[i]) * normed);
+        const float normed = rounded<scalar_type>(static_cast<float>(x[i]) * inv_rms);
+        const float scaled = rounded<scalar_type>(static_cast<float>(gate.weight[i]) * normed);
         const float g = static_cast<float>(z[i]);
-        y[i] = static_cast<scalar_t>(scaled * (gate.activation == gate_activation::silu ? silu(g) : sigmoid(g)));
+        y[i] = static_cast<scalar_type>(scaled * (gate.activation == gate_activation::silu ? silu(g) : sigmoid(g)));
     }
 }
 
@@ -158,12 +158,12 @@ __device__ void gate_row(
 // rejected tokens, the valid inputs end window - rejected entries in.
 
 // One thread per (token, channel). Reads the lines only: conv_state writes them afterwards.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void causal_conv(
-    const scalar_t* __restrict__ x,
+    const scalar_type* __restrict__ x,
     int64_t x_row_stride,
-    const scalar_t* __restrict__ weight,
-    const scalar_t* __restrict__ conv_pool,
+    const scalar_type* __restrict__ weight,
+    const scalar_type* __restrict__ conv_pool,
     int64_t line_stride,
     state_lines lines,
     ragged_tokens tokens,
@@ -172,7 +172,7 @@ __global__ void causal_conv(
     int kernel,
     int dilation,
     int window,
-    scalar_t* __restrict__ out
+    scalar_type* __restrict__ out
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
@@ -186,32 +186,32 @@ __global__ void causal_conv(
     const int first = tokens.first_token(s);
     const int history = (kernel - 1) * dilation;
     const int valid = window - lines.rejected_tokens(s);
-    const scalar_t* old = conv_pool + lines.start(s) * line_stride + static_cast<int64_t>(channel) * window;
+    const scalar_type* old = conv_pool + lines.start(s) * line_stride + static_cast<int64_t>(channel) * window;
     float sum = 0.0f;
     for (int j = 0; j < kernel; j++) {
         const int input = token - first - history + j * dilation;
-        const scalar_t value = input >= 0 ? x[static_cast<int64_t>(first + input) * x_row_stride + channel]
-                                          : old[valid + input];
+        const scalar_type value = input >= 0 ? x[static_cast<int64_t>(first + input) * x_row_stride + channel]
+                                             : old[valid + input];
         sum += static_cast<float>(weight[channel * kernel + j]) * static_cast<float>(value);
     }
-    out[index] = static_cast<scalar_t>(silu(rounded<scalar_t>(sum)));
+    out[index] = static_cast<scalar_type>(silu(rounded<scalar_type>(sum)));
 }
 
 // The window entry j of the inputs up to count tokens into the sequence's tokens in the batch: the line's valid
 // inputs, then the batch's, zero before the first.
-template <typename scalar_t> struct conv_inputs {
-    const scalar_t* old;
+template <typename scalar_type> struct conv_inputs {
+    const scalar_type* old;
     int valid;
-    const scalar_t* x;
+    const scalar_type* x;
     int64_t x_row_stride;
     int first;
     int channel;
     int window;
 
-    __device__ scalar_t entry(int count, int j) const {
+    __device__ scalar_type entry(int count, int j) const {
         const int index = valid + count - window + j;
         if (index < 0) {
-            return scalar_t(0);
+            return scalar_type(0);
         }
         return index < valid ? old[index] : x[static_cast<int64_t>(first + index - valid) * x_row_stride + channel];
     }
@@ -219,11 +219,11 @@ template <typename scalar_t> struct conv_inputs {
 
 // One thread per (sequence, channel). Writes the window after the sequence's last token in the batch, and the one
 // after the token ending the newest page into that page's boundary line.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void conv_state(
-    const scalar_t* __restrict__ x,
+    const scalar_type* __restrict__ x,
     int64_t x_row_stride,
-    scalar_t* __restrict__ conv_pool,
+    scalar_type* __restrict__ conv_pool,
     int64_t line_stride,
     state_lines lines,
     ragged_tokens tokens,
@@ -239,12 +239,12 @@ __global__ void conv_state(
     const int s = static_cast<int>(index / channels);
     const int channel = static_cast<int>(index % channels);
     const int64_t channel_offset = static_cast<int64_t>(channel) * window;
-    scalar_t old[max_conv_window];
-    const scalar_t* start = conv_pool + lines.start(s) * line_stride + channel_offset;
+    scalar_type old[max_conv_window];
+    const scalar_type* start = conv_pool + lines.start(s) * line_stride + channel_offset;
     for (int i = 0; i < window; i++) {
         old[i] = start[i];
     }
-    const conv_inputs<scalar_t> inputs{
+    const conv_inputs<scalar_type> inputs{
         .old = old,
         .valid = window - lines.rejected_tokens(s),
         .x = x,
@@ -256,12 +256,12 @@ __global__ void conv_state(
     const int n = tokens.count(s);
     const int page_end = lines.page_end_tokens(s, n);
     if (page_end > 0) {
-        scalar_t* boundary = conv_pool + lines.boundary(s, page_end) * line_stride + channel_offset;
+        scalar_type* boundary = conv_pool + lines.boundary(s, page_end) * line_stride + channel_offset;
         for (int j = 0; j < window; j++) {
             boundary[j] = inputs.entry(page_end, j);
         }
     }
-    scalar_t* last = conv_pool + lines.last_slot(s) * line_stride + channel_offset;
+    scalar_type* last = conv_pool + lines.last_slot(s) * line_stride + channel_offset;
     for (int j = 0; j < window; j++) {
         last[j] = inputs.entry(n, j);
     }
@@ -269,12 +269,12 @@ __global__ void conv_state(
 
 // One thread per (sequence, channel): causal_conv's output for each of the sequence's tokens in turn, then
 // conv_state's update of the sequence's lines.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void conv_step(
-    const scalar_t* __restrict__ x,
+    const scalar_type* __restrict__ x,
     int64_t x_row_stride,
-    const scalar_t* __restrict__ weight,
-    scalar_t* __restrict__ conv_pool,
+    const scalar_type* __restrict__ weight,
+    scalar_type* __restrict__ conv_pool,
     int64_t line_stride,
     state_lines lines,
     ragged_tokens tokens,
@@ -282,7 +282,7 @@ __global__ void conv_step(
     int kernel,
     int dilation,
     int window,
-    scalar_t* __restrict__ out
+    scalar_type* __restrict__ out
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
@@ -294,13 +294,13 @@ __global__ void conv_step(
     const int channel = static_cast<int>(index % channels);
     const int history = (kernel - 1) * dilation;
     const int64_t channel_offset = static_cast<int64_t>(channel) * window;
-    scalar_t old[max_conv_window];
-    const scalar_t* start = conv_pool + lines.start(s) * line_stride + channel_offset;
+    scalar_type old[max_conv_window];
+    const scalar_type* start = conv_pool + lines.start(s) * line_stride + channel_offset;
     for (int i = 0; i < window; i++) {
         old[i] = start[i];
     }
     const int first = tokens.first_token(s);
-    const conv_inputs<scalar_t> inputs{
+    const conv_inputs<scalar_type> inputs{
         .old = old,
         .valid = window - lines.rejected_tokens(s),
         .x = x,
@@ -316,16 +316,18 @@ __global__ void conv_step(
             sum += static_cast<float>(weight[channel * kernel + j]) *
                 static_cast<float>(inputs.entry(t + 1, window - 1 - history + j * dilation));
         }
-        out[static_cast<int64_t>(first + t) * channels + channel] = static_cast<scalar_t>(silu(rounded<scalar_t>(sum)));
+        out[static_cast<int64_t>(first + t) * channels + channel] = static_cast<scalar_type>(
+            silu(rounded<scalar_type>(sum))
+        );
     }
     const int page_end = lines.page_end_tokens(s, n);
     if (page_end > 0) {
-        scalar_t* boundary = conv_pool + lines.boundary(s, page_end) * line_stride + channel_offset;
+        scalar_type* boundary = conv_pool + lines.boundary(s, page_end) * line_stride + channel_offset;
         for (int j = 0; j < window; j++) {
             boundary[j] = inputs.entry(page_end, j);
         }
     }
-    scalar_t* last = conv_pool + lines.last_slot(s) * line_stride + channel_offset;
+    scalar_type* last = conv_pool + lines.last_slot(s) * line_stride + channel_offset;
     for (int j = 0; j < window; j++) {
         last[j] = inputs.entry(n, j);
     }
@@ -378,8 +380,8 @@ __device__ __forceinline__ float compute_log_decay(float a, const delta_rule_par
     return (shifted > 20.0f ? shifted : log1pf(expf(shifted))) * p.neg_a[head];
 }
 
-template <typename scalar_t> __device__ __forceinline__ float compute_beta(scalar_t b) {
-    return rounded<scalar_t>(sigmoid(static_cast<float>(b)));
+template <typename scalar_type> __device__ __forceinline__ float compute_beta(scalar_type b) {
+    return rounded<scalar_type>(sigmoid(static_cast<float>(b)));
 }
 
 // fn(i) for each i < COUNT, spread over the CTA's THREADS threads, its loop unrolled so that loads issue together.
@@ -408,16 +410,16 @@ namespace kernel {
 // written into its slot. One CTA per (sequence, value head, run of value columns); step_lanes lanes keep a column, lane
 // l of them its rows 32 i + 4 l + e, e < 4. The last CTA of a (sequence, value head) to finish gates the head's
 // outputs.
-template <typename scalar_t, int key_dim>
+template <typename scalar_type, int key_dim>
 __global__ void __launch_bounds__(step_threads) delta_rule_step(
-    const scalar_t* __restrict__ x,
-    const scalar_t* __restrict__ a,
-    const scalar_t* __restrict__ b,
+    const scalar_type* __restrict__ x,
+    const scalar_type* __restrict__ a,
+    const scalar_type* __restrict__ b,
     delta_rule_params p,
     const int32_t* __restrict__ kept_state_counts,
-    output_gate<scalar_t> output,
+    output_gate<scalar_type> output,
     int32_t* __restrict__ head_counters,
-    scalar_t* out
+    scalar_type* out
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
@@ -455,7 +457,7 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(
     }
     for (int t = 0; t < count; t++) {
         const int64_t token = first + t;
-        const scalar_t* row = x + token * block.channels;
+        const scalar_type* row = x + token * block.channels;
         float q[quads][4];
         float k[quads][4];
         float qq = 0.0f;
@@ -509,14 +511,14 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(
             store(block.state(p, p.lines.boundary(block.s, t + 1)) + block_column, state);
         }
         if (row_lane == 0) {
-            head_out(t)[column] = static_cast<scalar_t>(gain * q_state + qk * delta);
+            head_out(t)[column] = static_cast<scalar_type>(gain * q_state + qk * delta);
         }
     }
     const int64_t head_row = static_cast<int64_t>(block.s) * p.value_heads + block.head;
     if (last_to_arrive(head_counters + head_row, p.value_dim / columns)) {
         __shared__ float sums[step_threads];
         for (int t = 0; t < count; t++) {
-            const scalar_t* z = output.z + (first + t) * output.z_row_stride + block.head * p.value_dim;
+            const scalar_type* z = output.z + (first + t) * output.z_row_stride + block.head * p.value_dim;
             gate_row(head_out(t), z, output, head_out(t), p.value_dim, sums);
             __syncthreads();
         }
@@ -569,13 +571,13 @@ __device__ __forceinline__ float dot(const float4& l, const float4& r) {
 // are u_i = beta_i (v_i - e^cum_i k_i.S - sum_{j < i} e^(cum_i - cum_j) (k_i.k_j) u_j), its outputs
 // o_i = e^cum_i q_i.S + sum_{j <= i} e^(cum_i - cum_j) (q_i.k_j) u_j and the state after it
 // e^cum_last S + sum_j e^(cum_last - cum_j) k_j u_j.
-template <typename scalar_t, int key_dim>
+template <typename scalar_type, int key_dim>
 __global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(
-    const scalar_t* __restrict__ x,
-    const scalar_t* __restrict__ a,
-    const scalar_t* __restrict__ b,
+    const scalar_type* __restrict__ x,
+    const scalar_type* __restrict__ a,
+    const scalar_type* __restrict__ b,
     delta_rule_params p,
-    scalar_t* __restrict__ out
+    scalar_type* __restrict__ out
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
@@ -663,11 +665,12 @@ __global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(
     for (int chunk_first = 0; chunk_first < n;) {
         const int chunk_end = min(min(chunk_first + chunk, n), chunk_first < page_end ? page_end : n);
         tokens = chunk_end - chunk_first;
-        const scalar_t* chunk_x = x + static_cast<int64_t>(first + chunk_first) * block.channels;
+        const scalar_type* chunk_x = x + static_cast<int64_t>(first + chunk_first) * block.channels;
         for_each_index<chunk * key_dim, chunk_threads>([&](int i) {
             const int t = i / key_dim;
             const int d = i % key_dim;
-            const scalar_t* query = chunk_x + static_cast<int64_t>(t) * block.channels + block.key_head * key_dim + d;
+            const scalar_type* query = chunk_x + static_cast<int64_t>(t) * block.channels + block.key_head * key_dim +
+                d;
             queries[t * row_stride + d] = t < tokens ? static_cast<float>(query[0]) : 0.0f;
             keys[t * row_stride + d] = t < tokens ? static_cast<float>(query[block.key_dim]) : 0.0f;
         });
@@ -851,7 +854,7 @@ __global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(
         for (int i = threadIdx.x; i < tokens * columns; i += blockDim.x) {
             const int64_t token = first + chunk_first + i / columns;
             out[(token * p.value_heads + block.head) * p.value_dim + block.first_column +
-                i % columns] = static_cast<scalar_t>(outputs[i]);
+                i % columns] = static_cast<scalar_type>(outputs[i]);
         }
         if (chunk_end == page_end) {
             store_state(block.state(p, p.lines.boundary(block.s, page_end)));
@@ -863,14 +866,14 @@ __global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(
 
 // One CTA per (token, value head) of out [tokens, value heads, value dim], gated in place. blockDim.x is a power of
 // two.
-template <typename scalar_t>
-__global__ void gate_outputs(scalar_t* out, output_gate<scalar_t> gate, int value_heads, int value_dim) {
+template <typename scalar_type>
+__global__ void gate_outputs(scalar_type* out, output_gate<scalar_type> gate, int value_heads, int value_dim) {
     wait_for_prior_kernels();
     allow_next_kernel();
     extern __shared__ float sums[];
     const int64_t token = blockIdx.x / value_heads;
     const int head = static_cast<int>(blockIdx.x % value_heads);
-    scalar_t* row = out + static_cast<int64_t>(blockIdx.x) * value_dim;
+    scalar_type* row = out + static_cast<int64_t>(blockIdx.x) * value_dim;
     gate_row(row, gate.z + token * gate.z_row_stride + head * value_dim, gate, row, value_dim, sums);
 }
 
@@ -1036,18 +1039,19 @@ at::Tensor causal_conv(
         return convolved;
     }
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "causal_conv", [&] {
+    dispatch<floating_dtypes>("causal_conv", {x.scalar_type()}, [&](auto dtype_tag) {
+        using scalar_type = typename decltype(dtype_tag)::type;
         if (algorithm == recurrence_algorithm::step) {
             launch_dependent(
-                kernel::conv_step<scalar_t>,
+                kernel::conv_step<scalar_type>,
                 blocks_for(num_seqs * channels),
                 conv_threads,
                 0,
                 stream,
-                x.const_data_ptr<scalar_t>(),
+                x.const_data_ptr<scalar_type>(),
                 x.stride(0),
-                weight.const_data_ptr<scalar_t>(),
-                conv_pool.mutable_data_ptr<scalar_t>(),
+                weight.const_data_ptr<scalar_type>(),
+                conv_pool.mutable_data_ptr<scalar_type>(),
                 conv_pool.stride(0),
                 make_state_lines(lines, slots, history_positions, rejected_tokens, page_size),
                 ragged(lines, cu_seqlens_q),
@@ -1055,22 +1059,22 @@ at::Tensor causal_conv(
                 static_cast<int>(kernel),
                 static_cast<int>(dilation),
                 static_cast<int>(window),
-                convolved.mutable_data_ptr<scalar_t>()
+                convolved.mutable_data_ptr<scalar_type>()
             );
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         if (total > 0) {
             launch_dependent(
-                kernel::causal_conv<scalar_t>,
+                kernel::causal_conv<scalar_type>,
                 blocks_for(total * channels),
                 conv_threads,
                 0,
                 stream,
-                x.const_data_ptr<scalar_t>(),
+                x.const_data_ptr<scalar_type>(),
                 x.stride(0),
-                weight.const_data_ptr<scalar_t>(),
-                conv_pool.const_data_ptr<scalar_t>(),
+                weight.const_data_ptr<scalar_type>(),
+                conv_pool.const_data_ptr<scalar_type>(),
                 conv_pool.stride(0),
                 make_state_lines(lines, slots, history_positions, rejected_tokens, page_size),
                 ragged(lines, cu_seqlens_q),
@@ -1079,19 +1083,19 @@ at::Tensor causal_conv(
                 static_cast<int>(kernel),
                 static_cast<int>(dilation),
                 static_cast<int>(window),
-                convolved.mutable_data_ptr<scalar_t>()
+                convolved.mutable_data_ptr<scalar_type>()
             );
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
         launch_dependent(
-            kernel::conv_state<scalar_t>,
+            kernel::conv_state<scalar_type>,
             blocks_for(num_seqs * channels),
             conv_threads,
             0,
             stream,
-            x.const_data_ptr<scalar_t>(),
+            x.const_data_ptr<scalar_type>(),
             x.stride(0),
-            conv_pool.mutable_data_ptr<scalar_t>(),
+            conv_pool.mutable_data_ptr<scalar_type>(),
             conv_pool.stride(0),
             make_state_lines(lines, slots, history_positions, rejected_tokens, page_size),
             ragged(lines, cu_seqlens_q),
@@ -1237,69 +1241,59 @@ at::Tensor gated_delta_rule(
         gate_threads <<= 1;
     }
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "gated_delta_rule", [&] {
-        dispatch<supported_key_dims>("gated_delta_rule", {key_dim}, [&](auto key_dim_tag) {
-            constexpr int key_dim = decltype(key_dim_tag)::value;
-            const scalar_t* x_data = x.const_data_ptr<scalar_t>();
-            const scalar_t* a_data = a.const_data_ptr<scalar_t>();
-            const scalar_t* b_data = b.const_data_ptr<scalar_t>();
-            scalar_t* out_data = gated.mutable_data_ptr<scalar_t>();
-            const kernel::output_gate<scalar_t> gate{
-                z.const_data_ptr<scalar_t>(),
-                z.stride(0),
-                norm_weight.const_data_ptr<scalar_t>(),
-                static_cast<float>(eps),
-                activation,
-            };
-            if (algorithm == recurrence_algorithm::step) {
-                launch_dependent(
-                    kernel::delta_rule_step<scalar_t, key_dim>,
-                    blocks,
-                    step_threads,
-                    0,
-                    stream,
-                    x_data,
-                    a_data,
-                    b_data,
-                    params,
-                    kept_state_counts.const_data_ptr<int32_t>(),
-                    gate,
-                    counters.mutable_data_ptr<int32_t>(),
-                    out_data
-                );
-            } else {
-                const auto kernel = kernel::delta_rule_chunk<scalar_t, key_dim>;
-                constexpr size_t bytes = kernel::delta_rule_chunk_tile<key_dim>::bytes;
-                allow_shared_memory(kernel, bytes);
-                launch_dependent(
-                    kernel,
-                    blocks,
-                    chunk_threads,
-                    bytes,
-                    stream,
-                    x_data,
-                    a_data,
-                    b_data,
-                    params,
-                    out_data
-                );
-                C10_CUDA_KERNEL_LAUNCH_CHECK();
-                if (total > 0) {
-                    launch_dependent(
-                        kernel::gate_outputs<scalar_t>,
-                        static_cast<int>(total * value_heads),
-                        gate_threads,
-                        gate_threads * sizeof(float),
-                        stream,
-                        out_data,
-                        gate,
-                        static_cast<int>(value_heads),
-                        static_cast<int>(value_dim)
-                    );
-                }
-            }
+    dispatch<
+        floating_dtypes,
+        supported_key_dims>("gated_delta_rule", {x.scalar_type(), key_dim}, [&](auto dtype_tag, auto key_dim_tag) {
+        using scalar_type = typename decltype(dtype_tag)::type;
+        constexpr int key_dim = decltype(key_dim_tag)::value;
+        const scalar_type* x_data = x.const_data_ptr<scalar_type>();
+        const scalar_type* a_data = a.const_data_ptr<scalar_type>();
+        const scalar_type* b_data = b.const_data_ptr<scalar_type>();
+        scalar_type* out_data = gated.mutable_data_ptr<scalar_type>();
+        const kernel::output_gate<scalar_type> gate{
+            z.const_data_ptr<scalar_type>(),
+            z.stride(0),
+            norm_weight.const_data_ptr<scalar_type>(),
+            static_cast<float>(eps),
+            activation,
+        };
+        if (algorithm == recurrence_algorithm::step) {
+            launch_dependent(
+                kernel::delta_rule_step<scalar_type, key_dim>,
+                blocks,
+                step_threads,
+                0,
+                stream,
+                x_data,
+                a_data,
+                b_data,
+                params,
+                kept_state_counts.const_data_ptr<int32_t>(),
+                gate,
+                counters.mutable_data_ptr<int32_t>(),
+                out_data
+            );
+        } else {
+            const auto kernel = kernel::delta_rule_chunk<scalar_type, key_dim>;
+            constexpr size_t bytes = kernel::delta_rule_chunk_tile<key_dim>::bytes;
+            allow_shared_memory(kernel, bytes);
+            launch_dependent(kernel, blocks, chunk_threads, bytes, stream, x_data, a_data, b_data, params, out_data);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
-        });
+            if (total > 0) {
+                launch_dependent(
+                    kernel::gate_outputs<scalar_type>,
+                    static_cast<int>(total * value_heads),
+                    gate_threads,
+                    gate_threads * sizeof(float),
+                    stream,
+                    out_data,
+                    gate,
+                    static_cast<int>(value_heads),
+                    static_cast<int>(value_dim)
+                );
+            }
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
     return gated;
 }

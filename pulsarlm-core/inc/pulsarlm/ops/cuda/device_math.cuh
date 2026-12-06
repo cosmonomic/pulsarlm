@@ -2,9 +2,9 @@
 
 namespace pulsarlm::ops::cuda::kernel {
 
-// value rounded to scalar_t, as ATen rounds an operation's fp32 result to its dtype.
-template <typename scalar_t> __device__ __forceinline__ float rounded(float value) {
-    return static_cast<float>(static_cast<scalar_t>(value));
+// value rounded to scalar_type, as ATen rounds an operation's fp32 result to its dtype.
+template <typename scalar_type> __device__ __forceinline__ float rounded(float value) {
+    return static_cast<float>(static_cast<scalar_type>(value));
 }
 
 __device__ __forceinline__ float sigmoid(float value) {

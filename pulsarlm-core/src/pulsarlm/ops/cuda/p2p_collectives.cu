@@ -50,7 +50,7 @@ __device__ void meet(const rank_pointers& ranks, int rank_count, int rank, int p
     __syncthreads();
 }
 
-template <typename scalar_t> __device__ __forceinline__ float as_float(scalar_t value) {
+template <typename scalar_type> __device__ __forceinline__ float as_float(scalar_type value) {
     return static_cast<float>(value);
 }
 
@@ -62,8 +62,8 @@ template <> __device__ __forceinline__ float as_float(__half value) {
     return __half2float(value);
 }
 
-template <typename scalar_t> __device__ __forceinline__ scalar_t from_float(float value) {
-    return static_cast<scalar_t>(value);
+template <typename scalar_type> __device__ __forceinline__ scalar_type from_float(float value) {
+    return static_cast<scalar_type>(value);
 }
 
 template <> __device__ __forceinline__ __nv_bfloat16 from_float(float value) {
@@ -77,9 +77,9 @@ template <> __device__ __forceinline__ __half from_float(float value) {
 // Block b takes the 16-byte vectors [b * per_block, (b + 1) * per_block) of x: it copies them into its rank's
 // buffer, meets the other ranks' block b, sums every rank's copy in rank order into x, and meets them again so that
 // no rank's next call replaces its buffer while another still reads it.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void __launch_bounds__(cta_threads) p2p_all_reduce(
-    scalar_t* __restrict__ x,
+    scalar_type* __restrict__ x,
     int64_t vectors,
     int64_t per_block,
     rank_pointers ranks,
@@ -87,7 +87,7 @@ __global__ void __launch_bounds__(cta_threads) p2p_all_reduce(
     int rank,
     std::uint64_t* __restrict__ counters
 ) {
-    constexpr int per_vector = 16 / sizeof(scalar_t);
+    constexpr int per_vector = 16 / sizeof(scalar_type);
     __shared__ std::uint64_t epoch;
     if (threadIdx.x == 0) {
         epoch = ++counters[blockIdx.x];
@@ -105,17 +105,17 @@ __global__ void __launch_bounds__(cta_threads) p2p_all_reduce(
         float sums[per_vector] = {};
         for (int p = 0; p < rank_count; p++) {
             const uint4 loaded = __ldcg(reinterpret_cast<const uint4*>(ranks.buffers[p]) + v);
-            const auto* values = reinterpret_cast<const scalar_t*>(&loaded);
+            const auto* values = reinterpret_cast<const scalar_type*>(&loaded);
 #pragma unroll
             for (int i = 0; i < per_vector; i++) {
                 sums[i] += as_float(values[i]);
             }
         }
         uint4 stored;
-        auto* out = reinterpret_cast<scalar_t*>(&stored);
+        auto* out = reinterpret_cast<scalar_type*>(&stored);
 #pragma unroll
         for (int i = 0; i < per_vector; i++) {
-            out[i] = from_float<scalar_t>(sums[i]);
+            out[i] = from_float<scalar_type>(sums[i]);
         }
         reinterpret_cast<uint4*>(x)[v] = stored;
     }
@@ -268,8 +268,8 @@ void p2p_all_reduce(
     const int64_t per_block = split.second;
     auto stream = at::cuda::getCurrentCUDAStream(x.device().index());
     auto launch = [&](auto* data) {
-        using scalar_t = std::remove_pointer_t<decltype(data)>;
-        kernel::p2p_all_reduce<scalar_t><<<static_cast<unsigned>(blocks), cta_threads, 0, stream>>>(
+        using scalar_type = std::remove_pointer_t<decltype(data)>;
+        kernel::p2p_all_reduce<scalar_type><<<static_cast<unsigned>(blocks), cta_threads, 0, stream>>>(
             data,
             vectors,
             per_block,

@@ -25,11 +25,11 @@ constexpr int cta_threads = 256;
 namespace kernel {
 
 // One CTA per (token, stream): the stream's RMSNorm over hidden in fp32, times weight, rounded once.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void stream_rmsnorm(
-    const scalar_t* __restrict__ x,
+    const scalar_type* __restrict__ x,
     const float* __restrict__ weight,
-    scalar_t* __restrict__ y,
+    scalar_type* __restrict__ y,
     int64_t streams,
     int64_t hidden,
     float eps
@@ -54,20 +54,22 @@ __global__ void stream_rmsnorm(
     }
     const float inv_rms = rsqrtf(partial[0] / static_cast<float>(hidden) + eps);
     for (int64_t i = threadIdx.x; i < hidden; i += cta_threads) {
-        y[offset + i] = static_cast<scalar_t>(static_cast<float>(x[offset + i]) * inv_rms * weight[stream_offset + i]);
+        y[offset + i] = static_cast<scalar_type>(
+            static_cast<float>(x[offset + i]) * inv_rms * weight[stream_offset + i]
+        );
     }
 }
 
 // One thread per (token, hidden index): the mean over streams of the rounded sigmoid(gate) times the stream, each
 // product rounded; threads of the first hidden indices also write the token's injection weights.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void hyper_connection_mix(
-    const scalar_t* __restrict__ normed,
-    const scalar_t* __restrict__ gate_logits,
-    const scalar_t* __restrict__ inject_logits,
+    const scalar_type* __restrict__ normed,
+    const scalar_type* __restrict__ gate_logits,
+    const scalar_type* __restrict__ inject_logits,
     int64_t inject_row_stride,
-    scalar_t* __restrict__ input,
-    scalar_t* __restrict__ injection_weights,
+    scalar_type* __restrict__ input,
+    scalar_type* __restrict__ injection_weights,
     int64_t tokens,
     int64_t streams,
     int64_t hidden
@@ -84,24 +86,26 @@ __global__ void hyper_connection_mix(
     float sum = 0.0f;
     for (int64_t s = 0; s < streams; s++) {
         const int64_t i = row + s * hidden + h;
-        const float gate = rounded<scalar_t>(sigmoid(static_cast<float>(gate_logits[i])));
-        sum += rounded<scalar_t>(__fmul_rn(gate, static_cast<float>(normed[i])));
+        const float gate = rounded<scalar_type>(sigmoid(static_cast<float>(gate_logits[i])));
+        sum += rounded<scalar_type>(__fmul_rn(gate, static_cast<float>(normed[i])));
     }
     const float scale = 1.0f / static_cast<float>(streams);
-    input[index] = static_cast<scalar_t>(sum * scale);
+    input[index] = static_cast<scalar_type>(sum * scale);
     if (h < streams) {
-        const float logit = rounded<scalar_t>(static_cast<float>(inject_logits[token * inject_row_stride + h]) * scale);
-        injection_weights[token * streams + h] = static_cast<scalar_t>(2.0f * rounded<scalar_t>(sigmoid(logit)));
+        const float logit = rounded<scalar_type>(
+            static_cast<float>(inject_logits[token * inject_row_stride + h]) * scale
+        );
+        injection_weights[token * streams + h] = static_cast<scalar_type>(2.0f * rounded<scalar_type>(sigmoid(logit)));
     }
 }
 
 // One thread per element of x: x plus the rounded product of the block output and the stream's injection weight.
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void hyper_connection_inject(
-    const scalar_t* __restrict__ x,
-    const scalar_t* __restrict__ out,
-    const scalar_t* __restrict__ injection_weights,
-    scalar_t* __restrict__ y,
+    const scalar_type* __restrict__ x,
+    const scalar_type* __restrict__ out,
+    const scalar_type* __restrict__ injection_weights,
+    scalar_type* __restrict__ y,
     int64_t elements,
     int64_t streams,
     int64_t hidden
@@ -115,11 +119,11 @@ __global__ void hyper_connection_inject(
     const int64_t token = index / (streams * hidden);
     const int64_t s = index / hidden % streams;
     const int64_t h = index % hidden;
-    const float injected = rounded<scalar_t>(__fmul_rn(
+    const float injected = rounded<scalar_type>(__fmul_rn(
         static_cast<float>(out[token * hidden + h]),
         static_cast<float>(injection_weights[token * streams + s])
     ));
-    y[index] = static_cast<scalar_t>(static_cast<float>(x[index]) + injected);
+    y[index] = static_cast<scalar_type>(static_cast<float>(x[index]) + injected);
 }
 
 }  // namespace kernel
@@ -137,19 +141,19 @@ constexpr int linear_rows = 2;
 namespace kernel {
 
 // Adds to sums[t] the dot products of 8 consecutive values of row with those of each token's staged row.
-template <typename scalar_t, int tokens>
+template <typename scalar_type, int tokens>
 __device__ __forceinline__ void add_staged_dots(
-    const scalar_t* __restrict__ row,
-    const scalar_t* staged,
+    const scalar_type* __restrict__ row,
+    const scalar_type* staged,
     int64_t staged_stride,
     float (&sums)[tokens]
 ) {
     const uint4 loaded = *reinterpret_cast<const uint4*>(row);
-    const auto* weights = reinterpret_cast<const scalar_t*>(&loaded);
+    const auto* weights = reinterpret_cast<const scalar_type*>(&loaded);
 #pragma unroll
     for (int t = 0; t < tokens; t++) {
         const uint4 staged_vector = *reinterpret_cast<const uint4*>(staged + t * staged_stride);
-        const auto* values = reinterpret_cast<const scalar_t*>(&staged_vector);
+        const auto* values = reinterpret_cast<const scalar_type*>(&staged_vector);
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             sums[t] += static_cast<float>(weights[i]) * static_cast<float>(values[i]);
@@ -159,26 +163,26 @@ __device__ __forceinline__ void add_staged_dots(
 
 // The 8 streams' values of token t at column k: x's, or with INJECTED, x plus the block output at the column's hidden
 // index times the stream's injection weight, as hyper_connection_inject rounds them.
-template <typename scalar_t, bool has_injection, int streams>
+template <typename scalar_type, bool has_injection, int streams>
 __device__ __forceinline__ void stream_values(
-    const scalar_t* __restrict__ x,
-    const scalar_t* __restrict__ block_out,
-    const scalar_t* __restrict__ injection_weights,
+    const scalar_type* __restrict__ x,
+    const scalar_type* __restrict__ block_out,
+    const scalar_type* __restrict__ injection_weights,
     int t,
     int k,
     int hidden,
     float (&values)[8]
 ) {
     const uint4 loaded = *reinterpret_cast<const uint4*>(x + t * streams * hidden + k);
-    const auto* x_values = reinterpret_cast<const scalar_t*>(&loaded);
+    const auto* x_values = reinterpret_cast<const scalar_type*>(&loaded);
     if constexpr (has_injection) {
         const uint4 out_loaded = *reinterpret_cast<const uint4*>(block_out + t * hidden + k % hidden);
-        const auto* out_values = reinterpret_cast<const scalar_t*>(&out_loaded);
+        const auto* out_values = reinterpret_cast<const scalar_type*>(&out_loaded);
         const float injection = static_cast<float>(injection_weights[t * streams + k / hidden]);
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            const float injected = rounded<scalar_t>(__fmul_rn(static_cast<float>(out_values[i]), injection));
-            values[i] = rounded<scalar_t>(static_cast<float>(x_values[i]) + injected);
+            const float injected = rounded<scalar_type>(__fmul_rn(static_cast<float>(out_values[i]), injection));
+            values[i] = rounded<scalar_type>(static_cast<float>(x_values[i]) + injected);
         }
     } else {
 #pragma unroll
@@ -192,17 +196,17 @@ __device__ __forceinline__ void stream_values(
 // streams' values (stream_values) and their products with norm_weight and each row, so the stream's inverse RMS scales
 // the products once at the end; the CTA then writes its share of normed as stream_rmsnorm computes it and, with
 // INJECTED, of the values into summed.
-template <typename scalar_t, int tokens, int streams, bool has_injection>
+template <typename scalar_type, int tokens, int streams, bool has_injection>
 __global__ void __launch_bounds__(cta_threads) stream_rmsnorm_linear(
-    const scalar_t* __restrict__ x,
-    const scalar_t* __restrict__ block_out,
-    const scalar_t* __restrict__ injection_weights,
+    const scalar_type* __restrict__ x,
+    const scalar_type* __restrict__ block_out,
+    const scalar_type* __restrict__ injection_weights,
     const float* __restrict__ norm_weight,
-    const scalar_t* __restrict__ weight,
+    const scalar_type* __restrict__ weight,
     int64_t weight_row_stride,
-    scalar_t* __restrict__ summed,
-    scalar_t* __restrict__ normed,
-    scalar_t* __restrict__ projected,
+    scalar_type* __restrict__ summed,
+    scalar_type* __restrict__ normed,
+    scalar_type* __restrict__ projected,
     int hidden,
     int64_t rows,
     float eps
@@ -227,7 +231,7 @@ __global__ void __launch_bounds__(cta_threads) stream_rmsnorm_linear(
 #pragma unroll
         for (int t = 0; t < tokens; t++) {
             float values[8];
-            stream_values<scalar_t, has_injection, streams>(x, block_out, injection_weights, t, k, hidden, values);
+            stream_values<scalar_type, has_injection, streams>(x, block_out, injection_weights, t, k, hidden, values);
             float token_squares = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; i++) {
@@ -245,7 +249,7 @@ __global__ void __launch_bounds__(cta_threads) stream_rmsnorm_linear(
                 continue;
             }
             const uint4 loaded = *reinterpret_cast<const uint4*>(weight + (first_row + r) * weight_row_stride + k);
-            const auto* weights = reinterpret_cast<const scalar_t*>(&loaded);
+            const auto* weights = reinterpret_cast<const scalar_type*>(&loaded);
 #pragma unroll
             for (int t = 0; t < tokens; t++) {
                 float dot = 0.0f;
@@ -300,7 +304,7 @@ __global__ void __launch_bounds__(cta_threads) stream_rmsnorm_linear(
                 }
                 sum += inv_rms[t][s] * dot;
             }
-            projected[t * rows + first_row + r] = static_cast<scalar_t>(sum);
+            projected[t * rows + first_row + r] = static_cast<scalar_type>(sum);
         }
     }
     // The CTA's share of normed and summed, in 8-element vectors.
@@ -313,18 +317,18 @@ __global__ void __launch_bounds__(cta_threads) stream_rmsnorm_linear(
         const int k = index % vectors * 8;
         const float scale = inv_rms[t][k / hidden];
         float values[8];
-        stream_values<scalar_t, has_injection, streams>(x, block_out, injection_weights, t, k, hidden, values);
+        stream_values<scalar_type, has_injection, streams>(x, block_out, injection_weights, t, k, hidden, values);
         uint4 stored;
-        auto* out = reinterpret_cast<scalar_t*>(&stored);
+        auto* out = reinterpret_cast<scalar_type*>(&stored);
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            out[i] = static_cast<scalar_t>(values[i] * scale * norm_weight[k + i]);
+            out[i] = static_cast<scalar_type>(values[i] * scale * norm_weight[k + i]);
         }
         *reinterpret_cast<uint4*>(normed + t * width + k) = stored;
         if constexpr (has_injection) {
 #pragma unroll
             for (int i = 0; i < 8; i++) {
-                out[i] = static_cast<scalar_t>(values[i]);
+                out[i] = static_cast<scalar_type>(values[i]);
             }
             *reinterpret_cast<uint4*>(summed + t * width + k) = stored;
         }
@@ -334,30 +338,30 @@ __global__ void __launch_bounds__(cta_threads) stream_rmsnorm_linear(
 // Each CTA stages the tokens' silu(mix_logits / hc), each rounded as the ATen ops round; then each warp takes hidden
 // indices h, computes the gate logits of rows h + s * hidden of up_weight, rounded as at::linear returns them, and
 // mixes the streams as hyper_connection_mix does.
-template <typename scalar_t, int tokens, int streams>
+template <typename scalar_type, int tokens, int streams>
 __global__ void __launch_bounds__(cta_threads) hyper_connection_mix_linear(
-    const scalar_t* __restrict__ normed,
-    const scalar_t* __restrict__ mix_logits,
+    const scalar_type* __restrict__ normed,
+    const scalar_type* __restrict__ mix_logits,
     int64_t mix_row_stride,
-    const scalar_t* __restrict__ up_weight,
+    const scalar_type* __restrict__ up_weight,
     int64_t up_row_stride,
-    const scalar_t* __restrict__ inject_logits,
+    const scalar_type* __restrict__ inject_logits,
     int64_t inject_row_stride,
-    scalar_t* __restrict__ input,
-    scalar_t* __restrict__ injection_weights,
+    scalar_type* __restrict__ input,
+    scalar_type* __restrict__ injection_weights,
     int64_t hidden,
     int64_t rank
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
     extern __shared__ __align__(16) unsigned char shared_memory[];
-    auto* staged = reinterpret_cast<scalar_t*>(shared_memory);
+    auto* staged = reinterpret_cast<scalar_type*>(shared_memory);
     constexpr float scale = 1.0f / static_cast<float>(streams);
     for (int64_t i = threadIdx.x; i < tokens * rank; i += cta_threads) {
-        const float scaled = rounded<scalar_t>(
+        const float scaled = rounded<scalar_type>(
             static_cast<float>(mix_logits[i / rank * mix_row_stride + i % rank]) * scale
         );
-        staged[i] = static_cast<scalar_t>(scaled / (1.0f + expf(-scaled)));
+        staged[i] = static_cast<scalar_type>(scaled / (1.0f + expf(-scaled)));
     }
     __syncthreads();
     const int warp = threadIdx.x / 32;
@@ -368,7 +372,7 @@ __global__ void __launch_bounds__(cta_threads) hyper_connection_mix_linear(
 #pragma unroll
         for (int s = 0; s < streams; s++) {
             for (int64_t v = lane; v < row_vectors; v += 32) {
-                add_staged_dots<scalar_t, tokens>(
+                add_staged_dots<scalar_type, tokens>(
                     up_weight + (s * hidden + h) * up_row_stride + v * 8,
                     staged + v * 8,
                     rank,
@@ -381,18 +385,20 @@ __global__ void __launch_bounds__(cta_threads) hyper_connection_mix_linear(
             float mixed = 0.0f;
 #pragma unroll
             for (int s = 0; s < streams; s++) {
-                const float logit = rounded<scalar_t>(warp_sum(sums[s][t]));
-                const float gate = rounded<scalar_t>(sigmoid(logit));
-                mixed += rounded<scalar_t>(__fmul_rn(gate, static_cast<float>(normed[(t * streams + s) * hidden + h])));
+                const float logit = rounded<scalar_type>(warp_sum(sums[s][t]));
+                const float gate = rounded<scalar_type>(sigmoid(logit));
+                mixed += rounded<scalar_type>(
+                    __fmul_rn(gate, static_cast<float>(normed[(t * streams + s) * hidden + h]))
+                );
             }
             if (lane == 0) {
-                input[t * hidden + h] = static_cast<scalar_t>(mixed * scale);
+                input[t * hidden + h] = static_cast<scalar_type>(mixed * scale);
                 if (h < streams) {
-                    const float logit = rounded<scalar_t>(
+                    const float logit = rounded<scalar_type>(
                         static_cast<float>(inject_logits[t * inject_row_stride + h]) * scale
                     );
-                    injection_weights[t * streams + h] = static_cast<scalar_t>(
-                        2.0f * rounded<scalar_t>(sigmoid(logit))
+                    injection_weights[t * streams + h] = static_cast<scalar_type>(
+                        2.0f * rounded<scalar_type>(sigmoid(logit))
                     );
                 }
             }
@@ -418,19 +424,20 @@ mix_streams(const at::Tensor& normed, const at::Tensor& gate_logits, const at::T
         return {input, injection_weights};
     }
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, normed.scalar_type(), "hyper_connection_mix", [&] {
+    dispatch<floating_dtypes>("hyper_connection_mix", {normed.scalar_type()}, [&](auto dtype_tag) {
+        using scalar_type = typename decltype(dtype_tag)::type;
         launch_dependent(
-            kernel::hyper_connection_mix<scalar_t>,
+            kernel::hyper_connection_mix<scalar_type>,
             cta_count(tokens * hidden, cta_threads),
             cta_threads,
             0,
             stream,
-            normed.const_data_ptr<scalar_t>(),
-            gate_logits.const_data_ptr<scalar_t>(),
-            inject_logits.const_data_ptr<scalar_t>(),
+            normed.const_data_ptr<scalar_type>(),
+            gate_logits.const_data_ptr<scalar_type>(),
+            inject_logits.const_data_ptr<scalar_type>(),
             inject_logits.stride(0),
-            input.mutable_data_ptr<scalar_t>(),
-            injection_weights.mutable_data_ptr<scalar_t>(),
+            input.mutable_data_ptr<scalar_type>(),
+            injection_weights.mutable_data_ptr<scalar_type>(),
             tokens,
             streams,
             hidden
@@ -459,16 +466,17 @@ at::Tensor stream_rmsnorm(const at::Tensor& x, const at::Tensor& weight, int64_t
     }
     const int64_t hidden = x.size(1) / n_streams;
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "stream_rmsnorm", [&] {
+    dispatch<floating_dtypes>("stream_rmsnorm", {x.scalar_type()}, [&](auto dtype_tag) {
+        using scalar_type = typename decltype(dtype_tag)::type;
         launch_dependent(
-            kernel::stream_rmsnorm<scalar_t>,
+            kernel::stream_rmsnorm<scalar_type>,
             static_cast<unsigned>(x.size(0) * n_streams),
             cta_threads,
             0,
             stream,
-            x.const_data_ptr<scalar_t>(),
+            x.const_data_ptr<scalar_type>(),
             weight.const_data_ptr<float>(),
-            y.mutable_data_ptr<scalar_t>(),
+            y.mutable_data_ptr<scalar_type>(),
             n_streams,
             hidden,
             static_cast<float>(eps)
@@ -511,29 +519,32 @@ void launch_norm_linear(
 ) {
     const int64_t rows = weight.size(0);
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "stream_rmsnorm_linear", [&] {
-        dispatch<supported_token_dims>("stream_rmsnorm_linear", {x.size(0)}, [&](auto tokens_tag) {
+    dispatch<reduced_floating_dtypes, supported_token_dims>(
+        "stream_rmsnorm_linear",
+        {x.scalar_type(), x.size(0)},
+        [&](auto dtype_tag, auto tokens_tag) {
+            using scalar_type = typename decltype(dtype_tag)::type;
             launch_dependent(
-                kernel::stream_rmsnorm_linear<scalar_t, decltype(tokens_tag)::value, 4, has_injection>,
+                kernel::stream_rmsnorm_linear<scalar_type, decltype(tokens_tag)::value, 4, has_injection>,
                 static_cast<unsigned>((rows + linear_rows - 1) / linear_rows),
                 cta_threads,
                 0,
                 stream,
-                x.const_data_ptr<scalar_t>(),
-                has_injection ? block_out.const_data_ptr<scalar_t>() : nullptr,
-                has_injection ? injection_weights.const_data_ptr<scalar_t>() : nullptr,
+                x.const_data_ptr<scalar_type>(),
+                has_injection ? block_out.const_data_ptr<scalar_type>() : nullptr,
+                has_injection ? injection_weights.const_data_ptr<scalar_type>() : nullptr,
                 norm_weight.const_data_ptr<float>(),
-                weight.const_data_ptr<scalar_t>(),
+                weight.const_data_ptr<scalar_type>(),
                 weight.stride(0),
-                has_injection ? summed.mutable_data_ptr<scalar_t>() : nullptr,
-                normed.mutable_data_ptr<scalar_t>(),
-                projected.mutable_data_ptr<scalar_t>(),
+                has_injection ? summed.mutable_data_ptr<scalar_type>() : nullptr,
+                normed.mutable_data_ptr<scalar_type>(),
+                projected.mutable_data_ptr<scalar_type>(),
                 static_cast<int>(x.size(1) / n_streams),
                 rows,
                 static_cast<float>(eps)
             );
-        });
-    });
+        }
+    );
 }
 
 void check_norm_linear(
@@ -654,9 +665,12 @@ std::tuple<at::Tensor, at::Tensor> hyper_connection_mix(
     at::Tensor injection_weights = at::empty({tokens, streams}, normed.options());
     const size_t shared = static_cast<size_t>(tokens * rank) * normed.element_size();
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_REDUCED_FLOATING_TYPES(normed.scalar_type(), "hyper_connection_mix", [&] {
-        dispatch<supported_token_dims>("hyper_connection_mix", {tokens}, [&](auto tokens_tag) {
-            auto kernel = kernel::hyper_connection_mix_linear<scalar_t, decltype(tokens_tag)::value, 4>;
+    dispatch<reduced_floating_dtypes, supported_token_dims>(
+        "hyper_connection_mix",
+        {normed.scalar_type(), tokens},
+        [&](auto dtype_tag, auto tokens_tag) {
+            using scalar_type = typename decltype(dtype_tag)::type;
+            auto kernel = kernel::hyper_connection_mix_linear<scalar_type, decltype(tokens_tag)::value, 4>;
             allow_shared_memory(kernel, shared);
             launch_dependent(
                 kernel,
@@ -664,21 +678,21 @@ std::tuple<at::Tensor, at::Tensor> hyper_connection_mix(
                 cta_threads,
                 shared,
                 stream,
-                normed.const_data_ptr<scalar_t>(),
-                mix_logits.const_data_ptr<scalar_t>(),
+                normed.const_data_ptr<scalar_type>(),
+                mix_logits.const_data_ptr<scalar_type>(),
                 mix_logits.stride(0),
-                up_weight.const_data_ptr<scalar_t>(),
+                up_weight.const_data_ptr<scalar_type>(),
                 up_weight.stride(0),
-                inject_logits.const_data_ptr<scalar_t>(),
+                inject_logits.const_data_ptr<scalar_type>(),
                 inject_logits.stride(0),
-                input.mutable_data_ptr<scalar_t>(),
-                injection_weights.mutable_data_ptr<scalar_t>(),
+                input.mutable_data_ptr<scalar_type>(),
+                injection_weights.mutable_data_ptr<scalar_type>(),
                 hidden,
                 rank
             );
             C10_CUDA_KERNEL_LAUNCH_CHECK();
-        });
-    });
+        }
+    );
     return {input, injection_weights};
 }
 
@@ -703,17 +717,18 @@ at::Tensor hyper_connection_inject(const at::Tensor& x, const at::Tensor& out, c
         return y;
     }
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "hyper_connection_inject", [&] {
+    dispatch<floating_dtypes>("hyper_connection_inject", {x.scalar_type()}, [&](auto dtype_tag) {
+        using scalar_type = typename decltype(dtype_tag)::type;
         launch_dependent(
-            kernel::hyper_connection_inject<scalar_t>,
+            kernel::hyper_connection_inject<scalar_type>,
             cta_count(x.numel(), cta_threads),
             cta_threads,
             0,
             stream,
-            x.const_data_ptr<scalar_t>(),
-            out.const_data_ptr<scalar_t>(),
-            injection_weights.const_data_ptr<scalar_t>(),
-            y.mutable_data_ptr<scalar_t>(),
+            x.const_data_ptr<scalar_type>(),
+            out.const_data_ptr<scalar_type>(),
+            injection_weights.const_data_ptr<scalar_type>(),
+            y.mutable_data_ptr<scalar_type>(),
             x.numel(),
             injection_weights.size(1),
             out.size(1)

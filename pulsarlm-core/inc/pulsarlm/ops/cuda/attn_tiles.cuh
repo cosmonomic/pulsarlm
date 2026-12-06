@@ -80,8 +80,15 @@ template <int row_elems, bool swizzle> __device__ __forceinline__ int tile_offse
 // sS's row stride: sS is written and read by scalar accesses only, so its rows may
 // be padded past key_tile to spread a per-row sweep over the shared banks. swizzle
 // states that the caller staged sQ and sK through swizzled_offset.
-template <typename scalar_t, int key_tile, int head_dim, bool bf16, int score_stride = key_tile, bool swizzle = false>
-__device__ __forceinline__ void tile_qkt(const scalar_t* sQ, const scalar_t* sK, float* sS, int warp, int nwarps) {
+template <
+    typename scalar_type,
+    int key_tile,
+    int head_dim,
+    bool bf16,
+    int score_stride = key_tile,
+    bool swizzle = false>
+__device__ __forceinline__ void
+tile_qkt(const scalar_type* sQ, const scalar_type* sK, float* sS, int warp, int nwarps) {
     constexpr int d_chunks = head_dim / 16;  // d-chunks
     constexpr int nsub = key_tile / 8;  // 8-key n-subtiles
 
@@ -119,8 +126,8 @@ template <int key_tile, int nwarps> __host__ __device__ constexpr int qkt_parts(
 // QKᵀ over the loaded tile with every warp busy: sS[part][m][n] = sum over part's
 // range of d of sQ[m][d] * sK[n][d] (raw, unscaled), each part a [16][key_tile] block;
 // the caller sums the parts. sQ and sK are staged through swizzled_offset.
-template <typename scalar_t, int key_tile, int head_dim, bool bf16, int nwarps>
-__device__ __forceinline__ void tile_qkt_parts(const scalar_t* sQ, const scalar_t* sK, float* sS, int warp) {
+template <typename scalar_type, int key_tile, int head_dim, bool bf16, int nwarps>
+__device__ __forceinline__ void tile_qkt_parts(const scalar_type* sQ, const scalar_type* sK, float* sS, int warp) {
     constexpr int nsub = key_tile / 8;
     constexpr int parts = qkt_parts<key_tile, nwarps>();
     constexpr int part_dc = head_dim / 16 / parts;
@@ -175,9 +182,9 @@ template <int head_dim, int nwarps> __device__ constexpr int pv_slabs_per_warp()
     return (head_dim / 16 + nwarps - 1) / nwarps;
 }
 
-template <typename scalar_t, int key_tile, int head_dim, bool bf16, int nwarps, bool swizzle = false>
+template <typename scalar_type, int key_tile, int head_dim, bool bf16, int nwarps, bool swizzle = false>
 __device__ __forceinline__ void
-tile_pv_registers(const scalar_t* sP, const scalar_t* sV, const float* row_rescale, float* out, int warp) {
+tile_pv_registers(const scalar_type* sP, const scalar_type* sV, const float* row_rescale, float* out, int warp) {
     constexpr int k_chunks = key_tile / 16;
     constexpr int dslab = head_dim / 16;
 

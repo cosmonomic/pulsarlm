@@ -1,4 +1,5 @@
 #include "pulsarlm/ops/cuda/dependent_launch.cuh"
+#include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/rope.hpp"
 #include "pulsarlm/ops/rope_tables.hpp"
@@ -59,12 +60,12 @@ __device__ __forceinline__ void rope_sincos(double quadrants, float& cos_out, fl
     }
 }
 
-template <typename scalar_t>
+template <typename scalar_type>
 __global__ void rope(
-    const scalar_t* __restrict__ x,
+    const scalar_type* __restrict__ x,
     const int64_t* __restrict__ pos,
     const double* __restrict__ quadrants_per_position,
-    scalar_t* __restrict__ out,
+    scalar_type* __restrict__ out,
     int64_t seq,
     int64_t head_dim
 ) {
@@ -74,8 +75,8 @@ __global__ void rope(
     const int64_t s = blk % seq;
     const int64_t h = head_dim / 2;
 
-    const scalar_t* xr = x + blk * head_dim;
-    scalar_t* outr = out + blk * head_dim;
+    const scalar_type* xr = x + blk * head_dim;
+    scalar_type* outr = out + blk * head_dim;
     const double p = static_cast<double>(pos[s]);
 
     for (int64_t j = threadIdx.x; j < h; j += blockDim.x) {
@@ -83,8 +84,8 @@ __global__ void rope(
         rope_sincos(p * quadrants_per_position[j], c, sn);
         const float lo = static_cast<float>(xr[j]);
         const float hi = static_cast<float>(xr[j + h]);
-        outr[j] = static_cast<scalar_t>(lo * c - hi * sn);
-        outr[j + h] = static_cast<scalar_t>(hi * c + lo * sn);
+        outr[j] = static_cast<scalar_type>(lo * c - hi * sn);
+        outr[j + h] = static_cast<scalar_type>(hi * c + lo * sn);
     }
 }
 
@@ -127,17 +128,18 @@ at::Tensor rope(
     const int threads = static_cast<int>(std::min<int64_t>(256, head_dim / 2));
     auto stream = at::cuda::getCurrentCUDAStream();
 
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, xc.scalar_type(), "rope", [&] {
+    dispatch<floating_dtypes>("rope", {xc.scalar_type()}, [&](auto dtype_tag) {
+        using scalar_type = typename decltype(dtype_tag)::type;
         launch_dependent(
-            kernel::rope<scalar_t>,
+            kernel::rope<scalar_type>,
             blocks,
             threads,
             0,
             stream,
-            xc.data_ptr<scalar_t>(),
+            xc.data_ptr<scalar_type>(),
             pc.data_ptr<int64_t>(),
             quadrants_per_position.data_ptr<double>(),
-            out.data_ptr<scalar_t>(),
+            out.data_ptr<scalar_type>(),
             seq,
             head_dim
         );

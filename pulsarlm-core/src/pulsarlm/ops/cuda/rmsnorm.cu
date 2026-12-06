@@ -1,4 +1,5 @@
 #include "pulsarlm/ops/cuda/dependent_launch.cuh"
+#include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/normalization.hpp"
 
@@ -16,19 +17,19 @@
 namespace pulsarlm::ops::cuda {
 namespace kernel {
 
-template <typename scalar_t, typename weight_t>
+template <typename scalar_type, typename weight_type>
 __global__ void rmsnorm(
-    const scalar_t* __restrict__ x,
-    const weight_t* __restrict__ weight,
-    scalar_t* __restrict__ y,
+    const scalar_type* __restrict__ x,
+    const weight_type* __restrict__ weight,
+    scalar_type* __restrict__ y,
     int64_t dim,
     double eps
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
     const int64_t row = blockIdx.x;
-    const scalar_t* xr = x + row * dim;
-    scalar_t* yr = y + row * dim;
+    const scalar_type* xr = x + row * dim;
+    scalar_type* yr = y + row * dim;
 
     float local = 0.0f;
     for (int64_t i = threadIdx.x; i < dim; i += blockDim.x) {
@@ -50,7 +51,7 @@ __global__ void rmsnorm(
 
     const float inv_rms = rsqrtf(shared[0] / static_cast<float>(dim) + static_cast<float>(eps));
     for (int64_t i = threadIdx.x; i < dim; i += blockDim.x) {
-        yr[i] = static_cast<scalar_t>(static_cast<float>(xr[i]) * inv_rms * static_cast<float>(weight[i]));
+        yr[i] = static_cast<scalar_type>(static_cast<float>(xr[i]) * inv_rms * static_cast<float>(weight[i]));
     }
 }
 
@@ -86,30 +87,31 @@ at::Tensor rmsnorm(const at::Tensor& x, const at::Tensor& weight, double eps) {
     const size_t smem = static_cast<size_t>(threads) * sizeof(float);
     auto stream = at::cuda::getCurrentCUDAStream();
 
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, xc.scalar_type(), "rmsnorm", [&] {
+    dispatch<floating_dtypes>("rmsnorm", {xc.scalar_type()}, [&](auto dtype_tag) {
+        using scalar_type = typename decltype(dtype_tag)::type;
         if (wc.scalar_type() == xc.scalar_type()) {
             launch_dependent(
-                kernel::rmsnorm<scalar_t, scalar_t>,
+                kernel::rmsnorm<scalar_type, scalar_type>,
                 rows,
                 threads,
                 smem,
                 stream,
-                xc.data_ptr<scalar_t>(),
-                wc.data_ptr<scalar_t>(),
-                y.data_ptr<scalar_t>(),
+                xc.data_ptr<scalar_type>(),
+                wc.data_ptr<scalar_type>(),
+                y.data_ptr<scalar_type>(),
                 dim,
                 eps
             );
         } else {
             launch_dependent(
-                kernel::rmsnorm<scalar_t, float>,
+                kernel::rmsnorm<scalar_type, float>,
                 rows,
                 threads,
                 smem,
                 stream,
-                xc.data_ptr<scalar_t>(),
+                xc.data_ptr<scalar_type>(),
                 wc.data_ptr<float>(),
-                y.data_ptr<scalar_t>(),
+                y.data_ptr<scalar_type>(),
                 dim,
                 eps
             );
