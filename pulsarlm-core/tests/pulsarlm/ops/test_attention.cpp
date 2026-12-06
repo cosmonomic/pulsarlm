@@ -1283,7 +1283,7 @@ mask_function selection_masks(const attention_batch& b) {
  */
 attention_case qsa_case(at::ScalarType dtype, index_fill_type fill, std::int64_t top_key_groups) {
     attention_case c = mixed_case(dtype);
-    c.index = index_case{4, 2, 32, top_key_groups, 10000.0, 0.0, 1.0, fill, 256};
+    c.index = index_case{4, 2, 64, top_key_groups, 10000.0, 0.0, 1.0, fill, 256};
     return c;
 }
 
@@ -1311,7 +1311,7 @@ attention_case aligned_qsa_case(at::ScalarType dtype) {
         0,
         2,
         0,
-        index_case{4, 2, 32, 2, 10000.0, 1.0, 1.0, index_fill_type::aligned_phases, 256},
+        index_case{4, 2, 64, 2, 10000.0, 1.0, 1.0, index_fill_type::aligned_phases, 256},
     };
 }
 
@@ -1377,7 +1377,7 @@ attention_case generated_qsa_case(
     c.index = index_case{
         ratio,
         2,
-        32,
+        64,
         top_key_groups,
         10000.0,
         0.0,

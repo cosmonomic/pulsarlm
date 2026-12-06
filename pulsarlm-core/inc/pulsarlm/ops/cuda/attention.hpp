@@ -242,7 +242,7 @@ void write_key_groups(
  *
  * @param q [input tokens, local query heads, head_dim], unrotated, float16 or bfloat16.
  * @param index_queries [input tokens, index heads, index_head_dim], normalized and unrotated, in the dtype of q,
- * with at most 64 index heads and an index_head_dim that is a multiple of 16 and at most 512.
+ * with at most 64 index heads and an index_head_dim of 64, 128, 256 or 512.
  * @param request_rope_positions int64 [local KV heads, max_running_requests], the rows of the layer's kv layouts.
  * @param sequence_offsets int32 [local KV heads, max_running_requests + 1], the rows of the layer's kv layouts.
  * @param index_sequence_offsets int32 [local KV heads, max_running_requests + 1], the rows of the layer's index key

@@ -3,6 +3,7 @@
 #include <c10/util/Exception.h>
 
 #include <cstdint>
+#include <string>
 #include <type_traits>
 
 namespace pulsarlm::ops::cuda::attn {
@@ -19,40 +20,22 @@ template <typename Fn> void dispatch_tensor_core_dtype(at::ScalarType dtype, Fn&
     }
 }
 
-// Call fn with the compile-time page_size tag matching the runtime page_size.
-template <typename Fn> void dispatch_page_size(const char* op, int64_t page_size, Fn&& fn) {
-    if (page_size == 16) {
-        fn(std::integral_constant<int, 16>{});
-    } else if (page_size == 32) {
-        fn(std::integral_constant<int, 32>{});
-    } else {
-        TORCH_CHECK(false, op, ": unsupported page_size ", page_size, " (compiled for 16 and 32)");
+/*!
+ * @brief Calls fn with std::integral_constant<int, size> for the size of sizes that equals value, where sizes are the
+ * sizes that the kernels of the caller are compiled for.
+ *
+ * @param op The name of the op in the error message.
+ * @param name The name of the size in the error message.
+ * @throws c10::Error When no size of sizes equals value, with a message that lists the sizes.
+ */
+template <int... sizes, typename fn_type>
+void dispatch_size(const char* op, const char* name, std::int64_t value, fn_type&& fn) {
+    const bool dispatched = ((value == sizes ? (fn(std::integral_constant<int, sizes>{}), true) : false) || ...);
+    if (!dispatched) {
+        std::string list;
+        ((list += (list.empty() ? "" : ", ") + std::to_string(sizes)), ...);
+        TORCH_CHECK(false, op, ": unsupported ", name, " ", value, " (supported: ", list, ")");
     }
-}
-
-// Call fn with the compile-time (page_size, head_dim) tags matching the runtime
-// values. The tensor-core kernels exist only for these pairs, so an unsupported
-// one is rejected rather than silently computed under the wrong geometry.
-template <typename Fn> void dispatch_page_head(const char* op, int64_t page_size, int64_t head_dim, Fn&& fn) {
-    dispatch_page_size(op, page_size, [&](auto page_tag) {
-        if (head_dim == 64) {
-            fn(page_tag, std::integral_constant<int, 64>{});
-        } else if (head_dim == 128) {
-            fn(page_tag, std::integral_constant<int, 128>{});
-        } else if (head_dim == 256) {
-            fn(page_tag, std::integral_constant<int, 256>{});
-        } else if (head_dim == 512) {
-            fn(page_tag, std::integral_constant<int, 512>{});
-        } else {
-            TORCH_CHECK(
-                false,
-                op,
-                ": unsupported head_dim ",
-                head_dim,
-                " (tensor-core path compiled for 64, 128, 256 and 512)"
-            );
-        }
-    });
 }
 
 }  // namespace pulsarlm::ops::cuda::attn

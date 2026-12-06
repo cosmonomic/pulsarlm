@@ -185,18 +185,18 @@ __device__ __forceinline__ void add_release(int* address, int value) {
 
 /*!
  * @brief Fills the rows [0, rows) of a swizzled tile of row_elems columns. Columns pair and pair + row_elems / 2 of row
- * m contain the values that rotate(m, pair, lo, hi) sets for m below filled_rows and pair below pairs, and 0 otherwise.
+ * m contain the values that rotate(m, pair, lo, hi) sets for m below filled_rows, and 0 for the other rows.
  */
 template <typename scalar_t, int row_elems, int threads, typename rotate_type>
 __device__ __forceinline__ void
-fill_rotated_rows(scalar_t* tile, int rows, int filled_rows, int pairs, const rotate_type& rotate) {
+fill_rotated_rows(scalar_t* tile, int rows, int filled_rows, const rotate_type& rotate) {
     constexpr int half = row_elems / 2;
     for (int i = threadIdx.x; i < rows * half; i += threads) {
         const int row = i / half;
         const int pair = i % half;
         scalar_t lo = static_cast<scalar_t>(0);
         scalar_t hi = static_cast<scalar_t>(0);
-        if (row < filled_rows && pair < pairs) {
+        if (row < filled_rows) {
             rotate(row, pair, lo, hi);
         }
         tile[attn::swizzled_offset<row_elems>(row, pair)] = lo;
@@ -213,14 +213,12 @@ __device__ __align__(16) const unsigned char empty_row[1024] = {};
  * @brief Issues the asynchronous copies of the rows [0, tile_rows) of a swizzled tile of row_elems columns from global
  * memory, without a commit.
  *
- * Row m of the tile receives, when staged(m) holds, the elements [0, pairs) of the row at source(m) in its columns
- * [0, pairs), the elements [pairs, 2 × pairs) in its columns [row_elems / 2, row_elems / 2 + pairs), and 0 in its
- * other columns. A row for which staged(m) does not hold receives 0 in every column.
- * @pre pairs is a multiple of 8 and at most row_elems / 2, and every source row starts at a multiple of 16 bytes.
+ * Row m of the tile receives the row_elems elements of the row at source(m) when staged(m) holds, and 0 in every
+ * column otherwise.
+ * @pre Every source row starts at a multiple of 16 bytes.
  */
 template <typename scalar_t, int row_elems, int tile_rows, int threads, typename staged_type, typename source_type>
-__device__ __forceinline__ void
-stage_rows(scalar_t* tile, int pairs, const staged_type& staged, const source_type& source) {
+__device__ __forceinline__ void stage_rows(scalar_t* tile, const staged_type& staged, const source_type& source) {
     static_assert(sizeof(scalar_t) == 2, "the tile staging moves 8 elements at a time");
     constexpr int half = row_elems / 2;
     constexpr int half_chunks = half / 8;
@@ -228,11 +226,11 @@ stage_rows(scalar_t* tile, int pairs, const staged_type& staged, const source_ty
     for (int c = threadIdx.x; c < tile_rows * half_chunks; c += threads) {
         const int row = c / half_chunks;
         const int d = (c % half_chunks) * 8;
-        const bool copied = staged(row) && d < pairs;
+        const bool copied = staged(row);
         const scalar_t* row_source = copied ? source(row) : reinterpret_cast<const scalar_t*>(empty_row);
         const int bytes = copied ? 16 : 0;
         attn::cp_async_16(tile + attn::swizzled_offset<row_elems>(row, d), row_source + d, bytes);
-        attn::cp_async_16(tile + attn::swizzled_offset<row_elems>(row, d + half), row_source + pairs + d, bytes);
+        attn::cp_async_16(tile + attn::swizzled_offset<row_elems>(row, d + half), row_source + half + d, bytes);
     }
 }
 
@@ -248,18 +246,14 @@ template <int row_elems> __device__ __forceinline__ int first_rotated_pair(int t
  *
  * Thread t calls rotate(m, lo, hi) on the columns [p, p + 8) in lo and [p + row_elems / 2, p + row_elems / 2 + 8) in
  * hi of its rows m, where p = first_rotated_pair<row_elems>(t) is the same in every row of the thread, and writes lo
- * and hi back. A thread with p at least pairs rotates nothing.
+ * and hi back.
  */
 template <typename scalar_t, int row_elems, int tile_rows, int threads, typename rotated_type, typename rotate_type>
-__device__ __forceinline__ void
-rotate_rows(scalar_t* tile, int pairs, const rotated_type& rotated, const rotate_type& rotate) {
+__device__ __forceinline__ void rotate_rows(scalar_t* tile, const rotated_type& rotated, const rotate_type& rotate) {
     constexpr int half = row_elems / 2;
     constexpr int half_chunks = half / 8;
     static_assert(threads % half_chunks == 0, "every chunk of a thread must hold the same pairs");
     const int pair = first_rotated_pair<row_elems>(threadIdx.x);
-    if (pair >= pairs) {
-        return;
-    }
     for (int row = threadIdx.x / half_chunks; row < tile_rows; row += threads / half_chunks) {
         if (!rotated(row)) {
             continue;
@@ -504,7 +498,6 @@ __device__ __forceinline__ void attend_tile(
         tiles.sQ,
         used_blocks * 16,
         rows_used,
-        half,
         [&](int row, int pair, scalar_t& lo, scalar_t& hi) {
             const int token = row / p.group;
             rotate_query(
@@ -583,7 +576,6 @@ __device__ __forceinline__ void attend_tile(
         if (t < t_end) {
             stage_rows<scalar_t, head_dim, key_tile, threads>(
                 tile,
-                half,
                 [&](int row) { return staged(t * key_tile + row); },
                 [&](int row) {
                     return key_element<scalar_t, page_size>(p, request, offset, key_map(t * key_tile + row), g);
@@ -605,7 +597,6 @@ __device__ __forceinline__ void attend_tile(
     auto rotate_keys = [&](int t) {
         rotate_rows<scalar_t, head_dim, key_tile, threads>(
             tiles.sK,
-            half,
             [&](int row) { return staged(t * key_tile + row); },
             [&](int row, scalar_t(&lo)[8], scalar_t(&hi)[8]) {
                 const int position = key_position<page_size>(request, key_map(t * key_tile + row));
@@ -1026,7 +1017,6 @@ index_rotate(float lo, float hi, std::int64_t position, std::uint64_t turns, flo
 }
 
 constexpr int score_warps = 8;
-constexpr int max_index_dim = 512;
 
 /*!
  * @brief The rows of one tile of score_key_groups, which hold the index heads of at least one input token.
@@ -1074,15 +1064,13 @@ template <typename scalar_t, int row_elems> struct score_tiles {
  * tile, into scores[((input token - first_token) × rows + row) × max_groups + key group].
  *
  * A query tile holds score_rows / index_heads input tokens of one request, and row m of the tile is index head
- * m % index_heads of input token m / index_heads of the tile. The tiles fill the columns past the index dims with
- * zeros.
+ * m % index_heads of input token m / index_heads of the tile.
  */
-template <typename scalar_t, int page_size, int row_elems, bool bf16>
+template <typename scalar_t, int page_size, int index_head_dim, bool bf16>
 __global__ void __launch_bounds__(score_warps * 32) score_key_groups(
     const block_attention_params<scalar_t> index,
     const scalar_t* __restrict__ index_queries,
     int index_heads,
-    int dim,
     const std::uint64_t* __restrict__ index_turns,
     float index_scale,
     std::int64_t key_group_offset,
@@ -1093,6 +1081,7 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(
     int slices,
     float* __restrict__ scores
 ) {
+    constexpr int row_elems = index_head_dim;
     using tiles_type = score_tiles<scalar_t, row_elems>;
     constexpr int key_tile = tiles_type::key_tile;
     constexpr int threads = score_warps * 32;
@@ -1132,18 +1121,17 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(
     for (int token = tid; token < tile_tokens; token += threads) {
         tiles.complete_groups[token] = (key_at<page_size>(request, tile_position + token) + 1) / ratio;
     }
-    const int pairs = dim / 2;
+    constexpr int pairs = index_head_dim / 2;
     const int rows_used = tile_tokens * index_heads;
     const int used_blocks = (rows_used + 15) / 16;
     fill_rotated_rows<scalar_t, row_elems, threads>(
         tiles.sQ,
         used_blocks * 16,
         rows_used,
-        pairs,
         [&](int row, int pair, scalar_t& lo, scalar_t& hi) {
             const int token = row / index_heads;
             const scalar_t* query = index_queries +
-                (static_cast<std::int64_t>(tile_first + token) * index_heads + row % index_heads) * dim;
+                (static_cast<std::int64_t>(tile_first + token) * index_heads + row % index_heads) * index_head_dim;
             float rotated_lo;
             float rotated_hi;
             index_rotate<scalar_t>(
@@ -1164,17 +1152,16 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(
     std::uint64_t turns[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        turns[j] = first_pair < pairs ? index_turns[first_pair + j] : 0;
+        turns[j] = index_turns[first_pair + j];
     }
     auto stage = [&](int tile_group) {
         stage_rows<scalar_t, row_elems, key_tile, threads>(
             tiles.sK,
-            pairs,
             [&](int row) { return tile_group + row < end_group; },
             [&](int row) {
                 const int group = tile_group + row;
                 return reinterpret_cast<const scalar_t*>(request.ptrs[group / groups_per_block] + key_group_offset) +
-                    static_cast<std::int64_t>(group % groups_per_block) * dim;
+                    static_cast<std::int64_t>(group % groups_per_block) * index_head_dim;
             }
         );
         attn::cp_async_commit();
@@ -1187,7 +1174,6 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(
         __syncthreads();
         rotate_rows<scalar_t, row_elems, key_tile, threads>(
             tiles.sK,
-            pairs,
             [&](int row) { return tile_group + row < end_group; },
             [&](int row, scalar_t(&lo)[8], scalar_t(&hi)[8]) {
                 const int group = tile_group + row;
@@ -1769,17 +1755,19 @@ void run(const block_attention_call& call) {
     attn::dispatch_tensor_core_dtype(call.q.scalar_type(), [&](auto type_tag, auto bf16_tag) {
         using scalar_t = typename decltype(type_tag)::type;
         constexpr bool bf16 = decltype(bf16_tag)::value;
-        attn::dispatch_page_head("attention", call.page_size, call.head_dim, [&](auto page_tag, auto head_tag) {
-            constexpr int page_size = decltype(page_tag)::value;
-            constexpr int head_dim = decltype(head_tag)::value;
-            constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
-            const std::int64_t group = call.n_q_heads / call.n_kv_heads;
-            launch_attention<scalar_t, bf16, page_size, head_dim, row_blocks, false>(
-                call,
-                kernel::key_group_selection{nullptr, nullptr, 0, 1},
-                std::max<std::int64_t>(1, 16 * row_blocks / group),
-                stream
-            );
+        attn::dispatch_size<16, 32>("attention", "page size", call.page_size, [&](auto page_tag) {
+            attn::dispatch_size<64, 128, 256, 512>("attention", "head dim", call.head_dim, [&](auto head_tag) {
+                constexpr int page_size = decltype(page_tag)::value;
+                constexpr int head_dim = decltype(head_tag)::value;
+                constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
+                const std::int64_t group = call.n_q_heads / call.n_kv_heads;
+                launch_attention<scalar_t, bf16, page_size, head_dim, row_blocks, false>(
+                    call,
+                    kernel::key_group_selection{nullptr, nullptr, 0, 1},
+                    std::max<std::int64_t>(1, 16 * row_blocks / group),
+                    stream
+                );
+            });
         });
     });
 }
@@ -2060,13 +2048,11 @@ at::Tensor run_selected(
     const std::int64_t index_heads = index_queries.size(1);
     const std::int64_t dim = index_queries.size(2);
     TORCH_CHECK(
-        index_heads >= 1 && index_heads <= kernel::max_index_heads && dim >= 16 && dim % 16 == 0 &&
-            dim <= kernel::max_index_dim,
+        index_heads >= 1 && index_heads <= kernel::max_index_heads,
         op,
         ": index_queries must have 1 to ",
         kernel::max_index_heads,
-        " heads of a dim that is a multiple of 16 and at most ",
-        kernel::max_index_dim
+        " heads"
     );
     TORCH_CHECK(
         index_sequence_offsets.sizes() == call.sequence_offsets.sizes() &&
@@ -2113,70 +2099,80 @@ at::Tensor run_selected(
         static_cast<int>(width),
         static_cast<int>(ratio),
     };
-    const std::int64_t row_elems = dim <= 64 ? 64 : dim <= 128 ? 128 : dim <= 256 ? 256 : 512;
     const std::int64_t tokens_per_tile = kernel::score_rows / index_heads;
     const std::int64_t slices = (max_groups + kernel::score_groups_per_slice - 1) / kernel::score_groups_per_slice;
     attn::dispatch_tensor_core_dtype(call.q.scalar_type(), [&](auto type_tag, auto bf16_tag) {
         using scalar_t = typename decltype(type_tag)::type;
         constexpr bool bf16 = decltype(bf16_tag)::value;
         const auto index_params = index_call.params<scalar_t>();
-        attn::dispatch_page_head(op, call.page_size, row_elems, [&](auto page_tag, auto row_elems_tag) {
-            constexpr int page_size = decltype(page_tag)::value;
-            constexpr int padded_dim = decltype(row_elems_tag)::value;
-            const auto score_kernel = kernel::score_key_groups<scalar_t, page_size, padded_dim, bf16>;
-            constexpr std::size_t score_smem = kernel::score_tiles<scalar_t, padded_dim>::bytes();
-            TORCH_CHECK(fits_shared_memory(score_smem), op, ": the score tiles exceed the shared memory of the device");
-            allow_shared_memory(score_kernel, score_smem);
-            const auto select_kernel = kernel::select_key_groups<scalar_t, page_size>;
-            const std::size_t select_smem = static_cast<std::size_t>(words) * sizeof(std::uint32_t);
-            allow_shared_memory(select_kernel, select_smem);
-            for (std::int64_t first = 0; first < tokens; first += chunk_tokens) {
-                const std::int64_t chunk = std::min(chunk_tokens, tokens - first);
-                const std::int64_t score_tiles = chunk / tokens_per_tile + call.requests;
-                TORCH_CHECK(chunk * rows <= int32_max, op, ": the selection grid must fit a 32-bit index");
-                TORCH_CHECK(score_tiles * rows * slices <= int32_max, op, ": the score grid must fit a 32-bit index");
-                launch_dependent(
-                    score_kernel,
-                    static_cast<int>(score_tiles * rows * slices),
-                    kernel::score_warps * 32,
-                    score_smem,
-                    stream,
-                    index_params,
-                    index_queries.data_ptr<scalar_t>(),
-                    static_cast<int>(index_heads),
-                    static_cast<int>(dim),
-                    static_cast<const std::uint64_t*>(index_turns.data_ptr()),
-                    static_cast<float>(index_scale),
-                    key_group_offset,
-                    static_cast<int>(ratio),
-                    static_cast<int>(first),
-                    static_cast<int>(first + chunk),
-                    static_cast<int>(max_groups),
-                    static_cast<int>(slices),
-                    scores.data_ptr<float>()
+        attn::dispatch_size<16, 32>(op, "page size", call.page_size, [&](auto page_tag) {
+            attn::dispatch_size<64, 128, 256, 512>(op, "index head dim", dim, [&](auto dim_tag) {
+                constexpr int page_size = decltype(page_tag)::value;
+                constexpr int index_head_dim = decltype(dim_tag)::value;
+                const auto score_kernel = kernel::score_key_groups<scalar_t, page_size, index_head_dim, bf16>;
+                constexpr std::size_t score_smem = kernel::score_tiles<scalar_t, index_head_dim>::bytes();
+                TORCH_CHECK(
+                    fits_shared_memory(score_smem),
+                    op,
+                    ": the score tiles exceed the shared memory of the device"
                 );
-                launch_dependent(
-                    select_kernel,
-                    static_cast<int>(chunk * rows),
-                    kernel::select_threads,
-                    select_smem,
-                    stream,
-                    index_params,
-                    scores.data_ptr<float>(),
-                    static_cast<int>(first),
-                    static_cast<int>(max_groups),
-                    static_cast<int>(ratio),
-                    static_cast<int>(top_key_groups),
-                    static_cast<int>(words),
-                    groups.data_ptr<std::int32_t>(),
-                    counts.data_ptr<std::int32_t>()
-                );
-            }
+                allow_shared_memory(score_kernel, score_smem);
+                const auto select_kernel = kernel::select_key_groups<scalar_t, page_size>;
+                const std::size_t select_smem = static_cast<std::size_t>(words) * sizeof(std::uint32_t);
+                allow_shared_memory(select_kernel, select_smem);
+                for (std::int64_t first = 0; first < tokens; first += chunk_tokens) {
+                    const std::int64_t chunk = std::min(chunk_tokens, tokens - first);
+                    const std::int64_t score_tiles = chunk / tokens_per_tile + call.requests;
+                    TORCH_CHECK(chunk * rows <= int32_max, op, ": the selection grid must fit a 32-bit index");
+                    TORCH_CHECK(
+                        score_tiles * rows * slices <= int32_max,
+                        op,
+                        ": the score grid must fit a 32-bit index"
+                    );
+                    launch_dependent(
+                        score_kernel,
+                        static_cast<int>(score_tiles * rows * slices),
+                        kernel::score_warps * 32,
+                        score_smem,
+                        stream,
+                        index_params,
+                        index_queries.data_ptr<scalar_t>(),
+                        static_cast<int>(index_heads),
+                        static_cast<const std::uint64_t*>(index_turns.data_ptr()),
+                        static_cast<float>(index_scale),
+                        key_group_offset,
+                        static_cast<int>(ratio),
+                        static_cast<int>(first),
+                        static_cast<int>(first + chunk),
+                        static_cast<int>(max_groups),
+                        static_cast<int>(slices),
+                        scores.data_ptr<float>()
+                    );
+                    launch_dependent(
+                        select_kernel,
+                        static_cast<int>(chunk * rows),
+                        kernel::select_threads,
+                        select_smem,
+                        stream,
+                        index_params,
+                        scores.data_ptr<float>(),
+                        static_cast<int>(first),
+                        static_cast<int>(max_groups),
+                        static_cast<int>(ratio),
+                        static_cast<int>(top_key_groups),
+                        static_cast<int>(words),
+                        groups.data_ptr<std::int32_t>(),
+                        counts.data_ptr<std::int32_t>()
+                    );
+                }
+            });
         });
-        attn::dispatch_page_head(op, call.page_size, call.head_dim, [&](auto page_tag, auto head_tag) {
-            constexpr int page_size = decltype(page_tag)::value;
-            constexpr int head_dim = decltype(head_tag)::value;
-            launch_attention<scalar_t, bf16, page_size, head_dim, 1, true>(call, selection, 1, stream);
+        attn::dispatch_size<16, 32>(op, "page size", call.page_size, [&](auto page_tag) {
+            attn::dispatch_size<64, 128, 256, 512>(op, "head dim", call.head_dim, [&](auto head_tag) {
+                constexpr int page_size = decltype(page_tag)::value;
+                constexpr int head_dim = decltype(head_tag)::value;
+                launch_attention<scalar_t, bf16, page_size, head_dim, 1, true>(call, selection, 1, stream);
+            });
         });
     });
     return call.o;
