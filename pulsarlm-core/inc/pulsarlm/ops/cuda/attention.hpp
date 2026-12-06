@@ -48,6 +48,7 @@ namespace pulsarlm::ops::cuda::attention {
  * @param page_size The number of positions in one block.
  * @param key_offset The byte offset of the keys in a block.
  * @param value_offset The byte offset of the values in a block, equal to key_offset when the keys are the values.
+ * @param max_context_window The bound on positions that make_model takes. No position of the call is at or past it.
  * @param k_norm_weight fp32 [head_dim].
  * @param draft_slots The number of mass columns of a block.
  * @param mass_head_offset The index in a mass column of the first query head of each local KV head on this GPU.
@@ -77,6 +78,7 @@ gqa(const at::Tensor& q,
     std::int64_t page_size,
     std::int64_t key_offset,
     std::int64_t value_offset,
+    std::int64_t max_context_window,
     double theta,
     double partial_rotary_factor,
     const std::optional<llama3_rope_scaling>& llama3_scaling,
@@ -118,6 +120,7 @@ at::Tensor draft_gqa(
     std::int64_t page_size,
     std::int64_t key_offset,
     std::int64_t value_offset,
+    std::int64_t max_context_window,
     double theta,
     double partial_rotary_factor,
     const std::optional<llama3_rope_scaling>& llama3_scaling,
@@ -147,6 +150,7 @@ at::Tensor draft_gqa(
  * @param local_kv_heads The number of KV heads of the layer on this GPU.
  * @param key_offset The byte offset of the keys in a block.
  * @param value_offset The byte offset of the values in a block.
+ * @param max_context_window The bound on positions that make_model takes. No position of the call is at or past it.
  * @param window The number of RoPE positions that an input token attends, the position of the input token included.
  * @pre Every block pointer plus key_offset and plus value_offset is a multiple of 16 bytes.
  * @pre Every request with input tokens has blocks in every row, and those blocks contain the RoPE positions of its
@@ -168,6 +172,7 @@ swa(const at::Tensor& q,
     std::int64_t local_kv_heads,
     std::int64_t key_offset,
     std::int64_t value_offset,
+    std::int64_t max_context_window,
     double theta,
     double partial_rotary_factor,
     const std::optional<llama3_rope_scaling>& llama3_scaling,

@@ -736,7 +736,8 @@ __global__ void __launch_bounds__(nwarps * 32, ctas_per_sm) prefill(const block_
                 const int position = key_position<page_size>(request, page_base + off);
 #pragma unroll
                 for (int j = 0; j < chunk_elems; ++j) {
-                    float cos_a, sin_a;
+                    float cos_a;
+                    float sin_a;
                     attn::rope_sincos_turns(position, turns[j], cos_a, sin_a);
                     const auto k = attn::rope_rotate<scalar_t>(
                         __fmul_rn(static_cast<float>(lo[j]), lo_weight[j]),
@@ -1766,6 +1767,7 @@ block_attention_call make_call(
     std::int64_t n_kv_heads,
     std::int64_t key_offset,
     std::int64_t value_offset,
+    std::int64_t max_context_window,
     double theta,
     double partial_rotary_factor,
     const std::optional<llama3_rope_scaling>& llama3_scaling,
@@ -1839,11 +1841,13 @@ block_attention_call make_call(
     call.block_ptrs = sequence_block_ptrs;
     call.block_rope_positions = sequence_rope_positions;
     call.sequence_offsets = sequence_offsets;
-    call.rope_turns = rope_turns_per_position(
-        rope_parameters{theta, partial_rotary_factor, llama3_scaling},
-        head_dim,
-        q.device()
+    TORCH_CHECK(
+        max_context_window >= 1 && max_context_window <= int32_max,
+        op,
+        ": max_context_window must be positive and fit a 32-bit index"
     );
+    const rope_parameters rope{theta, partial_rotary_factor, llama3_scaling};
+    call.rope_turns = rope_turns_per_position(rope, head_dim, q.device());
     call.key_offset = key_offset;
     call.value_offset = value_offset;
     call.requests = requests;
@@ -2010,6 +2014,14 @@ void launch_prefill(const block_attention_call& call, cudaStream_t stream) {
         if (grid == 0) {
             return;
         }
+        TORCH_CHECK(
+            fits_shared_memory(smem + 1024),
+            "attention: the prefill tiles of page size ",
+            page_size,
+            " and head dim ",
+            head_dim,
+            " exceed the shared memory of the device"
+        );
         const auto prefill_kernel = kernel::
             prefill<scalar_t, page_size, head_dim, bf16, nwarps, key_pages, tuning.prefill_ctas_per_sm>;
         allow_shared_memory(prefill_kernel, smem);
@@ -2092,6 +2104,7 @@ gqa(const at::Tensor& q,
     std::int64_t page_size,
     std::int64_t key_offset,
     std::int64_t value_offset,
+    std::int64_t max_context_window,
     double theta,
     double partial_rotary_factor,
     const std::optional<llama3_rope_scaling>& llama3_scaling,
@@ -2115,6 +2128,7 @@ gqa(const at::Tensor& q,
         sequence_offsets.dim() == 2 ? sequence_offsets.size(0) : 0,
         key_offset,
         value_offset,
+        max_context_window,
         theta,
         partial_rotary_factor,
         llama3_scaling,
@@ -2159,6 +2173,7 @@ at::Tensor draft_gqa(
     std::int64_t page_size,
     std::int64_t key_offset,
     std::int64_t value_offset,
+    std::int64_t max_context_window,
     double theta,
     double partial_rotary_factor,
     const std::optional<llama3_rope_scaling>& llama3_scaling,
@@ -2176,6 +2191,7 @@ at::Tensor draft_gqa(
         sequence_offsets.dim() == 2 ? sequence_offsets.size(0) : 0,
         key_offset,
         value_offset,
+        max_context_window,
         theta,
         partial_rotary_factor,
         llama3_scaling,
@@ -2197,6 +2213,7 @@ swa(const at::Tensor& q,
     std::int64_t local_kv_heads,
     std::int64_t key_offset,
     std::int64_t value_offset,
+    std::int64_t max_context_window,
     double theta,
     double partial_rotary_factor,
     const std::optional<llama3_rope_scaling>& llama3_scaling,
@@ -2219,6 +2236,7 @@ swa(const at::Tensor& q,
         local_kv_heads,
         key_offset,
         value_offset,
+        max_context_window,
         theta,
         partial_rotary_factor,
         llama3_scaling,
@@ -2529,6 +2547,7 @@ qsa(const at::Tensor& q,
         sequence_offsets.dim() == 2 ? sequence_offsets.size(0) : 0,
         key_offset,
         value_offset,
+        max_context_window,
         theta,
         partial_rotary_factor,
         llama3_scaling,
@@ -2602,6 +2621,7 @@ at::Tensor draft_qsa(
         sequence_offsets.dim() == 2 ? sequence_offsets.size(0) : 0,
         key_offset,
         value_offset,
+        max_context_window,
         theta,
         partial_rotary_factor,
         llama3_scaling,

@@ -811,6 +811,13 @@ measured_attention make_measured(const expected_mass& layout, std::int64_t count
     return made;
 }
 
+/*!
+ * @brief A max_context_window above every position of the blocks of b.
+ */
+std::int64_t context_window_of(const attention_batch& b) {
+    return b.sequence.rope_positions.max().item<std::int64_t>() + b.c.page_size;
+}
+
 measured_attention run_gqa(const attention_batch& b, const expected_mass& layout) {
     const attention_case& c = b.c;
     measured_attention measured = make_measured(layout, cuda::attention::gqa_counters(b.row_blocks()));
@@ -826,6 +833,7 @@ measured_attention run_gqa(const attention_batch& b, const expected_mass& layout
         c.page_size,
         b.key_offset(),
         b.value_offset(),
+        context_window_of(b),
         c.rope.theta,
         c.rope.partial_rotary_factor,
         c.rope.llama3_scaling,
@@ -1063,6 +1071,7 @@ TEST_CASE("draft_gqa returns the output of gqa") {
         c.page_size,
         b.key_offset(),
         b.value_offset(),
+        context_window_of(b),
         c.rope.theta,
         c.rope.partial_rotary_factor,
         c.rope.llama3_scaling,
@@ -1116,6 +1125,7 @@ at::Tensor run_swa(const attention_batch& b) {
         c.kv_heads,
         b.key_offset(),
         b.value_offset(),
+        context_window_of(b),
         c.rope.theta,
         c.rope.partial_rotary_factor,
         c.rope.llama3_scaling,
