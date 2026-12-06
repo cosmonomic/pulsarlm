@@ -1755,7 +1755,7 @@ void run(const block_attention_call& call) {
     attn::dispatch_tensor_core_dtype(call.q.scalar_type(), [&](auto type_tag, auto bf16_tag) {
         using scalar_t = typename decltype(type_tag)::type;
         constexpr bool bf16 = decltype(bf16_tag)::value;
-        attn::dispatch<attn::supported_page_sizes, attn::supported_head_dims>(
+        attn::dispatch<attn::supported_page_dims, attn::supported_head_dims>(
             "attention",
             {call.page_size, call.head_dim},
             [&](auto page_tag, auto head_tag) {
@@ -2107,7 +2107,7 @@ at::Tensor run_selected(
         using scalar_t = typename decltype(type_tag)::type;
         constexpr bool bf16 = decltype(bf16_tag)::value;
         const auto index_params = index_call.params<scalar_t>();
-        attn::dispatch<attn::supported_page_sizes, attn::supported_index_head_dims>(
+        attn::dispatch<attn::supported_page_dims, attn::supported_index_head_dims>(
             op,
             {call.page_size, dim},
             [&](auto page_tag, auto dim_tag) {
@@ -2171,7 +2171,7 @@ at::Tensor run_selected(
                 }
             }
         );
-        attn::dispatch<attn::supported_page_sizes, attn::supported_head_dims>(
+        attn::dispatch<attn::supported_page_dims, attn::supported_head_dims>(
             op,
             {call.page_size, call.head_dim},
             [&](auto page_tag, auto head_tag) {

@@ -57,7 +57,7 @@ template <dim_name name_value, int... values> struct dim_list {
     }
 };
 
-using supported_page_sizes = dim_list<"page size", 16, 32>;
+using supported_page_dims = dim_list<"page size", 16, 32>;
 using supported_head_dims = dim_list<"head dim", 64, 128, 256, 512>;
 using supported_index_head_dims = dim_list<"index head dim", 64, 128, 256, 512>;
 
