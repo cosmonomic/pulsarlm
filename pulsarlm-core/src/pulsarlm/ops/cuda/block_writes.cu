@@ -1,5 +1,6 @@
 #include "pulsarlm/ops/cuda/block_writes.hpp"
 
+#include "pulsarlm/ops/cuda/block_attention.cuh"
 #include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 
@@ -12,23 +13,6 @@ namespace pulsarlm::ops::cuda {
 namespace kernel {
 
 constexpr int block_write_threads = 128;
-
-/*!
- * @return The block among positions[0 .. blocks) that contains position, whose positions ascend.
- */
-__device__ __forceinline__ int find_block(const std::int32_t* positions, int blocks, std::int64_t position) {
-    int low = 0;
-    int high = blocks;
-    while (high - low > 1) {
-        const int middle = (low + high) / 2;
-        if (positions[middle] <= position) {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    return low;
-}
 
 /*!
  * @brief One CTA per (input token, row) copies the entry of the input token into its block, 16 bytes per thread.
@@ -54,24 +38,20 @@ __global__ void __launch_bounds__(block_write_threads) write_blocks(
     if (token >= request_offsets[requests]) {
         return;
     }
-    int low = 0;
-    int high = requests;
-    while (high - low > 1) {
-        const int middle = (low + high) / 2;
-        if (request_offsets[middle] <= token) {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    const int r = low;
-    const std::int32_t* offsets = sequence_offsets + static_cast<std::int64_t>(row) * (requests + 1);
-    const std::int64_t position = request_rope_positions[static_cast<std::int64_t>(row) * requests + r] +
-        (token - request_offsets[r]);
-    const std::int32_t* positions = block_rope_positions + offsets[r];
-    const int block = find_block(positions, offsets[r + 1] - offsets[r], position);
-    auto* destination = reinterpret_cast<std::uint8_t*>(block_ptrs[offsets[r] + block] + offset) +
-        (position - positions[block]) * entry_bytes;
+    int block;
+    int index;
+    attention::kernel::find_token_block(
+        request_offsets,
+        request_rope_positions,
+        block_rope_positions,
+        sequence_offsets,
+        requests,
+        row,
+        token,
+        block,
+        index
+    );
+    auto* destination = reinterpret_cast<std::uint8_t*>(block_ptrs[block] + offset) + index * entry_bytes;
     const std::uint8_t* entry = source + token * token_stride_bytes + row * row_stride_bytes;
     for (std::int64_t byte = threadIdx.x * 16; byte < entry_bytes; byte += block_write_threads * 16) {
         *reinterpret_cast<uint4*>(destination + byte) = *reinterpret_cast<const uint4*>(entry + byte);

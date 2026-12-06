@@ -69,20 +69,74 @@ template <int page_size> __device__ __forceinline__ int key_position(const reque
 }
 
 /*!
- * @return The key of the request at position, which lies in one of the blocks of the request.
+ * @return The request of token, the largest r with request_offsets[r] at most token.
+ * @pre requests is at least 1, and request_offsets[0] is at most token.
  */
-template <int page_size> __device__ __forceinline__ int key_at(const request_blocks& request, std::int64_t position) {
+__device__ __forceinline__ int find_request(const std::int32_t* request_offsets, int requests, int token) {
     int low = 0;
-    int high = request.blocks;
+    int high = requests;
     while (high - low > 1) {
         const int middle = (low + high) / 2;
-        if (request.positions[middle] <= position) {
+        if (request_offsets[middle] <= token) {
             low = middle;
         } else {
             high = middle;
         }
     }
-    return low * page_size + static_cast<int>(position - request.positions[low]);
+    return low;
+}
+
+/*!
+ * @return The last of the blocks [0, blocks) that starts at most at position, or 0 when none does, where block b
+ * starts at positions[b] and the starts ascend.
+ * @pre blocks is at least 1.
+ */
+__device__ __forceinline__ int find_block(const std::int32_t* positions, int blocks, std::int64_t position) {
+    int low = 0;
+    int high = blocks;
+    while (high - low > 1) {
+        const int middle = (low + high) / 2;
+        if (positions[middle] <= position) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+/*!
+ * @brief Sets block to the index in the sequence blocks of the block that holds the RoPE position of token in row
+ * row, and index to the position minus the start of that block.
+ * @pre token is below request_offsets[requests], and the blocks of its request in row row hold its position.
+ */
+__device__ __forceinline__ void find_token_block(
+    const std::int32_t* request_offsets,
+    const std::int64_t* request_rope_positions,
+    const std::int32_t* block_rope_positions,
+    const std::int32_t* sequence_offsets,
+    int requests,
+    int row,
+    int token,
+    int& block,
+    int& index
+) {
+    const int r = find_request(request_offsets, requests, token);
+    const std::int32_t* offsets = sequence_offsets + static_cast<std::int64_t>(row) * (requests + 1);
+    const std::int64_t position = request_rope_positions[static_cast<std::int64_t>(row) * requests + r] +
+        (token - request_offsets[r]);
+    const std::int32_t* positions = block_rope_positions + offsets[r];
+    const int block_in_request = find_block(positions, offsets[r + 1] - offsets[r], position);
+    block = offsets[r] + block_in_request;
+    index = static_cast<int>(position - positions[block_in_request]);
+}
+
+/*!
+ * @return The key of the request at position, which lies in one of the blocks of the request.
+ */
+template <int page_size> __device__ __forceinline__ int key_at(const request_blocks& request, std::int64_t position) {
+    const int block = find_block(request.positions, request.blocks, position);
+    return block * page_size + static_cast<int>(position - request.positions[block]);
 }
 
 /*!
@@ -90,21 +144,18 @@ template <int page_size> __device__ __forceinline__ int key_at(const request_blo
  */
 template <int page_size>
 __device__ __forceinline__ int first_key_from(const request_blocks& request, std::int64_t position) {
-    int low = 0;
-    int high = request.blocks;
-    while (low < high) {
-        const int middle = (low + high) / 2;
-        if (request.positions[middle] + page_size - 1 < position) {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    if (low == request.blocks) {
+    if (request.blocks == 0) {
         return request.key_count;
     }
-    const std::int64_t start = request.positions[low];
-    const int key = low * page_size + (position > start ? static_cast<int>(position - start) : 0);
+    int block = find_block(request.positions, request.blocks, position);
+    if (request.positions[block] + page_size - 1 < position) {
+        ++block;
+    }
+    if (block == request.blocks) {
+        return request.key_count;
+    }
+    const std::int64_t start = request.positions[block];
+    const int key = block * page_size + (position > start ? static_cast<int>(position - start) : 0);
     return key < request.key_count ? key : request.key_count;
 }
 
@@ -124,6 +175,62 @@ __device__ __forceinline__ request_blocks find_request_blocks(const block_attent
         ? key_at<page_size>(request, request.first_position + request.tokens - 1) + 1
         : 0;
     return request;
+}
+
+/*!
+ * @brief Sets request and tile_in_request to the request and the index within the request of query tile tile, where
+ * the n input tokens of request r in [first_token, end_token) form ceil(n / tokens_per_tile) query tiles and the query
+ * tiles follow the request order. Every thread of the CTA calls it and receives the same results.
+ * @return false past the last query tile.
+ */
+__device__ __forceinline__ bool find_tile(
+    const std::int32_t* request_offsets,
+    int requests,
+    int first_token,
+    int end_token,
+    int tokens_per_tile,
+    int tile,
+    int& request,
+    int& tile_in_request
+) {
+    __shared__ int place[2];
+    const int lane = threadIdx.x & 31;
+    if (threadIdx.x < 32) {
+        if (lane == 0) {
+            place[0] = -1;
+        }
+        int before = 0;
+        for (int base = 0; base < requests; base += 32) {
+            const int r = base + lane;
+            const int tokens = r < requests
+                ? max(0, min(request_offsets[r + 1], end_token) - max(request_offsets[r], first_token))
+                : 0;
+            const int tiles = (tokens + tokens_per_tile - 1) / tokens_per_tile;
+            int inclusive = tiles;
+#pragma unroll
+            for (int offset = 1; offset < 32; offset <<= 1) {
+                const int other = __shfl_up_sync(0xffffffffu, inclusive, offset);
+                if (lane >= offset) {
+                    inclusive += other;
+                }
+            }
+            const int total = __shfl_sync(0xffffffffu, inclusive, 31);
+            if (tile < before + total) {
+                const int found = __ffs(__ballot_sync(0xffffffffu, before + inclusive > tile)) - 1;
+                const int earlier = __shfl_sync(0xffffffffu, inclusive - tiles, found);
+                if (lane == 0) {
+                    place[0] = base + found;
+                    place[1] = tile - before - earlier;
+                }
+                break;
+            }
+            before += total;
+        }
+    }
+    __syncthreads();
+    request = place[0];
+    tile_in_request = place[1];
+    return request >= 0;
 }
 
 /*!
