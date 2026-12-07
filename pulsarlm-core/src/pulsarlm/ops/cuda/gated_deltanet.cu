@@ -1039,8 +1039,8 @@ at::Tensor causal_conv(
         return convolved;
     }
     auto stream = at::cuda::getCurrentCUDAStream();
-    dispatch<floating_dtypes>("causal_conv", {x.scalar_type()}, [&](auto dtype_tag) {
-        using scalar_type = typename decltype(dtype_tag)::type;
+    dispatch<floating_dtypes>("causal_conv", {x.scalar_type()}, [&](auto dtype) {
+        using scalar_type = typename decltype(dtype)::type;
         if (algorithm == recurrence_algorithm::step) {
             launch_dependent(
                 kernel::conv_step<scalar_type>,
@@ -1243,9 +1243,8 @@ at::Tensor gated_delta_rule(
     auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<
         floating_dtypes,
-        supported_key_dims>("gated_delta_rule", {x.scalar_type(), key_dim}, [&](auto dtype_tag, auto key_dim_tag) {
-        using scalar_type = typename decltype(dtype_tag)::type;
-        constexpr int key_dim = decltype(key_dim_tag)::value;
+        supported_key_dims>("gated_delta_rule", {x.scalar_type(), key_dim}, [&](auto dtype, auto key_dim) {
+        using scalar_type = typename decltype(dtype)::type;
         const scalar_type* x_data = x.const_data_ptr<scalar_type>();
         const scalar_type* a_data = a.const_data_ptr<scalar_type>();
         const scalar_type* b_data = b.const_data_ptr<scalar_type>();

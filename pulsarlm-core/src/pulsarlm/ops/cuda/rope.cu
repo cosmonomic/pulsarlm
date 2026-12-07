@@ -128,8 +128,8 @@ at::Tensor rope(
     const int threads = static_cast<int>(std::min<int64_t>(256, head_dim / 2));
     auto stream = at::cuda::getCurrentCUDAStream();
 
-    dispatch<floating_dtypes>("rope", {xc.scalar_type()}, [&](auto dtype_tag) {
-        using scalar_type = typename decltype(dtype_tag)::type;
+    dispatch<floating_dtypes>("rope", {xc.scalar_type()}, [&](auto dtype) {
+        using scalar_type = typename decltype(dtype)::type;
         launch_dependent(
             kernel::rope<scalar_type>,
             blocks,

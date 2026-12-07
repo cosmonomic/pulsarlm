@@ -147,10 +147,10 @@ template <bool gated> at::Tensor launch(const at::Tensor& x, const at::Tensor& w
     dispatch<reduced_floating_dtypes, supported_token_dims>(
         "small_batch_linear",
         {x.scalar_type(), tokens},
-        [&](auto dtype_tag, auto tokens_tag) {
-            using scalar_type = typename decltype(dtype_tag)::type;
+        [&](auto dtype, auto tokens) {
+            using scalar_type = typename decltype(dtype)::type;
             launch_dependent(
-                kernel::small_batch_linear<scalar_type, decltype(tokens_tag)::value, gated>,
+                kernel::small_batch_linear<scalar_type, tokens, gated>,
                 static_cast<unsigned>((columns + rows - 1) / rows),
                 cta_threads,
                 0,

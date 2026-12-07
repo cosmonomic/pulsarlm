@@ -87,8 +87,8 @@ at::Tensor rmsnorm(const at::Tensor& x, const at::Tensor& weight, double eps) {
     const size_t smem = static_cast<size_t>(threads) * sizeof(float);
     auto stream = at::cuda::getCurrentCUDAStream();
 
-    dispatch<floating_dtypes>("rmsnorm", {xc.scalar_type()}, [&](auto dtype_tag) {
-        using scalar_type = typename decltype(dtype_tag)::type;
+    dispatch<floating_dtypes>("rmsnorm", {xc.scalar_type()}, [&](auto dtype) {
+        using scalar_type = typename decltype(dtype)::type;
         if (wc.scalar_type() == xc.scalar_type()) {
             launch_dependent(
                 kernel::rmsnorm<scalar_type, scalar_type>,

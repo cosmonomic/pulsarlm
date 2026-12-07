@@ -117,8 +117,8 @@ at::Tensor gumbel_race(const at::Tensor& scores, const at::Tensor& temperatures,
         static_cast<unsigned>((vocab + race_elements_per_cta - 1) / race_elements_per_cta),
         static_cast<unsigned>(rows)
     );
-    dispatch<floating_dtypes>("gumbel_race", {scores.scalar_type()}, [&](auto dtype_tag) {
-        using scalar_type = typename decltype(dtype_tag)::type;
+    dispatch<floating_dtypes>("gumbel_race", {scores.scalar_type()}, [&](auto dtype) {
+        using scalar_type = typename decltype(dtype)::type;
         launch_dependent(
             kernel::gumbel_race<scalar_type>,
             grid,

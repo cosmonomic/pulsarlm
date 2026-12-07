@@ -857,8 +857,8 @@ at::Tensor run_experts(
         }
     }
 
-    dispatch<floating_dtypes>("routed_experts", {h.scalar_type()}, [&](auto dtype_tag) {
-        using scalar_type = typename decltype(dtype_tag)::type;
+    dispatch<floating_dtypes>("routed_experts", {h.scalar_type()}, [&](auto dtype) {
+        using scalar_type = typename decltype(dtype)::type;
         launch_dependent(
             kernel::combine_experts<scalar_type>,
             element_blocks(tokens * hidden),
@@ -977,8 +977,8 @@ at::Tensor routed_experts(
     at::Tensor top_experts = at::empty({tokens, top_k}, h.options().dtype(at::kLong));
     auto sort =
         [&](int32_t* position_of, int32_t* sorted_token, int32_t* sorted_expert, int32_t* tiles, int64_t max_tiles) {
-            dispatch<floating_dtypes>("routed_experts", {router_logits.scalar_type()}, [&](auto dtype_tag) {
-                using scalar_type = typename decltype(dtype_tag)::type;
+            dispatch<floating_dtypes>("routed_experts", {router_logits.scalar_type()}, [&](auto dtype) {
+                using scalar_type = typename decltype(dtype)::type;
                 launch_dependent(
                     kernel::route_and_sort<scalar_type>,
                     static_cast<unsigned>(tokens),

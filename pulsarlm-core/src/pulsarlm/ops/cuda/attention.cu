@@ -2760,11 +2760,9 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
     dispatch<reduced_floating_dtypes, attn::supported_page_dims, attn::supported_index_head_dims>(
         op,
         {index_queries.scalar_type(), page_size, dim},
-        [&](auto dtype_tag, auto page_tag, auto dim_tag) {
-            using scalar_type = typename decltype(dtype_tag)::type;
+        [&](auto dtype, auto page_size, auto index_head_dim) {
+            using scalar_type = typename decltype(dtype)::type;
             constexpr bool bf16 = std::is_same_v<scalar_type, at::BFloat16>;
-            constexpr int page_size = decltype(page_tag)::value;
-            constexpr int index_head_dim = decltype(dim_tag)::value;
             const auto score_kernel = kernel::score_key_groups<scalar_type, page_size, index_head_dim, bf16>;
             constexpr std::size_t score_smem = kernel::score_tiles<scalar_type, index_head_dim>::bytes();
             TORCH_CHECK(fits_shared_memory(score_smem), op, ": the score tiles exceed the shared memory of the device");
@@ -2920,10 +2918,8 @@ gqa(const at::Tensor& q,
     dispatch<reduced_floating_dtypes, attn::supported_page_dims, attn::supported_head_dims>(
         "gqa",
         {q.scalar_type(), page_size, q.size(2)},
-        [&](auto dtype_tag, auto page_tag, auto head_tag) {
-            using scalar_type = typename decltype(dtype_tag)::type;
-            constexpr int page_size = decltype(page_tag)::value;
-            constexpr int head_dim = decltype(head_tag)::value;
+        [&](auto dtype, auto page_size, auto head_dim) {
+            using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
             const auto attention_kernel = kernel::
@@ -3038,10 +3034,8 @@ at::Tensor draft_gqa(
     dispatch<reduced_floating_dtypes, attn::supported_page_dims, attn::supported_head_dims>(
         "draft_gqa",
         {q.scalar_type(), page_size, q.size(2)},
-        [&](auto dtype_tag, auto page_tag, auto head_tag) {
-            using scalar_type = typename decltype(dtype_tag)::type;
-            constexpr int page_size = decltype(page_tag)::value;
-            constexpr int head_dim = decltype(head_tag)::value;
+        [&](auto dtype, auto page_size, auto head_dim) {
+            using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
             const auto attention_kernel = kernel::
@@ -3154,10 +3148,8 @@ swa(const at::Tensor& q,
     dispatch<reduced_floating_dtypes, attn::supported_page_dims, attn::supported_head_dims>(
         "swa",
         {q.scalar_type(), page_size, q.size(2)},
-        [&](auto dtype_tag, auto page_tag, auto head_tag) {
-            using scalar_type = typename decltype(dtype_tag)::type;
-            constexpr int page_size = decltype(page_tag)::value;
-            constexpr int head_dim = decltype(head_tag)::value;
+        [&](auto dtype, auto page_size, auto head_dim) {
+            using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
             const auto attention_kernel = kernel::
@@ -3251,8 +3243,8 @@ void write_key_groups(
     if (requests == 0) {
         return;
     }
-    dispatch<reduced_floating_dtypes>(op, {dtype}, [&](auto dtype_tag) {
-        using scalar_type = typename decltype(dtype_tag)::type;
+    dispatch<reduced_floating_dtypes>(op, {dtype}, [&](auto dtype) {
+        using scalar_type = typename decltype(dtype)::type;
         launch_dependent(
             kernel::write_key_groups<scalar_type>,
             sm_count() * 8,
@@ -3386,10 +3378,8 @@ qsa(const at::Tensor& q,
     dispatch<reduced_floating_dtypes, attn::supported_page_dims, attn::supported_head_dims>(
         "qsa",
         {q.scalar_type(), page_size, q.size(2)},
-        [&](auto dtype_tag, auto page_tag, auto head_tag) {
-            using scalar_type = typename decltype(dtype_tag)::type;
-            constexpr int page_size = decltype(page_tag)::value;
-            constexpr int head_dim = decltype(head_tag)::value;
+        [&](auto dtype, auto page_size, auto head_dim) {
+            using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = 1;
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
             const auto attention_kernel = kernel::
@@ -3547,10 +3537,8 @@ at::Tensor draft_qsa(
     dispatch<reduced_floating_dtypes, attn::supported_page_dims, attn::supported_head_dims>(
         "draft_qsa",
         {q.scalar_type(), page_size, q.size(2)},
-        [&](auto dtype_tag, auto page_tag, auto head_tag) {
-            using scalar_type = typename decltype(dtype_tag)::type;
-            constexpr int page_size = decltype(page_tag)::value;
-            constexpr int head_dim = decltype(head_tag)::value;
+        [&](auto dtype, auto page_size, auto head_dim) {
+            using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = 1;
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
             const auto attention_kernel = kernel::
