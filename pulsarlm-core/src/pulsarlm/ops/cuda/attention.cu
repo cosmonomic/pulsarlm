@@ -17,9 +17,7 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <type_traits>
-#include <map>
 #include <tuple>
 #include <utility>
 
@@ -2609,27 +2607,7 @@ std::int64_t attention_splits(
         head_dim,
         " exceed the shared memory of the device"
     );
-    static std::map<std::pair<c10::DeviceIndex, const void*>, std::int64_t> resident_ctas;
-    static std::mutex resident_ctas_mutex;
-    std::int64_t resident = 0;
-    {
-        const std::lock_guard lock(resident_ctas_mutex);
-        const auto [entry, inserted] = resident_ctas.try_emplace(
-            {at::cuda::current_device(), reinterpret_cast<const void*>(attention_kernel)}
-        );
-        if (inserted) {
-            allow_shared_memory(attention_kernel, smem);
-            int per_sm = 0;
-            C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &per_sm,
-                attention_kernel,
-                kernel::attention_threads,
-                smem
-            ));
-            entry->second = static_cast<std::int64_t>(per_sm) * sm_count();
-        }
-        resident = entry->second;
-    }
+    const std::int64_t resident = prepare_kernel(attention_kernel, kernel::attention_threads, smem);
     const std::int64_t splits = std::clamp<std::int64_t>(
         resident / std::max<std::int64_t>(base_ctas, 1),
         1,
@@ -2671,7 +2649,6 @@ void launch_attention(
 ) {
     using scalar_type = std::remove_pointer_t<decltype(params_type::o)>;
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    allow_shared_memory(attention_kernel, smem);
     launch_dependent(
         attention_kernel,
         static_cast<int>(base_ctas * p.splits),
@@ -2766,10 +2743,10 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
             const auto score_kernel = kernel::score_key_groups<scalar_type, page_size, index_head_dim, bf16>;
             constexpr std::size_t score_smem = kernel::score_tiles<scalar_type, index_head_dim>::bytes();
             TORCH_CHECK(fits_shared_memory(score_smem), op, ": the score tiles exceed the shared memory of the device");
-            allow_shared_memory(score_kernel, score_smem);
+            prepare_kernel(score_kernel, kernel::score_warps * 32, score_smem);
             const auto select_kernel = kernel::select_key_groups<page_size>;
             const std::size_t select_smem = static_cast<std::size_t>(words) * sizeof(std::uint32_t);
-            allow_shared_memory(select_kernel, select_smem);
+            prepare_kernel(select_kernel, kernel::select_threads, select_smem);
             for (std::int64_t first = 0; first < tokens; first += chunk_tokens) {
                 const std::int64_t chunk = std::min(chunk_tokens, tokens - first);
                 const std::int64_t score_tiles = chunk / tokens_per_tile + requests;
