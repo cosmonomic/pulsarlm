@@ -1,8 +1,8 @@
 #include "pulsarlm/ops/cuda/block_writes.hpp"
 
 #include "pulsarlm/ops/cuda/block_attention.cuh"
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -342,12 +342,10 @@ void write_kvs(
     if (ctas == 0) {
         return;
     }
-    launch_dependent(
-        kernel::write_kvs,
+    launch<&kernel::write_kvs>(
+        dependent,
         ctas,
         kernel::block_write_threads,
-        0,
-        at::cuda::getCurrentCUDAStream(),
         kernel::write_kvs_params{
             .keys = key_entries,
             .values = value_entries,
@@ -385,12 +383,10 @@ void write_keys(
     if (ctas == 0) {
         return;
     }
-    launch_dependent(
-        kernel::write_keys,
+    launch<&kernel::write_keys>(
+        dependent,
         ctas,
         kernel::block_write_threads,
-        0,
-        at::cuda::getCurrentCUDAStream(),
         kernel::write_keys_params{
             .keys = key_entries,
             .blocks = blocks,
@@ -424,12 +420,10 @@ void write_index_keys(
     if (ctas == 0) {
         return;
     }
-    launch_dependent(
-        kernel::write_index_keys,
+    launch<&kernel::write_index_keys>(
+        dependent,
         ctas,
         kernel::block_write_threads,
-        0,
-        at::cuda::getCurrentCUDAStream(),
         kernel::write_row_params{
             .entries = entries,
             .blocks = blocks,
@@ -463,12 +457,10 @@ void write_hidden_states(
     if (ctas == 0) {
         return;
     }
-    launch_dependent(
-        kernel::write_hidden_states,
+    launch<&kernel::write_hidden_states>(
+        dependent,
         ctas,
         kernel::block_write_threads,
-        0,
-        at::cuda::getCurrentCUDAStream(),
         kernel::write_row_params{
             .entries = entries,
             .blocks = blocks,

@@ -1,6 +1,6 @@
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/normalization.hpp"
 
 #include <ATen/ATen.h>
@@ -85,17 +85,14 @@ at::Tensor rmsnorm(const at::Tensor& x, const at::Tensor& weight, double eps) {
         threads <<= 1;
     }
     const size_t smem = static_cast<size_t>(threads) * sizeof(float);
-    auto stream = at::cuda::getCurrentCUDAStream();
 
     dispatch<floating_dtypes>("rmsnorm", {xc.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
         if (wc.scalar_type() == xc.scalar_type()) {
-            launch_dependent(
-                kernel::rmsnorm<scalar_type, scalar_type>,
+            launch<&kernel::rmsnorm<scalar_type, scalar_type>>(
+                dependent,
                 rows,
-                threads,
-                smem,
-                stream,
+                cta_shape{.threads = static_cast<unsigned>(threads), .smem = smem},
                 xc.data_ptr<scalar_type>(),
                 wc.data_ptr<scalar_type>(),
                 y.data_ptr<scalar_type>(),
@@ -103,12 +100,10 @@ at::Tensor rmsnorm(const at::Tensor& x, const at::Tensor& weight, double eps) {
                 eps
             );
         } else {
-            launch_dependent(
-                kernel::rmsnorm<scalar_type, float>,
+            launch<&kernel::rmsnorm<scalar_type, float>>(
+                dependent,
                 rows,
-                threads,
-                smem,
-                stream,
+                cta_shape{.threads = static_cast<unsigned>(threads), .smem = smem},
                 xc.data_ptr<scalar_type>(),
                 wc.data_ptr<float>(),
                 y.data_ptr<scalar_type>(),

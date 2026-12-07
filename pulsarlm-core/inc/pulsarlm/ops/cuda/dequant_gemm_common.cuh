@@ -1,7 +1,7 @@
 #pragma once
 
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 
@@ -125,12 +125,10 @@ combine_partials(scalar_type* __restrict__ y, const float* __restrict__ y_partia
 
 namespace pulsarlm::ops::cuda::dequant_gemm {
 
-template <typename scalar_type>
-void launch_combine(scalar_type* y, const float* y_partial, int m, int n, int splits, cudaStream_t stream) {
+template <typename scalar_type> void launch_combine(scalar_type* y, const float* y_partial, int m, int n, int splits) {
     const int64_t total = static_cast<int64_t>(m) * n;
     const int64_t blocks = (total + combine_threads - 1) / combine_threads;
-    kernel::combine_partials<scalar_type>
-        <<<static_cast<unsigned>(blocks), combine_threads, 0, stream>>>(y, y_partial, total, splits);
+    launch<&kernel::combine_partials<scalar_type>>(dependent, blocks, combine_threads, y, y_partial, total, splits);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

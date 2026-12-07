@@ -1,6 +1,7 @@
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/dequant_gemm_common.cuh"
+#include "pulsarlm/ops/cuda/dispatch.cuh"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 
 #include "pulsarlm/ops/dequant_gemm.hpp"
 
@@ -459,15 +460,12 @@ std::tuple<at::Tensor, at::Tensor> repack(
     at::Tensor weight_marlin = at::empty({total}, weight.options().dtype(at::kInt));
     at::Tensor scale_marlin = at::empty({groups, scale_rows}, scale.options());
 
-    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     constexpr int threads = 256;
     if (total > 0) {
-        launch_dependent(
-            kernel::repack_weight<weight_format, layout_tile_n>,
-            static_cast<unsigned>(kernel::ceil_div(total, threads)),
+        launch<&kernel::repack_weight<weight_format, layout_tile_n>>(
+            dependent,
+            kernel::ceil_div(total, threads),
             threads,
-            0,
-            stream,
             static_cast<const typename weight_format::source_type*>(source.const_data_ptr()),
             weight_marlin.data_ptr<int32_t>(),
             static_cast<int>(n),
@@ -477,12 +475,10 @@ std::tuple<at::Tensor, at::Tensor> repack(
         );
     }
     if (scale.numel() > 0) {
-        launch_dependent(
-            kernel::transpose_scale,
-            static_cast<unsigned>(kernel::ceil_div(scale.numel(), threads)),
+        launch<&kernel::transpose_scale>(
+            dependent,
+            kernel::ceil_div(scale.numel(), threads),
             threads,
-            0,
-            stream,
             scale.data_ptr<float>(),
             scale_marlin.data_ptr<float>(),
             static_cast<int>(scale_rows),
@@ -495,7 +491,6 @@ std::tuple<at::Tensor, at::Tensor> repack(
 template <class weight_format, int tile_m, typename scalar_type, bool split>
 void launch(
     const dim3& grid,
-    cudaStream_t stream,
     const at::Tensor& x,
     const at::Tensor& weight_marlin,
     const at::Tensor& scale_marlin,
@@ -508,12 +503,10 @@ void launch(
 ) {
     const int k = static_cast<int>(x.size(1));
     constexpr kernel::tile_sizes tile{.m = tile_m, .n = layout_tile_n, .k = launch_tile_k};
-    launch_dependent(
-        kernel::marlin<weight_format, tile, launch_pipeline, scalar_type, split>,
+    launch<&kernel::marlin<weight_format, tile, launch_pipeline, scalar_type, split>>(
+        dependent,
         grid,
         launch_pipeline.n_warps * 32,
-        0,
-        stream,
         x.data_ptr<scalar_type>(),
         weight_marlin.data_ptr<int32_t>(),
         scale_marlin.data_ptr<float>(),
@@ -547,13 +540,11 @@ void run(
     const auto grid_x = static_cast<unsigned>(kernel::round_up(n, layout_tile_n) / layout_tile_n);
     const auto grid_y = static_cast<unsigned>(kernel::ceil_div(m, tile_m));
     const int splits = dequant_gemm::split_k_count(static_cast<int64_t>(grid_x) * grid_y, n_chunks);
-    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (splits > 1) {
         const int chunks_per_split = static_cast<int>(kernel::ceil_div(n_chunks, splits));
         at::Tensor y_partial = at::empty({splits, m, static_cast<int64_t>(n)}, x.options().dtype(at::kFloat));
         launch<weight_format, tile_m, scalar_type, true>(
             dim3(grid_x, grid_y, static_cast<unsigned>(splits)),
-            stream,
             x,
             weight_marlin,
             scale_marlin,
@@ -569,13 +560,11 @@ void run(
             y_partial.data_ptr<float>(),
             static_cast<int>(m),
             n,
-            splits,
-            stream
+            splits
         );
     } else {
         launch<weight_format, tile_m, scalar_type, false>(
             dim3(grid_x, grid_y, 1),
-            stream,
             x,
             weight_marlin,
             scale_marlin,
@@ -640,19 +629,14 @@ at::Tensor gemm(
     const auto n32 = static_cast<int>(n);
     const auto block_n32 = static_cast<int>(block_n);
     const auto group_size32 = static_cast<int>(group_size);
-    if (x.scalar_type() == at::kBFloat16) {
-        if (small_m) {
-            run<weight_format, 16, at::BFloat16>(x, weight_words, scales, y, n32, block_n32, group_size32);
-        } else {
-            run<weight_format, 64, at::BFloat16>(x, weight_words, scales, y, n32, block_n32, group_size32);
+    dispatch<reduced_floating_dtypes, dim_list<"tile_m", 16, 64>>(
+        op,
+        {x.scalar_type(), small_m ? 16 : 64},
+        [&](auto dtype, auto tile_m) {
+            using scalar_type = typename decltype(dtype)::type;
+            run<weight_format, tile_m, scalar_type>(x, weight_words, scales, y, n32, block_n32, group_size32);
         }
-    } else {
-        if (small_m) {
-            run<weight_format, 16, at::Half>(x, weight_words, scales, y, n32, block_n32, group_size32);
-        } else {
-            run<weight_format, 64, at::Half>(x, weight_words, scales, y, n32, block_n32, group_size32);
-        }
-    }
+    );
     return y;
 }
 

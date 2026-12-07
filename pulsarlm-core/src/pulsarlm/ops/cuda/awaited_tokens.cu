@@ -1,5 +1,5 @@
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/sampling.hpp"
 
 #include <ATen/ATen.h>
@@ -45,12 +45,10 @@ void fill_awaited_tokens(const at::Tensor& tokens, const at::Tensor& samples) {
     if (rows == 0) {
         return;
     }
-    launch_dependent(
-        kernel::fill_awaited_tokens,
+    launch<&kernel::fill_awaited_tokens>(
+        dependent,
         cta_count(rows, cta_threads),
         cta_threads,
-        0,
-        at::cuda::getCurrentCUDAStream(),
         tokens.mutable_data_ptr<int64_t>(),
         rows,
         samples.const_data_ptr<int64_t>()

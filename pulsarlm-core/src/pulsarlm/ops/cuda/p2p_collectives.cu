@@ -1,6 +1,7 @@
 #include "pulsarlm/ops/p2p_collectives.hpp"
 
 #include "pulsarlm/ops/cuda/device.hpp"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -227,11 +228,9 @@ void p2p_all_gather(
     const std::pair<int64_t, int64_t> split = split_blocks(vectors);
     const int64_t blocks = split.first;
     const int64_t per_block = split.second;
-    kernel::p2p_all_gather<<<
-        static_cast<unsigned>(blocks),
+    launch<&kernel::p2p_all_gather>(
+        blocks,
         cta_threads,
-        0,
-        at::cuda::getCurrentCUDAStream(x.device().index())>>>(
         static_cast<const uint4*>(x.const_data_ptr()),
         static_cast<uint4*>(out.data_ptr()),
         vectors,
@@ -266,10 +265,11 @@ void p2p_all_reduce(
     const std::pair<int64_t, int64_t> split = split_blocks(vectors);
     const int64_t blocks = split.first;
     const int64_t per_block = split.second;
-    auto stream = at::cuda::getCurrentCUDAStream(x.device().index());
-    auto launch = [&](auto* data) {
+    auto all_reduce = [&](auto* data) {
         using scalar_type = std::remove_pointer_t<decltype(data)>;
-        kernel::p2p_all_reduce<scalar_type><<<static_cast<unsigned>(blocks), cta_threads, 0, stream>>>(
+        launch<&kernel::p2p_all_reduce<scalar_type>>(
+            blocks,
+            cta_threads,
             data,
             vectors,
             per_block,
@@ -282,13 +282,13 @@ void p2p_all_reduce(
     };
     switch (x.scalar_type()) {
     case at::kFloat:
-        launch(x.data_ptr<float>());
+        all_reduce(x.data_ptr<float>());
         break;
     case at::kHalf:
-        launch(reinterpret_cast<__half*>(x.data_ptr<at::Half>()));
+        all_reduce(reinterpret_cast<__half*>(x.data_ptr<at::Half>()));
         break;
     case at::kBFloat16:
-        launch(reinterpret_cast<__nv_bfloat16*>(x.data_ptr<at::BFloat16>()));
+        all_reduce(reinterpret_cast<__nv_bfloat16*>(x.data_ptr<at::BFloat16>()));
         break;
     default:
         TORCH_CHECK(false, "p2p_all_reduce: x must be fp32, fp16 or bf16");

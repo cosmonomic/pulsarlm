@@ -1,8 +1,8 @@
 #include "pulsarlm/ops/cuda/arrival_counters.cuh"
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/cuda/mma.cuh"
 #include "pulsarlm/ops/routed_experts.hpp"
 
@@ -641,7 +641,6 @@ void launch_tile_gemms(
     const int64_t hidden = h.size(1);
     const int64_t intermediate = down_proj.size(2);
     const int64_t assignments = activations.size(0);
-    auto stream = at::cuda::getCurrentCUDAStream();
     const int64_t chunks = (hidden + chunk_k - 1) / chunk_k;
     const auto [used_splits, chunks_per_split] = gate_up_splits(max_tiles, intermediate, hidden);
     at::Tensor partial;
@@ -653,12 +652,10 @@ void launch_tile_gemms(
         static_cast<unsigned>(gate_up_column_blocks(intermediate)),
         static_cast<unsigned>(used_splits)
     );
-    launch_dependent(
-        kernel::expert_tile_gemm<scalar_type, bf16, true>,
+    launch<&kernel::expert_tile_gemm<scalar_type, bf16, true>>(
+        dependent,
         gate_up_grid,
         gemm_threads,
-        0,
-        stream,
         h.const_data_ptr<scalar_type>(),
         h.stride(0),
         sorted_token,
@@ -680,12 +677,10 @@ void launch_tile_gemms(
         static_cast<unsigned>(max_tiles),
         static_cast<unsigned>((hidden + tile_weight_rows - 1) / tile_weight_rows)
     );
-    launch_dependent(
-        kernel::expert_tile_gemm<scalar_type, bf16, false>,
+    launch<&kernel::expert_tile_gemm<scalar_type, bf16, false>>(
+        dependent,
         down_grid,
         gemm_threads,
-        0,
-        stream,
         activations.const_data_ptr<scalar_type>(),
         intermediate,
         sorted_token,
@@ -772,17 +767,14 @@ at::Tensor run_experts(
     int32_t* sorted_expert = sorted_token + assignments;
     int32_t* tiles = sorted_expert + assignments;
     sort(position_of, sorted_token, sorted_expert, tiles, max_tiles);
-    auto stream = at::cuda::getCurrentCUDAStream();
 
     at::Tensor activations = at::empty({assignments, intermediate}, h.options());
     at::Tensor expert_out = at::empty({assignments, hidden}, h.options());
     if (h.scalar_type() == at::kFloat) {
-        launch_dependent(
-            kernel::expert_rows_scalar<true>,
+        launch<&kernel::expert_rows_scalar<true>>(
+            dependent,
             element_blocks(assignments * intermediate),
             element_threads,
-            0,
-            stream,
             h.const_data_ptr<float>(),
             h.stride(0),
             sorted_token,
@@ -797,12 +789,10 @@ at::Tensor run_experts(
             activations.mutable_data_ptr<float>()
         );
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        launch_dependent(
-            kernel::expert_rows_scalar<false>,
+        launch<&kernel::expert_rows_scalar<false>>(
+            dependent,
             element_blocks(assignments * hidden),
             element_threads,
-            0,
-            stream,
             activations.const_data_ptr<float>(),
             intermediate,
             sorted_token,
@@ -859,12 +849,10 @@ at::Tensor run_experts(
 
     dispatch<floating_dtypes>("routed_experts", {h.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::combine_experts<scalar_type>,
+        launch<&kernel::combine_experts<scalar_type>>(
+            dependent,
             element_blocks(tokens * hidden),
             element_threads,
-            0,
-            stream,
             expert_out.const_data_ptr<scalar_type>(),
             top_weights.const_data_ptr<float>(),
             position_of,
@@ -920,12 +908,10 @@ at::Tensor routed_experts(
     check_counters(counters, h, routed_experts_counters(h.size(0), top_k, experts, down_proj.size(2), h.size(1)));
     auto sort =
         [&](int32_t* position_of, int32_t* sorted_token, int32_t* sorted_expert, int32_t* tiles, int64_t max_tiles) {
-            launch_dependent(
-                kernel::sort_top_experts,
+            launch<&kernel::sort_top_experts>(
+                dependent,
                 1,
-                sort_threads,
-                2 * experts * sizeof(int32_t),
-                at::cuda::getCurrentCUDAStream(),
+                cta_shape{.threads = sort_threads, .smem = 2 * experts * sizeof(int32_t)},
                 top_experts.const_data_ptr<int64_t>(),
                 static_cast<int>(h.size(0) * top_k),
                 static_cast<int>(top_k),
@@ -979,12 +965,10 @@ at::Tensor routed_experts(
         [&](int32_t* position_of, int32_t* sorted_token, int32_t* sorted_expert, int32_t* tiles, int64_t max_tiles) {
             dispatch<floating_dtypes>("routed_experts", {router_logits.scalar_type()}, [&](auto dtype) {
                 using scalar_type = typename decltype(dtype)::type;
-                launch_dependent(
-                    kernel::route_and_sort<scalar_type>,
-                    static_cast<unsigned>(tokens),
-                    sort_threads,
-                    std::max(experts, 2 * held_experts) * sizeof(int32_t),
-                    at::cuda::getCurrentCUDAStream(),
+                launch<&kernel::route_and_sort<scalar_type>>(
+                    dependent,
+                    tokens,
+                    cta_shape{.threads = sort_threads, .smem = std::max(experts, 2 * held_experts) * sizeof(int32_t)},
                     router_logits.const_data_ptr<scalar_type>(),
                     router_logits.stride(0),
                     static_cast<int>(experts),

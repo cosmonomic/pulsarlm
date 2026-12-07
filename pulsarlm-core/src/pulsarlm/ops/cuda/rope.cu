@@ -1,6 +1,6 @@
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/rope.hpp"
 #include "pulsarlm/ops/rope_tables.hpp"
 
@@ -126,16 +126,13 @@ at::Tensor rope(
 
     const int64_t blocks = n_heads * seq;
     const int threads = static_cast<int>(std::min<int64_t>(256, head_dim / 2));
-    auto stream = at::cuda::getCurrentCUDAStream();
 
     dispatch<floating_dtypes>("rope", {xc.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::rope<scalar_type>,
+        launch<&kernel::rope<scalar_type>>(
+            dependent,
             blocks,
             threads,
-            0,
-            stream,
             xc.data_ptr<scalar_type>(),
             pc.data_ptr<int64_t>(),
             quadrants_per_position.data_ptr<double>(),

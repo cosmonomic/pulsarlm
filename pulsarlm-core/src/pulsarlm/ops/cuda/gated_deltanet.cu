@@ -1,10 +1,10 @@
 #include "pulsarlm/ops/cuda/gated_deltanet.hpp"
 
 #include "pulsarlm/ops/cuda/arrival_counters.cuh"
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/cuda/recurrent_requests.cuh"
 
 #include <ATen/ATen.h>
@@ -806,7 +806,6 @@ at::Tensor gated_delta_rule(
     while (gate_threads < std::min<int64_t>(1024, value_dim)) {
         gate_threads <<= 1;
     }
-    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     dispatch<recurrent_dtypes, supported_key_dims>(op, {x.scalar_type(), key_dim}, [&](auto dtype, auto key_dim) {
         using scalar_type = typename decltype(dtype)::type;
         const scalar_type* x_data = x.const_data_ptr<scalar_type>();
@@ -820,12 +819,10 @@ at::Tensor gated_delta_rule(
             .eps = static_cast<float>(eps),
             .activation = activation,
         };
-        launch_dependent(
-            kernel::delta_rule_step<scalar_type, key_dim>,
+        launch<&kernel::delta_rule_step<scalar_type, key_dim>>(
+            dependent,
             ctas,
             step_threads,
-            0,
-            stream,
             kernel::delta_rule_step_params<scalar_type>{
                 .x = x_data,
                 .a = a_data,
@@ -836,15 +833,11 @@ at::Tensor gated_delta_rule(
                 .out = out_data,
             }
         );
-        const auto chunk_kernel = kernel::delta_rule_chunk<scalar_type, key_dim>;
         constexpr std::size_t chunk_smem = kernel::delta_rule_chunk_tile<key_dim>::bytes;
-        prepare_kernel(chunk_kernel, chunk_threads, chunk_smem);
-        launch_dependent(
-            chunk_kernel,
+        launch<&kernel::delta_rule_chunk<scalar_type, key_dim>>(
+            dependent,
             ctas,
-            chunk_threads,
-            chunk_smem,
-            stream,
+            cta_shape{.threads = chunk_threads, .smem = chunk_smem},
             kernel::delta_rule_chunk_params<scalar_type>{
                 .x = x_data,
                 .a = a_data,
@@ -854,12 +847,10 @@ at::Tensor gated_delta_rule(
             }
         );
         if (tokens > 0) {
-            launch_dependent(
-                kernel::gate_outputs<scalar_type>,
-                static_cast<int>(tokens * value_heads),
-                gate_threads,
-                gate_threads * sizeof(float),
-                stream,
+            launch<&kernel::gate_outputs<scalar_type>>(
+                dependent,
+                tokens * value_heads,
+                cta_shape{.threads = static_cast<unsigned>(gate_threads), .smem = gate_threads * sizeof(float)},
                 kernel::gate_outputs_params<scalar_type>{
                     .out = out_data,
                     .gate = gate,

@@ -1,6 +1,6 @@
 #include "pulsarlm/ops/block_packing.hpp"
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -86,12 +86,10 @@ at::Tensor pack_blocks(const at::Tensor& block_ptrs, const at::Tensor& data_offs
     if (block_ptrs.size(0) == 0) {
         return data;
     }
-    launch_dependent(
-        kernel::pack_blocks,
-        static_cast<int>(block_ptrs.size(0)),
+    launch<&kernel::pack_blocks>(
+        dependent,
+        block_ptrs.size(0),
         copy_threads,
-        0,
-        at::cuda::getCurrentCUDAStream(),
         block_ptrs.data_ptr<int64_t>(),
         data_offsets.data_ptr<int64_t>(),
         data.data_ptr<unsigned char>()
@@ -114,12 +112,10 @@ void unpack_blocks(const at::Tensor& data, const at::Tensor& block_ptrs, const a
     if (block_ptrs.size(0) == 0) {
         return;
     }
-    launch_dependent(
-        kernel::unpack_blocks,
-        static_cast<int>(block_ptrs.size(0)),
+    launch<&kernel::unpack_blocks>(
+        dependent,
+        block_ptrs.size(0),
         copy_threads,
-        0,
-        at::cuda::getCurrentCUDAStream(),
         data.data_ptr<unsigned char>(),
         block_ptrs.data_ptr<int64_t>(),
         data_offsets.data_ptr<int64_t>()

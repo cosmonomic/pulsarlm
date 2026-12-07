@@ -1,7 +1,7 @@
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/gating.hpp"
 
 #include <ATen/ATen.h>
@@ -104,15 +104,12 @@ at::Tensor sigmoid_gated_add(const at::Tensor& x, const at::Tensor& gate_logits,
     if (x.numel() == 0) {
         return out;
     }
-    auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<floating_dtypes>("sigmoid_gated_add", {x.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::sigmoid_gated_add<scalar_type>,
+        launch<&kernel::sigmoid_gated_add<scalar_type>>(
+            dependent,
             cta_count(x.numel(), cta_threads),
             cta_threads,
-            0,
-            stream,
             x.const_data_ptr<scalar_type>(),
             gate_logits.const_data_ptr<scalar_type>(),
             gate_logits.stride(0),
@@ -143,15 +140,12 @@ at::Tensor sigmoid_gated(const at::Tensor& y, const at::Tensor& gate_logits) {
     }
     const int64_t middle = y.dim() == 3 ? y.size(1) : 1;
     const int64_t middle_stride = y.dim() == 3 ? gate_logits.stride(1) : 0;
-    auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<floating_dtypes>("sigmoid_gated", {y.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::sigmoid_gated<scalar_type>,
+        launch<&kernel::sigmoid_gated<scalar_type>>(
+            dependent,
             cta_count(y.numel(), cta_threads),
             cta_threads,
-            0,
-            stream,
             y.const_data_ptr<scalar_type>(),
             gate_logits.const_data_ptr<scalar_type>(),
             gate_logits.stride(0),
@@ -178,15 +172,12 @@ at::Tensor silu_mul(const at::Tensor& x) {
     if (y.numel() == 0) {
         return y;
     }
-    auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<floating_dtypes>("silu_mul", {x.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::silu_mul<scalar_type>,
+        launch<&kernel::silu_mul<scalar_type>>(
+            dependent,
             cta_count(y.numel(), cta_threads),
             cta_threads,
-            0,
-            stream,
             x.const_data_ptr<scalar_type>(),
             y.mutable_data_ptr<scalar_type>(),
             tokens,

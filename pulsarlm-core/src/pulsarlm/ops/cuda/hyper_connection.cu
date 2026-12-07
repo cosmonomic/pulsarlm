@@ -1,7 +1,7 @@
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/hyper_connection.hpp"
 #include "pulsarlm/ops/normalization.hpp"
 
@@ -423,15 +423,12 @@ mix_streams(const at::Tensor& normed, const at::Tensor& gate_logits, const at::T
     if (tokens == 0) {
         return {input, injection_weights};
     }
-    auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<floating_dtypes>("hyper_connection_mix", {normed.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::hyper_connection_mix<scalar_type>,
+        launch<&kernel::hyper_connection_mix<scalar_type>>(
+            dependent,
             cta_count(tokens * hidden, cta_threads),
             cta_threads,
-            0,
-            stream,
             normed.const_data_ptr<scalar_type>(),
             gate_logits.const_data_ptr<scalar_type>(),
             inject_logits.const_data_ptr<scalar_type>(),
@@ -465,15 +462,12 @@ at::Tensor stream_rmsnorm(const at::Tensor& x, const at::Tensor& weight, int64_t
         return y;
     }
     const int64_t hidden = x.size(1) / n_streams;
-    auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<floating_dtypes>("stream_rmsnorm", {x.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::stream_rmsnorm<scalar_type>,
-            static_cast<unsigned>(x.size(0) * n_streams),
+        launch<&kernel::stream_rmsnorm<scalar_type>>(
+            dependent,
+            x.size(0) * n_streams,
             cta_threads,
-            0,
-            stream,
             x.const_data_ptr<scalar_type>(),
             weight.const_data_ptr<float>(),
             y.mutable_data_ptr<scalar_type>(),
@@ -518,18 +512,15 @@ void launch_norm_linear(
     const at::Tensor& projected
 ) {
     const int64_t rows = weight.size(0);
-    auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<reduced_floating_dtypes, supported_token_dims>(
         "stream_rmsnorm_linear",
         {x.scalar_type(), x.size(0)},
         [&](auto dtype, auto tokens) {
             using scalar_type = typename decltype(dtype)::type;
-            launch_dependent(
-                kernel::stream_rmsnorm_linear<scalar_type, tokens, 4, has_injection>,
-                static_cast<unsigned>((rows + linear_rows - 1) / linear_rows),
+            launch<&kernel::stream_rmsnorm_linear<scalar_type, tokens, 4, has_injection>>(
+                dependent,
+                (rows + linear_rows - 1) / linear_rows,
                 cta_threads,
-                0,
-                stream,
                 x.const_data_ptr<scalar_type>(),
                 has_injection ? block_out.const_data_ptr<scalar_type>() : nullptr,
                 has_injection ? injection_weights.const_data_ptr<scalar_type>() : nullptr,
@@ -664,20 +655,15 @@ std::tuple<at::Tensor, at::Tensor> hyper_connection_mix(
     at::Tensor input = at::empty({tokens, hidden}, normed.options());
     at::Tensor injection_weights = at::empty({tokens, streams}, normed.options());
     const size_t shared = static_cast<size_t>(tokens * rank) * normed.element_size();
-    auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<reduced_floating_dtypes, supported_token_dims>(
         "hyper_connection_mix",
         {normed.scalar_type(), tokens},
         [&](auto dtype, auto tokens) {
             using scalar_type = typename decltype(dtype)::type;
-            auto kernel = kernel::hyper_connection_mix_linear<scalar_type, tokens, 4>;
-            allow_shared_memory(kernel, shared);
-            launch_dependent(
-                kernel,
-                static_cast<unsigned>((hidden + warps - 1) / warps),
-                cta_threads,
-                shared,
-                stream,
+            launch<&kernel::hyper_connection_mix_linear<scalar_type, tokens, 4>>(
+                dependent,
+                (hidden + warps - 1) / warps,
+                cta_shape{.threads = cta_threads, .smem = shared},
                 normed.const_data_ptr<scalar_type>(),
                 mix_logits.const_data_ptr<scalar_type>(),
                 mix_logits.stride(0),
@@ -716,15 +702,12 @@ at::Tensor hyper_connection_inject(const at::Tensor& x, const at::Tensor& out, c
     if (x.numel() == 0) {
         return y;
     }
-    auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<floating_dtypes>("hyper_connection_inject", {x.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::hyper_connection_inject<scalar_type>,
+        launch<&kernel::hyper_connection_inject<scalar_type>>(
+            dependent,
             cta_count(x.numel(), cta_threads),
             cta_threads,
-            0,
-            stream,
             x.const_data_ptr<scalar_type>(),
             out.const_data_ptr<scalar_type>(),
             injection_weights.const_data_ptr<scalar_type>(),

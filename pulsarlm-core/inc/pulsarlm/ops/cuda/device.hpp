@@ -10,9 +10,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
-#include <map>
-#include <mutex>
-#include <tuple>
 
 namespace pulsarlm::ops::cuda {
 
@@ -31,46 +28,14 @@ inline void check_on_current_device(const char* op, std::initializer_list<at::Te
 // The streaming multiprocessors of the current CUDA device.
 int sm_count();
 
-// Whether device runs a kernel launched with launch_dependent before the kernels ahead of it in its stream complete.
+// Whether device runs a dependent launch before the kernels ahead of it in its stream complete.
 bool supports_dependent_launch(int device);
 
-// The shared memory a CTA may use when its kernel was not passed to allow_shared_memory.
+// The shared memory a CTA may use when the cudaFuncAttributeMaxDynamicSharedMemorySize of its kernel was not raised.
 constexpr std::size_t shared_memory_without_opt_in = 48 * 1024;
 
 // Whether a CTA on the current CUDA device may use bytes of shared memory.
 bool fits_shared_memory(std::size_t bytes);
-
-// Raises the dynamic shared memory a CTA of kernel may use to bytes, which must pass fits_shared_memory. A kernel's
-// static shared memory counts against shared_memory_without_opt_in too, so a kernel that has some is passed here even
-// when bytes is below that limit.
-template <typename kernel_type> void allow_shared_memory(kernel_type kernel, std::size_t bytes) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
-}
-
-/*!
- * @brief Raises the dynamic shared memory that a CTA of kernel may use on the current device to smem bytes, once per
- * device, kernel and smem.
- *
- * @pre smem passes fits_shared_memory.
- * @return The number of CTAs of kernel with threads threads and smem bytes of shared memory that the current device
- * holds at once.
- */
-template <typename kernel_type> std::int64_t prepare_kernel(kernel_type kernel, int threads, std::size_t smem) {
-    using key_type = std::tuple<c10::DeviceIndex, const void*, std::size_t>;
-    static std::mutex guard;
-    static std::map<key_type, std::int64_t> resident_ctas;
-    const std::lock_guard lock(guard);
-    const auto [entry, inserted] = resident_ctas.try_emplace(
-        key_type{at::cuda::current_device(), reinterpret_cast<const void*>(kernel), smem}
-    );
-    if (inserted) {
-        allow_shared_memory(kernel, smem);
-        int per_sm = 0;
-        C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, smem));
-        entry->second = static_cast<std::int64_t>(per_sm) * sm_count();
-    }
-    return entry->second;
-}
 
 constexpr std::int64_t int32_max = std::numeric_limits<std::int32_t>::max();
 

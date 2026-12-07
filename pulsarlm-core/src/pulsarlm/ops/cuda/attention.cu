@@ -3,8 +3,8 @@
 #include "pulsarlm/ops/cuda/block_attention.cuh"
 #include "pulsarlm/ops/cuda/attn_common.cuh"
 #include "pulsarlm/ops/cuda/attn_tiles.cuh"
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/rope_tables.hpp"
 
 #include <ATen/ATen.h>
@@ -1055,14 +1055,27 @@ __device__ __forceinline__ void store_partials(
 }
 
 /*!
+ * @brief The output of an attention kernel: o with one split, and with more splits the partials of each split, which
+ * combine_splits combines into o.
+ */
+template <typename scalar_type> struct split_output {
+    scalar_type* o;  // [input tokens, n_q_heads, head_dim]
+    float* o_partial;  // fp32 [rows, head_dim], or nullptr with one split
+    float* m_partial;  // fp32 [rows], or nullptr with one split
+    float* l_partial;  // fp32 [rows], or nullptr with one split
+    int splits;
+    int tokens_per_tile;
+};
+
+/*!
  * @brief The inputs of one launch of gqa.
  *
- * Row g of tokens and blocks belongs to KV head g, and each block contains one KV head. With one split, gqa writes o,
- * and with more splits, gqa writes o_partial, m_partial and l_partial.
+ * Row g of tokens and blocks belongs to KV head g, and each block contains one KV head. With one split, gqa writes
+ * output.o, and with more splits, gqa writes the partials of output.
  */
 template <typename scalar_type> struct gqa_params {
     const scalar_type* q;  // [input tokens, n_q_heads, head_dim], unrotated
-    scalar_type* o;  // [input tokens, n_q_heads, head_dim]
+    split_output<scalar_type> output;
     token_list tokens;
     block_list blocks;
     const std::uint64_t* rope_turns;  // [head_dim / 2]
@@ -1073,11 +1086,6 @@ template <typename scalar_type> struct gqa_params {
     int n_kv_heads;
     int group;
     float scale;
-    int tokens_per_tile;
-    int splits;
-    float* o_partial;
-    float* m_partial;
-    float* l_partial;
     mass_output mass;
 };
 
@@ -1099,9 +1107,9 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
     wait_for_prior_kernels();
     allow_next_kernel();
     const int cta = claim_cta(p.mass.counters);
-    const int split = cta % p.splits;
-    const int g = cta / p.splits % p.n_kv_heads;
-    const int tile_index = cta / p.splits / p.n_kv_heads;
+    const int split = cta % p.output.splits;
+    const int g = cta / p.output.splits % p.n_kv_heads;
+    const int tile_index = cta / p.output.splits / p.n_kv_heads;
     int r;
     int tile_in_request;
     if (find_tile(
@@ -1109,7 +1117,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
             p.tokens.requests,
             0,
             std::numeric_limits<int>::max(),
-            p.tokens_per_tile,
+            p.output.tokens_per_tile,
             tile_index,
             r,
             tile_in_request
@@ -1118,7 +1126,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
         const auto tiles = tiles_type::carve(shared_memory);
         const all_keys key_map;
         const request_blocks request = find_request_blocks<page_size>(p.tokens, p.blocks, r, g);
-        const query_tile tile = find_query_tile(request, p.tokens_per_tile, p.group, tile_in_request);
+        const query_tile tile = find_query_tile(request, p.output.tokens_per_tile, p.group, tile_in_request);
         const int end_key = tile.first_key + tile.first + tile.tokens;
         start_rows(
             tiles,
@@ -1134,7 +1142,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
             key_map,
             tiles.row_first_key[0],
             end_key,
-            p.splits,
+            p.output.splits,
             split
         );
         const int first_tile = lo / key_tile;
@@ -1207,7 +1215,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
                     tiles,
                     request,
                     tile,
-                    p.tokens_per_tile,
+                    p.output.tokens_per_tile,
                     block_counters,
                     emitted,
                     settled_until,
@@ -1225,7 +1233,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
                 tiles,
                 request,
                 tile,
-                p.tokens_per_tile,
+                p.output.tokens_per_tile,
                 block_counters,
                 emitted,
                 settled_until,
@@ -1235,10 +1243,10 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
                 clear_unread_mass<page_size>(p.mass, p.group, request, tile, last_block);
             }
         }
-        if (p.splits == 1) {
-            store_output(p.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
+        if (p.output.splits == 1) {
+            store_output(p.output.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
         } else {
-            store_partials(p.o_partial, p.m_partial, p.l_partial, cta, tiles, tile, out);
+            store_partials(p.output.o_partial, p.output.m_partial, p.output.l_partial, cta, tiles, tile, out);
         }
     }
     release_cta(p.mass.counters);
@@ -1249,7 +1257,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
  */
 template <typename scalar_type> struct draft_gqa_params {
     const scalar_type* q;  // [input tokens, n_q_heads, head_dim], unrotated
-    scalar_type* o;  // [input tokens, n_q_heads, head_dim]
+    split_output<scalar_type> output;
     token_list tokens;
     block_list blocks;
     const std::uint64_t* rope_turns;  // [head_dim / 2]
@@ -1259,10 +1267,6 @@ template <typename scalar_type> struct draft_gqa_params {
     int n_kv_heads;
     int group;
     float scale;
-    int tokens_per_tile;
-    int splits;
-    float* o_partial;
-    float* m_partial;
     float* l_partial;
 };
 
@@ -1278,9 +1282,9 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_gqa(
     wait_for_prior_kernels();
     allow_next_kernel();
     const int cta = static_cast<int>(blockIdx.x);
-    const int split = cta % p.splits;
-    const int g = cta / p.splits % p.n_kv_heads;
-    const int tile_index = cta / p.splits / p.n_kv_heads;
+    const int split = cta % p.output.splits;
+    const int g = cta / p.output.splits % p.n_kv_heads;
+    const int tile_index = cta / p.output.splits / p.n_kv_heads;
     int r;
     int tile_in_request;
     if (!find_tile(
@@ -1288,7 +1292,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_gqa(
             p.tokens.requests,
             0,
             std::numeric_limits<int>::max(),
-            p.tokens_per_tile,
+            p.output.tokens_per_tile,
             tile_index,
             r,
             tile_in_request
@@ -1299,7 +1303,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_gqa(
     const auto tiles = tiles_type::carve(shared_memory);
     const all_keys key_map;
     const request_blocks request = find_request_blocks<page_size>(p.tokens, p.blocks, r, g);
-    const query_tile tile = find_query_tile(request, p.tokens_per_tile, p.group, tile_in_request);
+    const query_tile tile = find_query_tile(request, p.output.tokens_per_tile, p.group, tile_in_request);
     const int end_key = tile.first_key + tile.first + tile.tokens;
     start_rows(
         tiles,
@@ -1310,7 +1314,13 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_gqa(
     );
     load_queries<scalar_type, head_dim>(tiles.sQ, p.q, p.n_q_heads, p.rope_turns, p.group, request, tile, g);
     __syncthreads();
-    const auto [lo, hi] = split_keys<page_size, key_tile>(key_map, tiles.row_first_key[0], end_key, p.splits, split);
+    const auto [lo, hi] = split_keys<page_size, key_tile>(
+        key_map,
+        tiles.row_first_key[0],
+        end_key,
+        p.output.splits,
+        split
+    );
     const int first_tile = lo / key_tile;
     const int end_tile = lo < hi ? (hi + key_tile - 1) / key_tile : first_tile;
     auto stage = [&](scalar_type* destination, std::int64_t offset, int t) {
@@ -1355,10 +1365,10 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_gqa(
         __syncthreads();
         stage(tiles.sV, p.value_offset, t + 1);
     }
-    if (p.splits == 1) {
-        store_output(p.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
+    if (p.output.splits == 1) {
+        store_output(p.output.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
     } else {
-        store_partials(p.o_partial, p.m_partial, p.l_partial, cta, tiles, tile, out);
+        store_partials(p.output.o_partial, p.output.m_partial, p.output.l_partial, cta, tiles, tile, out);
     }
 }
 
@@ -1370,7 +1380,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_gqa(
  */
 template <typename scalar_type> struct swa_params {
     const scalar_type* q;  // [input tokens, n_q_heads, head_dim], unrotated
-    scalar_type* o;  // [input tokens, n_q_heads, head_dim]
+    split_output<scalar_type> output;
     token_list tokens;
     block_list blocks;
     const std::uint64_t* rope_turns;  // [head_dim / 2]
@@ -1381,10 +1391,6 @@ template <typename scalar_type> struct swa_params {
     int group;
     int window;
     float scale;
-    int tokens_per_tile;
-    int splits;
-    float* o_partial;
-    float* m_partial;
     float* l_partial;
 };
 
@@ -1401,9 +1407,9 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) swa(const 
     wait_for_prior_kernels();
     allow_next_kernel();
     const int cta = static_cast<int>(blockIdx.x);
-    const int split = cta % p.splits;
-    const int g = cta / p.splits % p.n_kv_heads;
-    const int tile_index = cta / p.splits / p.n_kv_heads;
+    const int split = cta % p.output.splits;
+    const int g = cta / p.output.splits % p.n_kv_heads;
+    const int tile_index = cta / p.output.splits / p.n_kv_heads;
     int r;
     int tile_in_request;
     if (!find_tile(
@@ -1411,7 +1417,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) swa(const 
             p.tokens.requests,
             0,
             std::numeric_limits<int>::max(),
-            p.tokens_per_tile,
+            p.output.tokens_per_tile,
             tile_index,
             r,
             tile_in_request
@@ -1422,7 +1428,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) swa(const 
     const auto tiles = tiles_type::carve(shared_memory);
     const all_keys key_map;
     const request_blocks request = find_request_blocks<page_size>(p.tokens, p.blocks, r, g);
-    const query_tile tile = find_query_tile(request, p.tokens_per_tile, p.group, tile_in_request);
+    const query_tile tile = find_query_tile(request, p.output.tokens_per_tile, p.group, tile_in_request);
     const int end_key = tile.first_key + tile.first + tile.tokens;
     start_rows(
         tiles,
@@ -1433,7 +1439,13 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) swa(const 
     );
     load_queries<scalar_type, head_dim>(tiles.sQ, p.q, p.n_q_heads, p.rope_turns, p.group, request, tile, g);
     __syncthreads();
-    const auto [lo, hi] = split_keys<page_size, key_tile>(key_map, tiles.row_first_key[0], end_key, p.splits, split);
+    const auto [lo, hi] = split_keys<page_size, key_tile>(
+        key_map,
+        tiles.row_first_key[0],
+        end_key,
+        p.output.splits,
+        split
+    );
     const int first_tile = lo / key_tile;
     const int end_tile = lo < hi ? (hi + key_tile - 1) / key_tile : first_tile;
     auto stage = [&](scalar_type* destination, std::int64_t offset, int t) {
@@ -1478,10 +1490,10 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) swa(const 
         __syncthreads();
         stage(tiles.sV, p.value_offset, t + 1);
     }
-    if (p.splits == 1) {
-        store_output(p.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
+    if (p.output.splits == 1) {
+        store_output(p.output.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
     } else {
-        store_partials(p.o_partial, p.m_partial, p.l_partial, cta, tiles, tile, out);
+        store_partials(p.output.o_partial, p.output.m_partial, p.output.l_partial, cta, tiles, tile, out);
     }
 }
 
@@ -1491,7 +1503,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) swa(const 
  */
 template <typename scalar_type> struct qsa_params {
     const scalar_type* q;  // [input tokens, n_q_heads, head_dim], unrotated
-    scalar_type* o;  // [input tokens, n_q_heads, head_dim]
+    split_output<scalar_type> output;
     token_list tokens;
     block_list blocks;
     const std::uint64_t* rope_turns;  // [head_dim / 2]
@@ -1501,10 +1513,6 @@ template <typename scalar_type> struct qsa_params {
     int n_kv_heads;
     int group;
     float scale;
-    int splits;
-    float* o_partial;
-    float* m_partial;
-    float* l_partial;
     key_group_selection selection;
     mass_output mass;
 };
@@ -1524,9 +1532,9 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) qsa(const 
     wait_for_prior_kernels();
     allow_next_kernel();
     const int cta = claim_cta(p.mass.counters);
-    const int split = cta % p.splits;
-    const int g = cta / p.splits % p.n_kv_heads;
-    const int tile_index = cta / p.splits / p.n_kv_heads;
+    const int split = cta % p.output.splits;
+    const int g = cta / p.output.splits % p.n_kv_heads;
+    const int tile_index = cta / p.output.splits / p.n_kv_heads;
     int r;
     int tile_in_request;
     if (find_tile(
@@ -1553,7 +1561,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) qsa(const 
             key_map,
             tiles.row_first_key[0],
             end_key,
-            p.splits,
+            p.output.splits,
             split
         );
         const int first_tile = lo / key_tile;
@@ -1644,10 +1652,10 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) qsa(const 
                 clear_unread_mass<page_size>(p.mass, p.group, request, tile, last_block);
             }
         }
-        if (p.splits == 1) {
-            store_output(p.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
+        if (p.output.splits == 1) {
+            store_output(p.output.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
         } else {
-            store_partials(p.o_partial, p.m_partial, p.l_partial, cta, tiles, tile, out);
+            store_partials(p.output.o_partial, p.output.m_partial, p.output.l_partial, cta, tiles, tile, out);
         }
     }
     release_cta(p.mass.counters);
@@ -1658,7 +1666,7 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) qsa(const 
  */
 template <typename scalar_type> struct draft_qsa_params {
     const scalar_type* q;  // [input tokens, n_q_heads, head_dim], unrotated
-    scalar_type* o;  // [input tokens, n_q_heads, head_dim]
+    split_output<scalar_type> output;
     token_list tokens;
     block_list blocks;
     const std::uint64_t* rope_turns;  // [head_dim / 2]
@@ -1668,10 +1676,6 @@ template <typename scalar_type> struct draft_qsa_params {
     int n_kv_heads;
     int group;
     float scale;
-    int splits;
-    float* o_partial;
-    float* m_partial;
-    float* l_partial;
     key_group_selection selection;
 };
 
@@ -1688,9 +1692,9 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_qsa(
     wait_for_prior_kernels();
     allow_next_kernel();
     const int cta = static_cast<int>(blockIdx.x);
-    const int split = cta % p.splits;
-    const int g = cta / p.splits % p.n_kv_heads;
-    const int tile_index = cta / p.splits / p.n_kv_heads;
+    const int split = cta % p.output.splits;
+    const int g = cta / p.output.splits % p.n_kv_heads;
+    const int tile_index = cta / p.output.splits / p.n_kv_heads;
     int r;
     int tile_in_request;
     if (!find_tile(
@@ -1714,7 +1718,13 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_qsa(
     start_rows(tiles, tile.rows_used, p.group, [](int) { return 0; }, [&](int) { return end_key - 1; });
     load_queries<scalar_type, head_dim>(tiles.sQ, p.q, p.n_q_heads, p.rope_turns, p.group, request, tile, g);
     __syncthreads();
-    const auto [lo, hi] = split_keys<page_size, key_tile>(key_map, tiles.row_first_key[0], end_key, p.splits, split);
+    const auto [lo, hi] = split_keys<page_size, key_tile>(
+        key_map,
+        tiles.row_first_key[0],
+        end_key,
+        p.output.splits,
+        split
+    );
     const int first_tile = lo / key_tile;
     const int end_tile = lo < hi ? (hi + key_tile - 1) / key_tile : first_tile;
     auto stage = [&](scalar_type* destination, std::int64_t offset, int t) {
@@ -1759,10 +1769,10 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_qsa(
         __syncthreads();
         stage(tiles.sV, p.value_offset, t + 1);
     }
-    if (p.splits == 1) {
-        store_output(p.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
+    if (p.output.splits == 1) {
+        store_output(p.output.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
     } else {
-        store_partials(p.o_partial, p.m_partial, p.l_partial, cta, tiles, tile, out);
+        store_partials(p.output.o_partial, p.output.m_partial, p.output.l_partial, cta, tiles, tile, out);
     }
 }
 
@@ -1771,19 +1781,13 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_qsa(
  * kernel.
  */
 template <typename scalar_type> struct combine_splits_params {
-    scalar_type* o;  // [input tokens, n_q_heads, head_dim]
-    const std::int32_t* request_offsets;  // [requests + 1]
-    int requests;
+    token_list tokens;
+    split_output<scalar_type> output;
     int n_q_heads;
     int n_kv_heads;
-    int head_dim;
     int group;
-    int tokens_per_tile;
+    int head_dim;
     int rows;
-    int splits;
-    const float* o_partial;
-    const float* m_partial;
-    const float* l_partial;
 };
 
 /*!
@@ -1806,39 +1810,39 @@ __global__ void __launch_bounds__(attn::cta_threads) combine_splits(const combin
     int r;
     int tile_in_request;
     if (!find_tile(
-            p.request_offsets,
-            p.requests,
+            p.tokens.offsets,
+            p.tokens.requests,
             0,
             std::numeric_limits<int>::max(),
-            p.tokens_per_tile,
+            p.output.tokens_per_tile,
             tile,
             r,
             tile_in_request
         )) {
         return;
     }
-    const int tile_first = tile_in_request * p.tokens_per_tile;
-    const int tokens = p.request_offsets[r + 1] - p.request_offsets[r];
-    const int rows_used = min(p.tokens_per_tile, tokens - tile_first) * p.group;
-    const std::int64_t first_row = static_cast<std::int64_t>(blockIdx.x) * p.splits * p.rows;
+    const int tile_first = tile_in_request * p.output.tokens_per_tile;
+    const int tokens = p.tokens.offsets[r + 1] - p.tokens.offsets[r];
+    const int rows_used = min(p.output.tokens_per_tile, tokens - tile_first) * p.group;
+    const std::int64_t first_row = static_cast<std::int64_t>(blockIdx.x) * p.output.splits * p.rows;
     for (int i = tid; i < rows_used * p.head_dim; i += attn::cta_threads) {
         const int m = i / p.head_dim;
         const int d = i % p.head_dim;
-        const int batched = p.splits - p.splits % combined_splits;
+        const int batched = p.output.splits - p.output.splits % combined_splits;
         float largest = -CUDART_INF_F;
         for (int first = 0; first < batched; first += combined_splits) {
             float maxima[combined_splits];
 #pragma unroll
             for (int j = 0; j < combined_splits; ++j) {
-                maxima[j] = p.m_partial[first_row + (first + j) * p.rows + m];
+                maxima[j] = p.output.m_partial[first_row + (first + j) * p.rows + m];
             }
 #pragma unroll
             for (int j = 0; j < combined_splits; ++j) {
                 largest = fmaxf(largest, maxima[j]);
             }
         }
-        for (int s = batched; s < p.splits; ++s) {
-            largest = fmaxf(largest, p.m_partial[first_row + s * p.rows + m]);
+        for (int s = batched; s < p.output.splits; ++s) {
+            largest = fmaxf(largest, p.output.m_partial[first_row + s * p.rows + m]);
         }
         float sum = 0.0f;
         float acc = 0.0f;
@@ -1849,9 +1853,9 @@ __global__ void __launch_bounds__(attn::cta_threads) combine_splits(const combin
 #pragma unroll
             for (int j = 0; j < combined_splits; ++j) {
                 const std::int64_t at = first_row + (first + j) * p.rows + m;
-                maxima[j] = p.m_partial[at];
-                sums[j] = p.l_partial[at];
-                outputs[j] = p.o_partial[at * p.head_dim + d];
+                maxima[j] = p.output.m_partial[at];
+                sums[j] = p.output.l_partial[at];
+                outputs[j] = p.output.o_partial[at * p.head_dim + d];
             }
 #pragma unroll
             for (int j = 0; j < combined_splits; ++j) {
@@ -1860,16 +1864,16 @@ __global__ void __launch_bounds__(attn::cta_threads) combine_splits(const combin
                 acc += outputs[j] * weight;
             }
         }
-        for (int s = batched; s < p.splits; ++s) {
+        for (int s = batched; s < p.output.splits; ++s) {
             const std::int64_t at = first_row + s * p.rows + m;
-            const float m_split = p.m_partial[at];
+            const float m_split = p.output.m_partial[at];
             const float weight = m_split > -CUDART_INF_F ? __expf(m_split - largest) : 0.0f;
-            sum += p.l_partial[at] * weight;
-            acc += p.o_partial[at * p.head_dim + d] * weight;
+            sum += p.output.l_partial[at] * weight;
+            acc += p.output.o_partial[at * p.head_dim + d] * weight;
         }
-        const std::int64_t token = p.request_offsets[r] + tile_first + m / p.group;
+        const std::int64_t token = p.tokens.offsets[r] + tile_first + m / p.group;
         const int h = g * p.group + m % p.group;
-        p.o[(token * p.n_q_heads + h) * p.head_dim + d] = static_cast<scalar_type>(acc / sum);
+        p.output.o[(token * p.n_q_heads + h) * p.head_dim + d] = static_cast<scalar_type>(acc / sum);
     }
 }
 
@@ -2645,18 +2649,22 @@ void check_index_inputs(
 constexpr int max_splits = 64;
 
 /*!
- * @return The splits of the keys of each (query tile, KV head) that fill the CTAs of attention_kernel that the device
- * holds at once, for base_ctas CTAs with one split and smem bytes of shared memory per CTA.
+ * @return The number of key splits, between 1 and max_splits, such that base_ctas × splits CTAs of function with shape
+ * fill the CTAs that the current device holds at once.
  */
-template <typename kernel_type>
-std::int64_t attention_splits(
-    const char* op,
-    kernel_type attention_kernel,
-    std::size_t smem,
-    std::int64_t page_size,
-    std::int64_t head_dim,
-    std::int64_t base_ctas
-) {
+template <auto function> std::int64_t split_count(const cta_shape& shape, std::int64_t base_ctas) {
+    return std::clamp<std::int64_t>(
+        resident_ctas<function>(shape) / std::max<std::int64_t>(base_ctas, 1),
+        1,
+        max_splits
+    );
+}
+
+/*!
+ * @brief Throws c10::Error unless the attention tiles of page size page_size and head dim head_dim, which span smem
+ * bytes of shared memory per CTA, fit the shared memory of the current device.
+ */
+void check_attention_tiles(const char* op, std::size_t smem, std::int64_t page_size, std::int64_t head_dim) {
     TORCH_CHECK(
         fits_shared_memory(smem),
         op,
@@ -2666,14 +2674,6 @@ std::int64_t attention_splits(
         head_dim,
         " exceed the shared memory of the device"
     );
-    const std::int64_t resident = prepare_kernel(attention_kernel, kernel::attention_threads, smem);
-    const std::int64_t splits = std::clamp<std::int64_t>(
-        resident / std::max<std::int64_t>(base_ctas, 1),
-        1,
-        max_splits
-    );
-    TORCH_CHECK(base_ctas * splits <= int32_max, op, ": the grid must fit a 32-bit index");
-    return splits;
 }
 
 /*!
@@ -2691,56 +2691,6 @@ split_partials(const at::Tensor& q, std::int64_t splits, std::int64_t rows, std:
 
 float* float_data(const at::Tensor& t) {
     return t.defined() ? t.data_ptr<float>() : nullptr;
-}
-
-/*!
- * @brief Queues attention_kernel with p on base_ctas × p.splits CTAs, and combine_splits on base_ctas CTAs when p has
- * several splits, where a query tile spans tile_rows rows and the attention kernel writes the partials of CTA i at row
- * i × tile_rows.
- */
-template <int head_dim, int tile_rows, typename params_type>
-void launch_attention(
-    void (*attention_kernel)(params_type),
-    std::size_t smem,
-    std::int64_t base_ctas,
-    std::int64_t tokens_per_tile,
-    const params_type& p
-) {
-    using scalar_type = std::remove_pointer_t<decltype(params_type::o)>;
-    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    launch_dependent(
-        attention_kernel,
-        static_cast<int>(base_ctas * p.splits),
-        kernel::attention_threads,
-        smem,
-        stream,
-        p
-    );
-    if (p.splits == 1) {
-        return;
-    }
-    launch_dependent(
-        kernel::combine_splits<scalar_type>,
-        static_cast<int>(base_ctas),
-        attn::cta_threads,
-        0,
-        stream,
-        kernel::combine_splits_params<scalar_type>{
-            .o = p.o,
-            .request_offsets = p.tokens.offsets,
-            .requests = p.tokens.requests,
-            .n_q_heads = p.n_q_heads,
-            .n_kv_heads = p.n_kv_heads,
-            .head_dim = head_dim,
-            .group = p.group,
-            .tokens_per_tile = static_cast<int>(tokens_per_tile),
-            .rows = tile_rows,
-            .splits = p.splits,
-            .o_partial = p.o_partial,
-            .m_partial = p.m_partial,
-            .l_partial = p.l_partial,
-        }
-    );
 }
 
 /*!
@@ -2794,7 +2744,6 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
         dim,
         index_queries.device()
     );
-    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const std::int64_t tokens_per_tile = kernel::score_rows / index_heads;
     const std::int64_t slices = (max_groups + kernel::score_groups_per_slice - 1) / kernel::score_groups_per_slice;
     dispatch<reduced_floating_dtypes, attn::supported_page_dims, attn::supported_index_head_dims>(
@@ -2803,23 +2752,21 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
         [&](auto dtype, auto page_size, auto index_head_dim) {
             using scalar_type = typename decltype(dtype)::type;
             constexpr bool bf16 = std::is_same_v<scalar_type, at::BFloat16>;
-            const auto score_kernel = kernel::score_key_groups<scalar_type, page_size, index_head_dim, bf16>;
             constexpr std::size_t score_smem = kernel::score_tiles<scalar_type, index_head_dim>::bytes();
             TORCH_CHECK(fits_shared_memory(score_smem), op, ": the score tiles exceed the shared memory of the device");
-            prepare_kernel(score_kernel, kernel::score_warps * 32, score_smem);
-            const auto select_kernel = kernel::select_key_groups<page_size>;
-            prepare_kernel(select_kernel, kernel::select_threads, select_smem);
+            constexpr auto score_kernel = &kernel::score_key_groups<scalar_type, page_size, index_head_dim, bf16>;
+            const cta_shape score_shape{.threads = kernel::score_warps * 32, .smem = score_smem};
+            constexpr auto select_kernel = &kernel::select_key_groups<page_size>;
+            const cta_shape select_shape{.threads = kernel::select_threads, .smem = select_smem};
             for (std::int64_t first = 0; first < tokens; first += chunk_tokens) {
                 const std::int64_t chunk = std::min(chunk_tokens, tokens - first);
                 const std::int64_t score_tiles = chunk / tokens_per_tile + requests;
                 TORCH_CHECK(chunk * rows <= int32_max, op, ": the selection grid must fit a 32-bit index");
                 TORCH_CHECK(score_tiles * slices <= int32_max, op, ": the score grid must fit a 32-bit index");
-                launch_dependent(
-                    score_kernel,
-                    static_cast<int>(score_tiles * slices),
-                    kernel::score_warps * 32,
-                    score_smem,
-                    stream,
+                launch<score_kernel>(
+                    dependent,
+                    score_tiles * slices,
+                    score_shape,
                     kernel::score_key_groups_params<scalar_type>{
                         .tokens =
                             {
@@ -2847,12 +2794,10 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
                         .scores = scores.data_ptr<float>(),
                     }
                 );
-                launch_dependent(
-                    select_kernel,
-                    static_cast<int>(chunk * rows),
-                    kernel::select_threads,
-                    select_smem,
-                    stream,
+                launch<select_kernel>(
+                    dependent,
+                    chunk * rows,
+                    select_shape,
                     kernel::select_key_groups_params{
                         .tokens =
                             {
@@ -2969,32 +2914,45 @@ gqa(const at::Tensor& q,
             using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
-            const auto attention_kernel = kernel::
-                gqa<scalar_type, page_size, head_dim, std::is_same_v<scalar_type, at::BFloat16>, row_blocks>;
+            check_attention_tiles("gqa", tiles_type::bytes(), page_size, head_dim);
+            constexpr auto attention_kernel = &kernel::gqa<
+                scalar_type,
+                page_size,
+                head_dim,
+                std::is_same_v<scalar_type, at::BFloat16>,
+                row_blocks>;
+            const cta_shape shape{.threads = kernel::attention_threads, .smem = tiles_type::bytes()};
             const std::int64_t tokens_per_tile = std::max<std::int64_t>(1, 16 * row_blocks / group);
             const std::int64_t base_ctas = (q.size(0) / tokens_per_tile + requests) * n_kv_heads;
-            const std::int64_t
-                splits = attention_splits("gqa", attention_kernel, tiles_type::bytes(), page_size, head_dim, base_ctas);
+            const std::int64_t splits = split_count<attention_kernel>(shape, base_ctas);
+            TORCH_CHECK(base_ctas * splits <= int32_max, "gqa", ": the grid must fit a 32-bit index");
             const auto [o_partial, m_partial, l_partial] = split_partials(
                 q,
                 splits,
                 base_ctas * splits * tiles_type::rows,
                 head_dim
             );
-            launch_attention<head_dim, tiles_type::rows>(
-                attention_kernel,
-                tiles_type::bytes(),
-                base_ctas,
-                tokens_per_tile,
+            const kernel::token_list request_tokens{
+                .offsets = request_offsets.data_ptr<std::int32_t>(),
+                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
+                .requests = static_cast<int>(requests),
+            };
+            const kernel::split_output<scalar_type> output{
+                .o = o.data_ptr<scalar_type>(),
+                .o_partial = float_data(o_partial),
+                .m_partial = float_data(m_partial),
+                .l_partial = float_data(l_partial),
+                .splits = static_cast<int>(splits),
+                .tokens_per_tile = static_cast<int>(tokens_per_tile),
+            };
+            launch<attention_kernel>(
+                dependent,
+                base_ctas * splits,
+                shape,
                 kernel::gqa_params<scalar_type>{
                     .q = q.data_ptr<scalar_type>(),
-                    .o = o.data_ptr<scalar_type>(),
-                    .tokens =
-                        {
-                            .offsets = request_offsets.data_ptr<std::int32_t>(),
-                            .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                            .requests = static_cast<int>(requests),
-                        },
+                    .output = output,
+                    .tokens = request_tokens,
                     .blocks =
                         {
                             .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
@@ -3010,11 +2968,6 @@ gqa(const at::Tensor& q,
                     .n_kv_heads = static_cast<int>(n_kv_heads),
                     .group = static_cast<int>(group),
                     .scale = static_cast<float>(scale),
-                    .tokens_per_tile = static_cast<int>(tokens_per_tile),
-                    .splits = static_cast<int>(splits),
-                    .o_partial = float_data(o_partial),
-                    .m_partial = float_data(m_partial),
-                    .l_partial = float_data(l_partial),
                     .mass = {
                         .weights = request_mass_weights.data_ptr<float>(),
                         .values = sequence_mass.data_ptr<float>(),
@@ -3027,6 +2980,22 @@ gqa(const at::Tensor& q,
                     },
                 }
             );
+            if (splits > 1) {
+                launch<&kernel::combine_splits<scalar_type>>(
+                    dependent,
+                    base_ctas,
+                    attn::cta_threads,
+                    kernel::combine_splits_params<scalar_type>{
+                        .tokens = request_tokens,
+                        .output = output,
+                        .n_q_heads = static_cast<int>(q.size(1)),
+                        .n_kv_heads = static_cast<int>(n_kv_heads),
+                        .group = static_cast<int>(group),
+                        .head_dim = head_dim,
+                        .rows = tiles_type::rows,
+                    }
+                );
+            }
         }
     );
     return o;
@@ -3085,38 +3054,45 @@ at::Tensor draft_gqa(
             using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
-            const auto attention_kernel = kernel::
-                draft_gqa<scalar_type, page_size, head_dim, std::is_same_v<scalar_type, at::BFloat16>, row_blocks>;
-            const std::int64_t tokens_per_tile = std::max<std::int64_t>(1, 16 * row_blocks / group);
-            const std::int64_t base_ctas = (q.size(0) / tokens_per_tile + requests) * n_kv_heads;
-            const std::int64_t splits = attention_splits(
-                "draft_gqa",
-                attention_kernel,
-                tiles_type::bytes(),
+            check_attention_tiles("draft_gqa", tiles_type::bytes(), page_size, head_dim);
+            constexpr auto attention_kernel = &kernel::draft_gqa<
+                scalar_type,
                 page_size,
                 head_dim,
-                base_ctas
-            );
+                std::is_same_v<scalar_type, at::BFloat16>,
+                row_blocks>;
+            const cta_shape shape{.threads = kernel::attention_threads, .smem = tiles_type::bytes()};
+            const std::int64_t tokens_per_tile = std::max<std::int64_t>(1, 16 * row_blocks / group);
+            const std::int64_t base_ctas = (q.size(0) / tokens_per_tile + requests) * n_kv_heads;
+            const std::int64_t splits = split_count<attention_kernel>(shape, base_ctas);
+            TORCH_CHECK(base_ctas * splits <= int32_max, "draft_gqa", ": the grid must fit a 32-bit index");
             const auto [o_partial, m_partial, l_partial] = split_partials(
                 q,
                 splits,
                 base_ctas * splits * tiles_type::rows,
                 head_dim
             );
-            launch_attention<head_dim, tiles_type::rows>(
-                attention_kernel,
-                tiles_type::bytes(),
-                base_ctas,
-                tokens_per_tile,
+            const kernel::token_list request_tokens{
+                .offsets = request_offsets.data_ptr<std::int32_t>(),
+                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
+                .requests = static_cast<int>(requests),
+            };
+            const kernel::split_output<scalar_type> output{
+                .o = o.data_ptr<scalar_type>(),
+                .o_partial = float_data(o_partial),
+                .m_partial = float_data(m_partial),
+                .l_partial = float_data(l_partial),
+                .splits = static_cast<int>(splits),
+                .tokens_per_tile = static_cast<int>(tokens_per_tile),
+            };
+            launch<attention_kernel>(
+                dependent,
+                base_ctas * splits,
+                shape,
                 kernel::draft_gqa_params<scalar_type>{
                     .q = q.data_ptr<scalar_type>(),
-                    .o = o.data_ptr<scalar_type>(),
-                    .tokens =
-                        {
-                            .offsets = request_offsets.data_ptr<std::int32_t>(),
-                            .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                            .requests = static_cast<int>(requests),
-                        },
+                    .output = output,
+                    .tokens = request_tokens,
                     .blocks =
                         {
                             .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
@@ -3131,13 +3107,24 @@ at::Tensor draft_gqa(
                     .n_kv_heads = static_cast<int>(n_kv_heads),
                     .group = static_cast<int>(group),
                     .scale = static_cast<float>(scale),
-                    .tokens_per_tile = static_cast<int>(tokens_per_tile),
-                    .splits = static_cast<int>(splits),
-                    .o_partial = float_data(o_partial),
-                    .m_partial = float_data(m_partial),
-                    .l_partial = float_data(l_partial),
                 }
             );
+            if (splits > 1) {
+                launch<&kernel::combine_splits<scalar_type>>(
+                    dependent,
+                    base_ctas,
+                    attn::cta_threads,
+                    kernel::combine_splits_params<scalar_type>{
+                        .tokens = request_tokens,
+                        .output = output,
+                        .n_q_heads = static_cast<int>(q.size(1)),
+                        .n_kv_heads = static_cast<int>(n_kv_heads),
+                        .group = static_cast<int>(group),
+                        .head_dim = head_dim,
+                        .rows = tiles_type::rows,
+                    }
+                );
+            }
         }
     );
     return o;
@@ -3195,32 +3182,45 @@ swa(const at::Tensor& q,
             using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
-            const auto attention_kernel = kernel::
-                swa<scalar_type, page_size, head_dim, std::is_same_v<scalar_type, at::BFloat16>, row_blocks>;
+            check_attention_tiles("swa", tiles_type::bytes(), page_size, head_dim);
+            constexpr auto attention_kernel = &kernel::swa<
+                scalar_type,
+                page_size,
+                head_dim,
+                std::is_same_v<scalar_type, at::BFloat16>,
+                row_blocks>;
+            const cta_shape shape{.threads = kernel::attention_threads, .smem = tiles_type::bytes()};
             const std::int64_t tokens_per_tile = std::max<std::int64_t>(1, 16 * row_blocks / group);
             const std::int64_t base_ctas = (q.size(0) / tokens_per_tile + requests) * local_kv_heads;
-            const std::int64_t
-                splits = attention_splits("swa", attention_kernel, tiles_type::bytes(), page_size, head_dim, base_ctas);
+            const std::int64_t splits = split_count<attention_kernel>(shape, base_ctas);
+            TORCH_CHECK(base_ctas * splits <= int32_max, "swa", ": the grid must fit a 32-bit index");
             const auto [o_partial, m_partial, l_partial] = split_partials(
                 q,
                 splits,
                 base_ctas * splits * tiles_type::rows,
                 head_dim
             );
-            launch_attention<head_dim, tiles_type::rows>(
-                attention_kernel,
-                tiles_type::bytes(),
-                base_ctas,
-                tokens_per_tile,
+            const kernel::token_list request_tokens{
+                .offsets = request_offsets.data_ptr<std::int32_t>(),
+                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
+                .requests = static_cast<int>(requests),
+            };
+            const kernel::split_output<scalar_type> output{
+                .o = o.data_ptr<scalar_type>(),
+                .o_partial = float_data(o_partial),
+                .m_partial = float_data(m_partial),
+                .l_partial = float_data(l_partial),
+                .splits = static_cast<int>(splits),
+                .tokens_per_tile = static_cast<int>(tokens_per_tile),
+            };
+            launch<attention_kernel>(
+                dependent,
+                base_ctas * splits,
+                shape,
                 kernel::swa_params<scalar_type>{
                     .q = q.data_ptr<scalar_type>(),
-                    .o = o.data_ptr<scalar_type>(),
-                    .tokens =
-                        {
-                            .offsets = request_offsets.data_ptr<std::int32_t>(),
-                            .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                            .requests = static_cast<int>(requests),
-                        },
+                    .output = output,
+                    .tokens = request_tokens,
                     .blocks =
                         {
                             .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
@@ -3236,13 +3236,24 @@ swa(const at::Tensor& q,
                     .group = static_cast<int>(group),
                     .window = static_cast<int>(window),
                     .scale = static_cast<float>(scale),
-                    .tokens_per_tile = static_cast<int>(tokens_per_tile),
-                    .splits = static_cast<int>(splits),
-                    .o_partial = float_data(o_partial),
-                    .m_partial = float_data(m_partial),
-                    .l_partial = float_data(l_partial),
                 }
             );
+            if (splits > 1) {
+                launch<&kernel::combine_splits<scalar_type>>(
+                    dependent,
+                    base_ctas,
+                    attn::cta_threads,
+                    kernel::combine_splits_params<scalar_type>{
+                        .tokens = request_tokens,
+                        .output = output,
+                        .n_q_heads = static_cast<int>(q.size(1)),
+                        .n_kv_heads = static_cast<int>(local_kv_heads),
+                        .group = static_cast<int>(group),
+                        .head_dim = head_dim,
+                        .rows = tiles_type::rows,
+                    }
+                );
+            }
         }
     );
     return o;
@@ -3312,12 +3323,10 @@ void write_key_groups(
     }
     dispatch<reduced_floating_dtypes>(op, {dtype}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::write_key_groups<scalar_type>,
+        launch<&kernel::write_key_groups<scalar_type>>(
+            dependent,
             sm_count() * 8,
-            static_cast<int>(dim),
-            static_cast<std::size_t>(dim) * sizeof(float),
-            at::cuda::getCurrentCUDAStream(),
+            cta_shape{.threads = static_cast<unsigned>(dim), .smem = static_cast<std::size_t>(dim) * sizeof(float)},
             kernel::write_key_groups_params{
                 .tokens =
                     {
@@ -3446,32 +3455,42 @@ qsa(const at::Tensor& q,
             using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = 1;
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
-            const auto attention_kernel = kernel::
-                qsa<scalar_type, page_size, head_dim, std::is_same_v<scalar_type, at::BFloat16>>;
+            check_attention_tiles("qsa", tiles_type::bytes(), page_size, head_dim);
+            constexpr auto
+                attention_kernel = &kernel::
+                                       qsa<scalar_type, page_size, head_dim, std::is_same_v<scalar_type, at::BFloat16>>;
+            const cta_shape shape{.threads = kernel::attention_threads, .smem = tiles_type::bytes()};
             const std::int64_t tokens_per_tile = 1;
             const std::int64_t base_ctas = (q.size(0) / tokens_per_tile + requests) * n_kv_heads;
-            const std::int64_t
-                splits = attention_splits("qsa", attention_kernel, tiles_type::bytes(), page_size, head_dim, base_ctas);
+            const std::int64_t splits = split_count<attention_kernel>(shape, base_ctas);
+            TORCH_CHECK(base_ctas * splits <= int32_max, "qsa", ": the grid must fit a 32-bit index");
             const auto [o_partial, m_partial, l_partial] = split_partials(
                 q,
                 splits,
                 base_ctas * splits * tiles_type::rows,
                 head_dim
             );
-            launch_attention<head_dim, tiles_type::rows>(
-                attention_kernel,
-                tiles_type::bytes(),
-                base_ctas,
-                tokens_per_tile,
+            const kernel::token_list request_tokens{
+                .offsets = request_offsets.data_ptr<std::int32_t>(),
+                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
+                .requests = static_cast<int>(requests),
+            };
+            const kernel::split_output<scalar_type> output{
+                .o = o.data_ptr<scalar_type>(),
+                .o_partial = float_data(o_partial),
+                .m_partial = float_data(m_partial),
+                .l_partial = float_data(l_partial),
+                .splits = static_cast<int>(splits),
+                .tokens_per_tile = static_cast<int>(tokens_per_tile),
+            };
+            launch<attention_kernel>(
+                dependent,
+                base_ctas * splits,
+                shape,
                 kernel::qsa_params<scalar_type>{
                     .q = q.data_ptr<scalar_type>(),
-                    .o = o.data_ptr<scalar_type>(),
-                    .tokens =
-                        {
-                            .offsets = request_offsets.data_ptr<std::int32_t>(),
-                            .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                            .requests = static_cast<int>(requests),
-                        },
+                    .output = output,
+                    .tokens = request_tokens,
                     .blocks =
                         {
                             .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
@@ -3486,10 +3505,6 @@ qsa(const at::Tensor& q,
                     .n_kv_heads = static_cast<int>(n_kv_heads),
                     .group = static_cast<int>(group),
                     .scale = static_cast<float>(scale),
-                    .splits = static_cast<int>(splits),
-                    .o_partial = float_data(o_partial),
-                    .m_partial = float_data(m_partial),
-                    .l_partial = float_data(l_partial),
                     .selection =
                         {
                             .groups = groups.data_ptr<std::int32_t>(),
@@ -3509,6 +3524,22 @@ qsa(const at::Tensor& q,
                     },
                 }
             );
+            if (splits > 1) {
+                launch<&kernel::combine_splits<scalar_type>>(
+                    dependent,
+                    base_ctas,
+                    attn::cta_threads,
+                    kernel::combine_splits_params<scalar_type>{
+                        .tokens = request_tokens,
+                        .output = output,
+                        .n_q_heads = static_cast<int>(q.size(1)),
+                        .n_kv_heads = static_cast<int>(n_kv_heads),
+                        .group = static_cast<int>(group),
+                        .head_dim = head_dim,
+                        .rows = tiles_type::rows,
+                    }
+                );
+            }
         }
     );
     return o;
@@ -3606,38 +3637,44 @@ at::Tensor draft_qsa(
             using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = 1;
             using tiles_type = kernel::attention_tiles<scalar_type, head_dim, row_blocks>;
-            const auto attention_kernel = kernel::
-                draft_qsa<scalar_type, page_size, head_dim, std::is_same_v<scalar_type, at::BFloat16>>;
-            const std::int64_t tokens_per_tile = 1;
-            const std::int64_t base_ctas = (q.size(0) / tokens_per_tile + requests) * n_kv_heads;
-            const std::int64_t splits = attention_splits(
-                "draft_qsa",
-                attention_kernel,
-                tiles_type::bytes(),
+            check_attention_tiles("draft_qsa", tiles_type::bytes(), page_size, head_dim);
+            constexpr auto attention_kernel = &kernel::draft_qsa<
+                scalar_type,
                 page_size,
                 head_dim,
-                base_ctas
-            );
+                std::is_same_v<scalar_type, at::BFloat16>>;
+            const cta_shape shape{.threads = kernel::attention_threads, .smem = tiles_type::bytes()};
+            const std::int64_t tokens_per_tile = 1;
+            const std::int64_t base_ctas = (q.size(0) / tokens_per_tile + requests) * n_kv_heads;
+            const std::int64_t splits = split_count<attention_kernel>(shape, base_ctas);
+            TORCH_CHECK(base_ctas * splits <= int32_max, "draft_qsa", ": the grid must fit a 32-bit index");
             const auto [o_partial, m_partial, l_partial] = split_partials(
                 q,
                 splits,
                 base_ctas * splits * tiles_type::rows,
                 head_dim
             );
-            launch_attention<head_dim, tiles_type::rows>(
-                attention_kernel,
-                tiles_type::bytes(),
-                base_ctas,
-                tokens_per_tile,
+            const kernel::token_list request_tokens{
+                .offsets = request_offsets.data_ptr<std::int32_t>(),
+                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
+                .requests = static_cast<int>(requests),
+            };
+            const kernel::split_output<scalar_type> output{
+                .o = o.data_ptr<scalar_type>(),
+                .o_partial = float_data(o_partial),
+                .m_partial = float_data(m_partial),
+                .l_partial = float_data(l_partial),
+                .splits = static_cast<int>(splits),
+                .tokens_per_tile = static_cast<int>(tokens_per_tile),
+            };
+            launch<attention_kernel>(
+                dependent,
+                base_ctas * splits,
+                shape,
                 kernel::draft_qsa_params<scalar_type>{
                     .q = q.data_ptr<scalar_type>(),
-                    .o = o.data_ptr<scalar_type>(),
-                    .tokens =
-                        {
-                            .offsets = request_offsets.data_ptr<std::int32_t>(),
-                            .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                            .requests = static_cast<int>(requests),
-                        },
+                    .output = output,
+                    .tokens = request_tokens,
                     .blocks =
                         {
                             .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
@@ -3652,10 +3689,6 @@ at::Tensor draft_qsa(
                     .n_kv_heads = static_cast<int>(n_kv_heads),
                     .group = static_cast<int>(group),
                     .scale = static_cast<float>(scale),
-                    .splits = static_cast<int>(splits),
-                    .o_partial = float_data(o_partial),
-                    .m_partial = float_data(m_partial),
-                    .l_partial = float_data(l_partial),
                     .selection = {
                         .groups = groups.data_ptr<std::int32_t>(),
                         .counts = counts.data_ptr<std::int32_t>(),
@@ -3664,6 +3697,22 @@ at::Tensor draft_qsa(
                     },
                 }
             );
+            if (splits > 1) {
+                launch<&kernel::combine_splits<scalar_type>>(
+                    dependent,
+                    base_ctas,
+                    attn::cta_threads,
+                    kernel::combine_splits_params<scalar_type>{
+                        .tokens = request_tokens,
+                        .output = output,
+                        .n_q_heads = static_cast<int>(q.size(1)),
+                        .n_kv_heads = static_cast<int>(n_kv_heads),
+                        .group = static_cast<int>(group),
+                        .head_dim = head_dim,
+                        .rows = tiles_type::rows,
+                    }
+                );
+            }
         }
     );
     return o;

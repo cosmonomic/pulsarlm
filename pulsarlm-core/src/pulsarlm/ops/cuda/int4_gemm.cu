@@ -1,6 +1,7 @@
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/dequant_gemm_common.cuh"
+#include "pulsarlm/ops/cuda/dispatch.cuh"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 
 #include "pulsarlm/ops/dequant_gemm.hpp"
 
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 // Fused int4 dequant-GEMM: y = x @ dequant(W)^T, i.e.
 //   y[m,n] = sum_k x[m,k] * w_deq[n,k]
@@ -286,10 +288,9 @@ __global__ void __launch_bounds__(nthreads) gemm_int4(
 
 namespace {
 
-template <int bm, typename scalar_type, bool bf16, bool split>
-void launch(
+template <int bm, typename scalar_type, bool split>
+void launch_gemm(
     const dim3& grid,
-    cudaStream_t stream,
     const scalar_type* x,
     const int32_t* wp,
     const float* ws,
@@ -301,12 +302,11 @@ void launch(
     int group_size,
     int cps
 ) {
-    launch_dependent(
-        kernel::gemm_int4<bm, scalar_type, bf16, split>,
+    constexpr bool bf16 = std::is_same_v<scalar_type, at::BFloat16>;
+    launch<&kernel::gemm_int4<bm, scalar_type, bf16, split>>(
+        dependent,
         grid,
         nthreads,
-        0,
-        stream,
         x,
         wp,
         ws,
@@ -318,33 +318,6 @@ void launch(
         group_size,
         cps
     );
-}
-
-// Dispatch the split (grid.z = ksplits, fp32 partials) or non-split (grid.z = 1,
-// direct y) kernel for a given (bm, dtype), then, when splitting, the combine.
-template <int bm, typename scalar_type, bool bf16>
-void dispatch(
-    bool split,
-    const dim3& grid,
-    cudaStream_t stream,
-    const scalar_type* x,
-    const int32_t* wp,
-    const float* ws,
-    scalar_type* y,
-    float* yp,
-    int m,
-    int n,
-    int k,
-    int group_size,
-    int cps,
-    int ksplits
-) {
-    if (split) {
-        launch<bm, scalar_type, bf16, true>(grid, stream, x, wp, ws, y, yp, m, n, k, group_size, cps);
-        dequant_gemm::launch_combine(y, yp, m, n, ksplits, stream);
-    } else {
-        launch<bm, scalar_type, bf16, false>(grid, stream, x, wp, ws, y, nullptr, m, n, k, group_size, cps);
-    }
 }
 
 // Shared implementation for both the auto op and the forced-split test op.
@@ -416,7 +389,6 @@ at::Tensor gemm_int4_run(
     // chunks_per_split partitions the nchunks K-chunks into contiguous runs.
     const int cps = split ? (nchunks + ksplits - 1) / ksplits : nchunks;
     const dim3 grid(gx, gy, split ? static_cast<unsigned>(ksplits) : 1u);
-    auto stream = at::cuda::getCurrentCUDAStream();
 
     // fp32 partials [ksplits, M, N] for the deterministic combine reduction.
     at::Tensor yp32;
@@ -425,83 +397,25 @@ at::Tensor gemm_int4_run(
     }
     float* ypp = split ? yp32.data_ptr<float>() : nullptr;
 
-    if (x.scalar_type() == at::kBFloat16) {
-        auto* xp = xc.data_ptr<at::BFloat16>();
-        auto* yout = y.data_ptr<at::BFloat16>();
-        if (bm == 16) {
-            dispatch<16, at::BFloat16, true>(
-                split,
-                grid,
-                stream,
-                xp,
-                wp.data_ptr<int32_t>(),
-                ws.data_ptr<float>(),
-                yout,
-                ypp,
-                (int)m,
-                (int)n,
-                (int)k,
-                (int)group_size,
-                cps,
-                ksplits
-            );
+    dispatch<
+        reduced_floating_dtypes,
+        dim_list<"bm", 16, 64>>("gemm_int4", {x.scalar_type(), bm}, [&](auto dtype, auto bm) {
+        using scalar_type = typename decltype(dtype)::type;
+        const scalar_type* xp = xc.data_ptr<scalar_type>();
+        scalar_type* yout = y.data_ptr<scalar_type>();
+        const int32_t* wpp = wp.data_ptr<int32_t>();
+        const float* wsp = ws.data_ptr<float>();
+        const auto m32 = static_cast<int>(m);
+        const auto n32 = static_cast<int>(n);
+        const auto k32 = static_cast<int>(k);
+        const auto group_size32 = static_cast<int>(group_size);
+        if (split) {
+            launch_gemm<bm, scalar_type, true>(grid, xp, wpp, wsp, yout, ypp, m32, n32, k32, group_size32, cps);
+            dequant_gemm::launch_combine(yout, ypp, m32, n32, ksplits);
         } else {
-            dispatch<64, at::BFloat16, true>(
-                split,
-                grid,
-                stream,
-                xp,
-                wp.data_ptr<int32_t>(),
-                ws.data_ptr<float>(),
-                yout,
-                ypp,
-                (int)m,
-                (int)n,
-                (int)k,
-                (int)group_size,
-                cps,
-                ksplits
-            );
+            launch_gemm<bm, scalar_type, false>(grid, xp, wpp, wsp, yout, nullptr, m32, n32, k32, group_size32, cps);
         }
-    } else {
-        auto* xp = xc.data_ptr<at::Half>();
-        auto* yout = y.data_ptr<at::Half>();
-        if (bm == 16) {
-            dispatch<16, at::Half, false>(
-                split,
-                grid,
-                stream,
-                xp,
-                wp.data_ptr<int32_t>(),
-                ws.data_ptr<float>(),
-                yout,
-                ypp,
-                (int)m,
-                (int)n,
-                (int)k,
-                (int)group_size,
-                cps,
-                ksplits
-            );
-        } else {
-            dispatch<64, at::Half, false>(
-                split,
-                grid,
-                stream,
-                xp,
-                wp.data_ptr<int32_t>(),
-                ws.data_ptr<float>(),
-                yout,
-                ypp,
-                (int)m,
-                (int)n,
-                (int)k,
-                (int)group_size,
-                cps,
-                ksplits
-            );
-        }
-    }
+    });
     return y;
 }
 

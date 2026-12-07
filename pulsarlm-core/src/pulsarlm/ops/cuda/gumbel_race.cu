@@ -1,6 +1,6 @@
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/sampling.hpp"
 
 #include <ATen/ATen.h>
@@ -119,12 +119,10 @@ at::Tensor gumbel_race(const at::Tensor& scores, const at::Tensor& temperatures,
     );
     dispatch<floating_dtypes>("gumbel_race", {scores.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch_dependent(
-            kernel::gumbel_race<scalar_type>,
+        launch<&kernel::gumbel_race<scalar_type>>(
+            dependent,
             grid,
             race_threads,
-            0,
-            at::cuda::getCurrentCUDAStream(),
             scores.data_ptr<scalar_type>(),
             temperatures.data_ptr<float>(),
             draws.data_ptr<int64_t>(),

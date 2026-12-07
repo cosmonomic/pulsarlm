@@ -1,9 +1,9 @@
 #include "pulsarlm/ops/cuda/causal_conv.hpp"
 
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/cuda/recurrent_requests.cuh"
 
 #include <ATen/ATen.h>
@@ -284,7 +284,6 @@ at::Tensor causal_conv(
     if (requests.requests == 0 || channels == 0) {
         return out;
     }
-    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     dispatch<recurrent_dtypes>(op, {x.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
         const kernel::conv_params<scalar_type> p{
@@ -300,19 +299,17 @@ at::Tensor causal_conv(
             .out = out.mutable_data_ptr<scalar_type>(),
         };
         const unsigned request_ctas = cta_count(requests.requests * channels, kernel::conv_threads);
-        launch_dependent(kernel::conv_step<scalar_type>, request_ctas, kernel::conv_threads, 0, stream, p);
+        launch<&kernel::conv_step<scalar_type>>(dependent, request_ctas, kernel::conv_threads, p);
         if (tokens > 0) {
-            launch_dependent(
-                kernel::conv_chunk<scalar_type>,
+            launch<&kernel::conv_chunk<scalar_type>>(
+                dependent,
                 cta_count(tokens * channels, kernel::conv_threads),
                 kernel::conv_threads,
-                0,
-                stream,
                 p,
                 tokens
             );
         }
-        launch_dependent(kernel::conv_chunk_windows<scalar_type>, request_ctas, kernel::conv_threads, 0, stream, p);
+        launch<&kernel::conv_chunk_windows<scalar_type>>(dependent, request_ctas, kernel::conv_threads, p);
     });
     return out;
 }

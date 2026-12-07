@@ -1,7 +1,7 @@
-#include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
+#include "pulsarlm/ops/cuda/kernel.cuh"
 #include "pulsarlm/ops/gating.hpp"
 #include "pulsarlm/ops/small_batch_linear.hpp"
 
@@ -143,18 +143,15 @@ template <bool gated> at::Tensor launch(const at::Tensor& x, const at::Tensor& w
     if (columns == 0) {
         return out;
     }
-    auto stream = at::cuda::getCurrentCUDAStream();
     dispatch<reduced_floating_dtypes, supported_token_dims>(
         "small_batch_linear",
         {x.scalar_type(), tokens},
         [&](auto dtype, auto tokens) {
             using scalar_type = typename decltype(dtype)::type;
-            launch_dependent(
-                kernel::small_batch_linear<scalar_type, tokens, gated>,
-                static_cast<unsigned>((columns + rows - 1) / rows),
+            launch<&kernel::small_batch_linear<scalar_type, tokens, gated>>(
+                dependent,
+                (columns + rows - 1) / rows,
                 cta_threads,
-                0,
-                stream,
                 x.const_data_ptr<scalar_type>(),
                 x.stride(0),
                 weight.const_data_ptr<scalar_type>(),
