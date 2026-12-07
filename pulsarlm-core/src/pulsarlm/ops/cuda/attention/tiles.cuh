@@ -29,7 +29,7 @@
 // key_tile is the key-tile width in keys. Decode streams one page per tile, so
 // there it equals the page size; prefill may stream several pages per tile.
 
-namespace pulsarlm::ops::cuda::attn {
+namespace pulsarlm::ops::cuda::attention {
 
 // Asynchronous 16-byte global->shared staging. The copy takes no register and no
 // store instruction of its own, so a warp that issues it runs on until it waits.
@@ -73,93 +73,6 @@ template <int row_elems, bool swizzle> __device__ __forceinline__ int tile_offse
         return swizzled_offset<row_elems>(row, col);
     }
     return row * row_elems + col;
-}
-
-// QKᵀ over the loaded tile: sS[m][n] = sum_d sQ[m][d] * sK[n][d] (raw, unscaled).
-// The nsub 8-key n-subtiles are striped across the CTA's warps. score_stride is
-// sS's row stride: sS is written and read by scalar accesses only, so its rows may
-// be padded past key_tile to spread a per-row sweep over the shared banks. swizzle
-// states that the caller staged sQ and sK through swizzled_offset.
-template <
-    typename scalar_type,
-    int key_tile,
-    int head_dim,
-    bool bf16,
-    int score_stride = key_tile,
-    bool swizzle = false>
-__device__ __forceinline__ void
-tile_qkt(const scalar_type* sQ, const scalar_type* sK, float* sS, int warp, int nwarps) {
-    constexpr int d_chunks = head_dim / 16;  // d-chunks
-    constexpr int nsub = key_tile / 8;  // 8-key n-subtiles
-
-    const int lane = threadIdx.x & 31;
-    const int gid = lane >> 2, tg = lane & 3;
-    const int quad = lane >> 3, rin = lane & 7;
-    const int arow = (quad & 1) * 8 + rin, acol = (quad >> 1) * 8;
-
-    for (int ns = warp; ns < nsub; ns += nwarps) {
-        const int kc = ns >> 1;  // 16-key chunk
-        const int within = ns & 1;  // low/high 8 keys of the chunk
-        float acc[4] = {0, 0, 0, 0};
-#pragma unroll
-        for (int dc = 0; dc < d_chunks; ++dc) {
-            uint32_t ra[4], kf[4];
-            mma::ldmatrix_x4(ra, &sQ[tile_offset<head_dim, swizzle>(arow, dc * 16 + acol)]);
-            mma::ldmatrix_x4(kf, &sK[tile_offset<head_dim, swizzle>(kc * 16 + arow, dc * 16 + acol)]);
-            uint32_t b[2] = {within ? kf[1] : kf[0], within ? kf[3] : kf[2]};
-            mma::mma_m16n8k16<bf16>(acc, ra, b, acc);
-        }
-        const int cb = ns * 8;
-        sS[(gid)*score_stride + cb + tg * 2 + 0] = acc[0];
-        sS[(gid)*score_stride + cb + tg * 2 + 1] = acc[1];
-        sS[(gid + 8) * score_stride + cb + tg * 2 + 0] = acc[2];
-        sS[(gid + 8) * score_stride + cb + tg * 2 + 1] = acc[3];
-    }
-}
-
-// Head-dim ranges tile_qkt_parts splits QKᵀ into: one when the tile's 8-key subtiles
-// cover every warp, else as many as it takes to give each warp a (subtile, range) pair.
-template <int key_tile, int nwarps> __host__ __device__ constexpr int qkt_parts() {
-    return key_tile / 8 >= nwarps ? 1 : nwarps / (key_tile / 8);
-}
-
-// QKᵀ over the loaded tile with every warp busy: sS[part][m][n] = sum over part's
-// range of d of sQ[m][d] * sK[n][d] (raw, unscaled), each part a [16][key_tile] block;
-// the caller sums the parts. sQ and sK are staged through swizzled_offset.
-template <typename scalar_type, int key_tile, int head_dim, bool bf16, int nwarps>
-__device__ __forceinline__ void tile_qkt_parts(const scalar_type* sQ, const scalar_type* sK, float* sS, int warp) {
-    constexpr int nsub = key_tile / 8;
-    constexpr int parts = qkt_parts<key_tile, nwarps>();
-    constexpr int part_dc = head_dim / 16 / parts;
-    static_assert(parts == 1 || nsub * parts == nwarps, "warps and subtiles must be powers of two");
-    static_assert(part_dc * parts * 16 == head_dim, "the head dim must split evenly into the parts");
-
-    const int lane = threadIdx.x & 31;
-    const int gid = lane >> 2, tg = lane & 3;
-    const int quad = lane >> 3, rin = lane & 7;
-    const int arow = (quad & 1) * 8 + rin, acol = (quad >> 1) * 8;
-    const int part = parts == 1 ? 0 : warp / nsub;
-    float* part_scores = sS + part * 16 * key_tile;
-
-    for (int ns = parts == 1 ? warp : warp % nsub; ns < nsub; ns += parts == 1 ? nwarps : nsub) {
-        const int kc = ns >> 1;
-        const int within = ns & 1;
-        float acc[4] = {0, 0, 0, 0};
-#pragma unroll
-        for (int i = 0; i < part_dc; ++i) {
-            const int dc = part * part_dc + i;
-            uint32_t ra[4], kf[4];
-            mma::ldmatrix_x4(ra, &sQ[swizzled_offset<head_dim>(arow, dc * 16 + acol)]);
-            mma::ldmatrix_x4(kf, &sK[swizzled_offset<head_dim>(kc * 16 + arow, dc * 16 + acol)]);
-            uint32_t b[2] = {within ? kf[1] : kf[0], within ? kf[3] : kf[2]};
-            mma::mma_m16n8k16<bf16>(acc, ra, b, acc);
-        }
-        const int cb = ns * 8;
-        part_scores[gid * key_tile + cb + tg * 2 + 0] = acc[0];
-        part_scores[gid * key_tile + cb + tg * 2 + 1] = acc[1];
-        part_scores[(gid + 8) * key_tile + cb + tg * 2 + 0] = acc[2];
-        part_scores[(gid + 8) * key_tile + cb + tg * 2 + 1] = acc[3];
-    }
 }
 
 // PV over the loaded tile with the running output held in registers:
@@ -252,4 +165,4 @@ __device__ __forceinline__ void for_each_pv_register(const float* out, int warp,
     }
 }
 
-}  // namespace pulsarlm::ops::cuda::attn
+}  // namespace pulsarlm::ops::cuda::attention

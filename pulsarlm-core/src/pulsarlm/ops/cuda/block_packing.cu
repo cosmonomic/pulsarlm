@@ -1,6 +1,6 @@
-#include "pulsarlm/ops/block_packing.hpp"
+#include "pulsarlm/ops/cuda/block_packing.hpp"
 #include "pulsarlm/ops/cuda/device.hpp"
-#include "pulsarlm/ops/cuda/kernel.cuh"
+#include "pulsarlm/ops/cuda/launch.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>

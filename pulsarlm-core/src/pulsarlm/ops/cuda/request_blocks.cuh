@@ -1,12 +1,10 @@
 #pragma once
 
-#include "pulsarlm/ops/cuda/attn_params.cuh"
-
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-namespace pulsarlm::ops::cuda::attention::kernel {
+namespace pulsarlm::ops::cuda::kernel {
 
 /*!
  * @brief The input tokens of the requests of a call: the input tokens of request r are [offsets[r], offsets[r + 1]),
@@ -28,21 +26,6 @@ struct block_list {
     const std::int32_t* rope_positions;  // [sequence blocks]
     const std::int32_t* offsets;  // [rows, requests + 1]
     int rows;
-};
-
-/*!
- * @brief The mass and the norm that gqa and qsa write for each block, the weights of the input tokens in the mass, and
- * the counters that order the CTAs and the contributions of the query tiles to each block.
- */
-struct mass_output {
-    const float* weights;  // [input tokens]
-    float* values;
-    float* norm;
-    const std::int64_t* offsets;  // [rows, 2]
-    std::int32_t* counters;  // [2 + blocks of all rows]
-    int draft_slots;
-    int head_offset;
-    int column_stride;
 };
 
 /*!
@@ -245,59 +228,4 @@ __device__ __forceinline__ int first_attended_key(const request_blocks& request,
     return window > 0 ? first_key_from<page_size>(request, position - window + 1) : 0;
 }
 
-/*!
- * @return The first element of KV head g at key in the tensor at byte offset of each block, where a position of the
- * tensor spans token_stride elements and KV head g starts at g × head_stride elements in a position.
- */
-template <typename scalar_type, int page_size>
-__device__ __forceinline__ const scalar_type*
-key_element(const request_blocks& request, std::int64_t offset, int token_stride, int head_stride, int key, int g) {
-    const auto block = reinterpret_cast<const scalar_type*>(request.ptrs[key / page_size] + offset);
-    return block + static_cast<std::int64_t>(key % page_size) * token_stride +
-        static_cast<std::int64_t>(g) * head_stride;
-}
-
-__device__ __forceinline__ float*
-mass_entries(const mass_output& output, const request_blocks& request, int block, int column) {
-    const std::int64_t segment_block = request.segment_block + block;
-    return output.values + output.offsets[request.row * 2] +
-        (segment_block * output.draft_slots + column) * output.column_stride + output.head_offset;
-}
-
-__device__ __forceinline__ float*
-norm_entry(const mass_output& output, const request_blocks& request, int block, int column) {
-    const std::int64_t segment_block = request.segment_block + block;
-    return output.norm + output.offsets[request.row * 2 + 1] + segment_block * output.draft_slots + column;
-}
-
-/*!
- * @brief Sets lo and hi to the elements pair and pair + head_dim / 2 of the query of head h of token in q, rotated to
- * position by rope_turns and rounded to scalar_type.
- */
-template <typename scalar_type, int head_dim>
-__device__ __forceinline__ void rotate_query(
-    const scalar_type* q,
-    int n_q_heads,
-    const std::uint64_t* rope_turns,
-    int token,
-    int h,
-    std::int64_t position,
-    int pair,
-    scalar_type& lo,
-    scalar_type& hi
-) {
-    constexpr int half = head_dim / 2;
-    const scalar_type* row = q + (static_cast<std::int64_t>(token) * n_q_heads + h) * head_dim;
-    float cos_a, sin_a;
-    attn::rope_sincos_turns(static_cast<int>(position), rope_turns[pair], cos_a, sin_a);
-    const auto rotated = attn::rope_rotate<scalar_type>(
-        static_cast<float>(row[pair]),
-        static_cast<float>(row[pair + half]),
-        cos_a,
-        sin_a
-    );
-    lo = rotated.lo;
-    hi = rotated.hi;
-}
-
-}  // namespace pulsarlm::ops::cuda::attention::kernel
+}  // namespace pulsarlm::ops::cuda::kernel

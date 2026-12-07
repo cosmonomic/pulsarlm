@@ -1,4 +1,4 @@
-#include "pulsarlm/ops/cuda/causal_conv.hpp"
+#include "pulsarlm/ops.hpp"
 
 #include "pulsarlm/ops/recurrent_fixtures.hpp"
 

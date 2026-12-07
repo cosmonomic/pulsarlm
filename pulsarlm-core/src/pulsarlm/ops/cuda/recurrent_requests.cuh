@@ -1,7 +1,7 @@
 #pragma once
 
 #include "pulsarlm/ops/cuda/device.hpp"
-#include "pulsarlm/ops/cuda/dispatch.cuh"
+#include "pulsarlm/ops/cuda/dispatch.hpp"
 
 #include <ATen/core/Tensor.h>
 #include <c10/util/BFloat16.h>

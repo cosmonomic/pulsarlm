@@ -1,6 +1,6 @@
 #include "pulsarlm/core/sampling.hpp"
 
-#include "pulsarlm/ops/sampling.hpp"
+#include "pulsarlm/ops.hpp"
 
 #include <ATen/ATen.h>
 

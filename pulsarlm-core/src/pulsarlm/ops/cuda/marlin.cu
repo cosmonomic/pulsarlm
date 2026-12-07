@@ -1,19 +1,20 @@
 #include "pulsarlm/ops/cuda/device.hpp"
-#include "pulsarlm/ops/cuda/dequant_gemm_common.cuh"
-#include "pulsarlm/ops/cuda/dispatch.cuh"
-#include "pulsarlm/ops/cuda/kernel.cuh"
+#include "pulsarlm/ops/cuda/dispatch.hpp"
+#include "pulsarlm/ops/cuda/launch.cuh"
 
-#include "pulsarlm/ops/dequant_gemm.hpp"
+#include "pulsarlm/ops/cuda/marlin.hpp"
 
 #include "pulsarlm/ops/cuda/mma.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_pipeline.h>
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -33,6 +34,137 @@
 //
 // Scales. scale_marlin[g, b] multiplies K group g (group_size columns) of N block b (block_n rows). group_size is a
 // multiple of 16, so one scale covers a lane's four values of a subchunk.
+
+namespace pulsarlm::ops::cuda::dequant_gemm {
+
+// The non-split path stores into y in y's dtype; the split path stores fp32 into this CTA's partial slice at
+// partial_offset, so the combine kernel sums fp32.
+template <typename scalar_type, bool split>
+__device__ __forceinline__ void store_out(
+    scalar_type* __restrict__ y,
+    float* __restrict__ y_partial,
+    int64_t partial_offset,
+    int row,
+    int column,
+    int n,
+    float value
+) {
+    const int64_t index = static_cast<int64_t>(row) * n + column;
+    if constexpr (split) {
+        y_partial[partial_offset + index] = value;
+    } else {
+        y[index] = static_cast<scalar_type>(value);
+    }
+}
+
+// Loads the x tile [tile_m][tile_k] at (m0, k0), zero past m rows or k columns.
+template <int tile_m, int tile_k, int n_threads, typename scalar_type>
+__device__ __forceinline__ void load_x_chunk(
+    scalar_type* __restrict__ x_tile,
+    const scalar_type* __restrict__ x,
+    int m0,
+    int k0,
+    int m,
+    int k,
+    int thread
+) {
+#pragma unroll
+    for (int i = thread; i < tile_m * tile_k; i += n_threads) {
+        const int row = m0 + i / tile_k, column = k0 + i % tile_k;
+        x_tile[i] = (row < m && column < k) ? x[static_cast<int64_t>(row) * k + column] : static_cast<scalar_type>(0);
+    }
+}
+
+// Stores a warp's subtiles_per_warp x row_tiles m16n8k16 accumulators. Lane L holds rows {L/4, L/4 + 8} and
+// columns {2(L%4), 2(L%4) + 1} of each 16x8 tile; warp w owns N subtiles w + i * n_warps.
+template <typename scalar_type, bool split, int subtiles_per_warp, int row_tiles, int n_warps>
+__device__ __forceinline__ void store_acc_tile(
+    scalar_type* __restrict__ y,
+    float* __restrict__ y_partial,
+    int64_t partial_offset,
+    const float (&acc)[subtiles_per_warp][row_tiles][4],
+    int m0,
+    int n0,
+    int m,
+    int n,
+    int warp,
+    int lane
+) {
+    const int group = lane >> 2, pair = lane & 3;
+#pragma unroll
+    for (int subtile = 0; subtile < subtiles_per_warp; ++subtile) {
+        const int column = n0 + (warp + subtile * n_warps) * 8 + pair * 2;
+#pragma unroll
+        for (int row_tile = 0; row_tile < row_tiles; ++row_tile) {
+            const int row0 = m0 + row_tile * 16 + group, row1 = row0 + 8;
+            const float* a = acc[subtile][row_tile];
+            if (row0 < m) {
+                if (column < n) {
+                    store_out<scalar_type, split>(y, y_partial, partial_offset, row0, column, n, a[0]);
+                }
+                if (column + 1 < n) {
+                    store_out<scalar_type, split>(y, y_partial, partial_offset, row0, column + 1, n, a[1]);
+                }
+            }
+            if (row1 < m) {
+                if (column < n) {
+                    store_out<scalar_type, split>(y, y_partial, partial_offset, row1, column, n, a[2]);
+                }
+                if (column + 1 < n) {
+                    store_out<scalar_type, split>(y, y_partial, partial_offset, row1, column + 1, n, a[3]);
+                }
+            }
+        }
+    }
+}
+
+constexpr int combine_threads = 256;
+
+}  // namespace pulsarlm::ops::cuda::dequant_gemm
+
+namespace pulsarlm::ops::cuda::kernel {
+
+// y_partial is [splits, m, n] fp32; one thread sums each (m, n) in split order, which keeps the sum deterministic.
+template <typename scalar_type>
+__global__ void
+combine_partials(scalar_type* __restrict__ y, const float* __restrict__ y_partial, int64_t total, int splits) {
+    wait_for_prior_kernels();
+    allow_next_kernel();
+    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) {
+        return;
+    }
+    const float* partial = y_partial + index;
+    float sum = 0.0f;
+#pragma unroll 1
+    for (int i = 0; i < splits; ++i) {
+        sum += partial[static_cast<int64_t>(i) * total];
+    }
+    y[index] = static_cast<scalar_type>(sum);
+}
+
+}  // namespace pulsarlm::ops::cuda::kernel
+
+namespace pulsarlm::ops::cuda::dequant_gemm {
+
+template <typename scalar_type> void launch_combine(scalar_type* y, const float* y_partial, int m, int n, int splits) {
+    const int64_t total = static_cast<int64_t>(m) * n;
+    const int64_t blocks = (total + combine_threads - 1) / combine_threads;
+    launch<&kernel::combine_partials<scalar_type>>(dependent, blocks, combine_threads, y, y_partial, total, splits);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Past ctas_per_sm CTAs per SM, more K splits only add combine work.
+constexpr int ctas_per_sm = 4;
+
+// The K splits that fill the SMs when the non-split grid has base_ctas CTAs over n_chunks K chunks.
+inline int split_k_count(int64_t base_ctas, int n_chunks) {
+    int64_t splits = (ctas_per_sm * static_cast<int64_t>(sm_count()) + base_ctas - 1) / base_ctas;
+    splits = std::min<int64_t>(std::max<int64_t>(splits, 1), n_chunks);
+    return static_cast<int>(splits);
+}
+
+}  // namespace pulsarlm::ops::cuda::dequant_gemm
 
 namespace pulsarlm::ops::cuda {
 namespace {
@@ -110,7 +242,7 @@ template <typename scalar_type> __device__ __forceinline__ pair_type<scalar_type
 // Signed int4, 8 per int32 along K, least significant nibble first ([N, K/8]). A lane's word holds its values at K
 // offsets 2 pair + {0, 8, 16, 24} in nibbles 0-3 and those plus 1 in nibbles 4-7, pair = lane % 4; the subchunk at
 // offset 16 is the word shifted right by 8. Nibbles are stored as value ^ 8, which the decode bit trick needs.
-struct int4 {
+struct int4_format {
     using source_type = int32_t;
     static constexpr int words_per_lane = 1;
 
@@ -177,7 +309,7 @@ struct int4 {
 
 // e4m3 bytes ([N, K]). Word w of a lane holds the subchunk at K offset 16 w: its bytes at K offsets 2 pair + {0, 1, 8,
 // 9}, pair = lane % 4.
-struct fp8 {
+struct fp8_format {
     using source_type = uint8_t;
     static constexpr int words_per_lane = 2;
 
@@ -652,7 +784,7 @@ std::tuple<at::Tensor, at::Tensor> repack_int4_marlin(
         weight_packed.scalar_type() == at::kInt && weight_packed.dim() == 2,
         "repack_int4_marlin: weight_packed must be int32 [N, K/8]"
     );
-    return repack<kernel::int4>(
+    return repack<kernel::int4_format>(
         "repack_int4_marlin",
         weight_packed,
         weight_packed.size(0),
@@ -669,8 +801,15 @@ repack_fp8_marlin(const at::Tensor& weight, const at::Tensor& weight_scale, int6
         weight.scalar_type() == at::kFloat8_e4m3fn && weight.dim() == 2,
         "repack_fp8_marlin: weight must be float8_e4m3fn [N, K]"
     );
-    return repack<
-        kernel::fp8>("repack_fp8_marlin", weight, weight.size(0), weight.size(1), weight_scale, block_n, group_size);
+    return repack<kernel::fp8_format>(
+        "repack_fp8_marlin",
+        weight,
+        weight.size(0),
+        weight.size(1),
+        weight_scale,
+        block_n,
+        group_size
+    );
 }
 
 at::Tensor gemm_int4_marlin(
@@ -681,7 +820,7 @@ at::Tensor gemm_int4_marlin(
     int64_t block_n,
     int64_t group_size
 ) {
-    return gemm<kernel::int4>("gemm_int4_marlin", x, weight_marlin, scale_marlin, n, block_n, group_size);
+    return gemm<kernel::int4_format>("gemm_int4_marlin", x, weight_marlin, scale_marlin, n, block_n, group_size);
 }
 
 at::Tensor gemm_fp8_marlin(
@@ -692,7 +831,7 @@ at::Tensor gemm_fp8_marlin(
     int64_t block_n,
     int64_t group_size
 ) {
-    return gemm<kernel::fp8>("gemm_fp8_marlin", x, weight_marlin, scale_marlin, n, block_n, group_size);
+    return gemm<kernel::fp8_format>("gemm_fp8_marlin", x, weight_marlin, scale_marlin, n, block_n, group_size);
 }
 
 }  // namespace pulsarlm::ops::cuda

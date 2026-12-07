@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pulsarlm/ops/rope.hpp"
+#include "pulsarlm/ops/rope_parameters.hpp"
 
 #include <ATen/core/Tensor.h>
 

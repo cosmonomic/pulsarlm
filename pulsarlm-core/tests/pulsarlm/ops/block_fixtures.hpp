@@ -64,6 +64,8 @@ using block_place = std::pair<std::int64_t, std::int64_t>;
  */
 using block_lists = std::vector<std::vector<std::vector<block_place>>>;  // [rows][requests][blocks]
 
+constexpr std::int64_t lead_blocks = 3;
+
 /*!
  * @brief The sequence tensors of a batch whose first layout row belongs to another layer and contains lead_blocks
  * blocks of request 0, so that the rows under test start past position 0 of the flat tensors.

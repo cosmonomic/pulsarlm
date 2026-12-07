@@ -1,4 +1,4 @@
-#include "pulsarlm/ops/routed_experts.hpp"
+#include "pulsarlm/ops.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAGraph.h>
@@ -15,6 +15,8 @@
 
 // Checks ops::cuda::routed_experts against a dense ATen reference that rounds where the op rounds. Gate, up, the
 // activation, the product and each expert's output are rounded to the dtype, and the weighted sum is rounded once.
+
+namespace pulsarlm::ops::testing {
 
 namespace {
 
@@ -306,3 +308,5 @@ TEST_CASE("routed_experts replays from a CUDA graph with new inputs", "[ops][cud
     );
     CHECK(at::equal(captured, eager));
 }
+
+}  // namespace pulsarlm::ops::testing

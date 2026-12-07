@@ -1,10 +1,10 @@
 #include "pulsarlm/ops/cuda/gated_deltanet.hpp"
 
-#include "pulsarlm/ops/cuda/arrival_counters.cuh"
+#include "pulsarlm/ops/cuda/synchronization.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
-#include "pulsarlm/ops/cuda/dispatch.cuh"
-#include "pulsarlm/ops/cuda/kernel.cuh"
+#include "pulsarlm/ops/cuda/dispatch.hpp"
+#include "pulsarlm/ops/cuda/launch.cuh"
 #include "pulsarlm/ops/cuda/recurrent_requests.cuh"
 
 #include <ATen/ATen.h>

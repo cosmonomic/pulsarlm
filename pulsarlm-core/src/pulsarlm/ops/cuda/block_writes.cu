@@ -1,8 +1,9 @@
 #include "pulsarlm/ops/cuda/block_writes.hpp"
 
-#include "pulsarlm/ops/cuda/block_attention.cuh"
+#include "pulsarlm/ops/cuda/request_blocks.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
-#include "pulsarlm/ops/cuda/kernel.cuh"
+#include "pulsarlm/ops/cuda/dispatch.hpp"
+#include "pulsarlm/ops/cuda/launch.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -30,7 +31,7 @@ struct entry_list {
  * block of row d that contains the first input token of request r, and a block contains page_size positions.
  */
 struct token_blocks {
-    attention::kernel::token_list tokens;
+    token_list tokens;
     const std::int32_t* block_offsets;  // [rows, requests]
     const std::int64_t* block_ptrs;  // [sequence blocks]
     int rows;
@@ -58,7 +59,7 @@ entry_address(std::int64_t block, std::int64_t offset, int index, std::int64_t e
 /*!
  * @return Whether token is an input token of a request, not a padding token.
  */
-__device__ __forceinline__ bool real_token(const attention::kernel::token_list& tokens, int token) {
+__device__ __forceinline__ bool real_token(const token_list& tokens, int token) {
     return token < tokens.offsets[tokens.requests];
 }
 
@@ -83,7 +84,7 @@ __global__ void __launch_bounds__(block_write_threads) write_kvs(const write_kvs
     }
     std::int64_t block;
     int index;
-    attention::kernel::find_token_block(
+    find_token_block(
         p.blocks.tokens,
         p.blocks.block_offsets + static_cast<std::int64_t>(row) * p.blocks.tokens.requests,
         p.blocks.block_ptrs,
@@ -115,7 +116,7 @@ __global__ void __launch_bounds__(block_write_threads) write_keys(const write_ke
     }
     std::int64_t block;
     int index;
-    attention::kernel::find_token_block(
+    find_token_block(
         p.blocks.tokens,
         p.blocks.block_offsets + static_cast<std::int64_t>(row) * p.blocks.tokens.requests,
         p.blocks.block_ptrs,
@@ -148,7 +149,7 @@ __global__ void __launch_bounds__(block_write_threads) write_index_keys(const wr
     }
     std::int64_t block;
     int index;
-    attention::kernel::find_token_block(
+    find_token_block(
         p.blocks.tokens,
         p.blocks.block_offsets,
         p.blocks.block_ptrs,
@@ -173,7 +174,7 @@ __global__ void __launch_bounds__(block_write_threads) write_hidden_states(const
     }
     std::int64_t block;
     int index;
-    attention::kernel::find_token_block(
+    find_token_block(
         p.blocks.tokens,
         p.blocks.block_offsets,
         p.blocks.block_ptrs,
@@ -184,6 +185,68 @@ __global__ void __launch_bounds__(block_write_threads) write_hidden_states(const
     );
     if (index == p.blocks.page_size - 1) {
         copy_entry(reinterpret_cast<std::uint8_t*>(block + p.offset), p.entries, token, 0);
+    }
+}
+
+/*!
+ * @brief The inputs of one launch of write_key_groups, where block_offsets are the request_block_offsets of the index
+ * key layout.
+ */
+struct write_key_groups_params {
+    token_list tokens;
+    const std::int32_t* block_offsets;  // [requests]
+    const std::int64_t* block_ptrs;  // [sequence blocks]
+    int page_size;
+    int ratio;
+    std::int64_t index_key_offset;
+    std::int64_t key_group_offset;
+    const float* norm_weight;  // [index_head_dim]
+    float eps;
+};
+
+/*!
+ * @brief Each CTA takes the input tokens blockIdx.x, blockIdx.x + gridDim.x, and so on, with one thread per index dim,
+ * and writes the key group that the input token completes, when the input token is at the last position of a key
+ * group.
+ */
+template <typename scalar_type> __global__ void write_key_groups(const write_key_groups_params p) {
+    wait_for_prior_kernels();
+    allow_next_kernel();
+    extern __shared__ float squares[];
+    __shared__ float total;
+    const int dim = blockDim.x;
+    const int d = threadIdx.x;
+    const int tokens = p.tokens.offsets[p.tokens.requests];
+    for (int token = blockIdx.x; token < tokens; token += gridDim.x) {
+        std::int64_t block;
+        int index;
+        find_token_block(p.tokens, p.block_offsets, p.block_ptrs, p.page_size, token, block, index);
+        if ((index + 1) % p.ratio != 0) {
+            continue;
+        }
+        const int group = index / p.ratio;
+        const auto keys = reinterpret_cast<const scalar_type*>(block + p.index_key_offset) +
+            static_cast<std::int64_t>(group) * p.ratio * dim;
+        float sum = 0.0f;
+        for (int k = 0; k < p.ratio; ++k) {
+            sum += static_cast<float>(keys[static_cast<std::int64_t>(k) * dim + d]);
+        }
+        const float mean = static_cast<float>(static_cast<scalar_type>(sum / static_cast<float>(p.ratio)));
+        squares[d] = mean * mean;
+        __syncthreads();
+        if (d == 0) {
+            float accumulated = 0.0f;
+            for (int i = 0; i < dim; ++i) {
+                accumulated += squares[i];
+            }
+            total = accumulated;
+        }
+        __syncthreads();
+        const float inv_rms = rsqrtf(total / static_cast<float>(dim) + p.eps);
+        reinterpret_cast<scalar_type*>(
+            block + p.key_group_offset
+        )[static_cast<std::int64_t>(group) * dim + d] = static_cast<scalar_type>(mean * inv_rms * p.norm_weight[d]);
+        __syncthreads();
     }
 }
 
@@ -467,6 +530,94 @@ void write_hidden_states(
             .offset = offset,
         }
     );
+}
+
+void write_key_groups(
+    const at::Tensor& request_offsets,
+    const at::Tensor& request_rope_positions,
+    const at::Tensor& request_block_offsets,
+    const at::Tensor& sequence_block_ptrs,
+    std::int64_t page_size,
+    std::int64_t ratio,
+    std::int64_t index_key_offset,
+    std::int64_t key_group_offset,
+    const at::Tensor& norm_weight,
+    double eps,
+    at::ScalarType dtype
+) {
+    const char* op = "write_key_groups";
+    TORCH_CHECK(
+        on_cuda(request_offsets) && on_cuda(request_rope_positions) && on_cuda(request_block_offsets) &&
+            on_cuda(sequence_block_ptrs) && on_cuda(norm_weight),
+        op,
+        ": all tensors must be CUDA tensors"
+    );
+    check_on_current_device(
+        op,
+        {request_offsets, request_rope_positions, request_block_offsets, sequence_block_ptrs, norm_weight}
+    );
+    TORCH_CHECK(
+        contiguous_of(request_offsets, at::kInt, 1) && request_offsets.size(0) >= 1 &&
+            request_offsets.size(0) - 1 <= int32_max,
+        op,
+        ": request_offsets must be contiguous int32 [max_running_requests + 1]"
+    );
+    const std::int64_t requests = request_offsets.size(0) - 1;
+    TORCH_CHECK(
+        contiguous_of(request_rope_positions, at::kLong, 1) && request_rope_positions.size(0) == requests,
+        op,
+        ": request_rope_positions must be contiguous int64 [max_running_requests]"
+    );
+    TORCH_CHECK(
+        contiguous_of(request_block_offsets, at::kInt, 1) && request_block_offsets.size(0) == requests,
+        op,
+        ": request_block_offsets must be contiguous int32 [max_running_requests]"
+    );
+    TORCH_CHECK(
+        contiguous_of(sequence_block_ptrs, at::kLong, 1),
+        op,
+        ": sequence_block_ptrs must be contiguous int64 [sequence blocks]"
+    );
+    TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16, op, ": dtype must be float16 or bfloat16");
+    const std::int64_t dim = norm_weight.dim() == 1 ? norm_weight.size(0) : 0;
+    TORCH_CHECK(
+        contiguous_of(norm_weight, at::kFloat, 1) && dim >= 1 && dim <= 1024 && (dim & (dim - 1)) == 0,
+        op,
+        ": norm_weight must be contiguous fp32 [index_head_dim], a power of two up to 1024"
+    );
+    TORCH_CHECK(
+        ratio >= 1 && page_size % ratio == 0 && page_size <= int32_max,
+        op,
+        ": ratio must divide page_size, and page_size must fit 32 bits"
+    );
+    TORCH_CHECK(index_key_offset >= 0 && key_group_offset >= 0, op, ": the offsets must not be negative");
+    if (requests == 0) {
+        return;
+    }
+    dispatch<reduced_floating_dtypes>(op, {dtype}, [&](auto dtype) {
+        using scalar_type = typename decltype(dtype)::type;
+        launch<&kernel::write_key_groups<scalar_type>>(
+            dependent,
+            sm_count() * 8,
+            cta_shape{.threads = static_cast<unsigned>(dim), .smem = static_cast<std::size_t>(dim) * sizeof(float)},
+            kernel::write_key_groups_params{
+                .tokens =
+                    {
+                        .offsets = request_offsets.data_ptr<std::int32_t>(),
+                        .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
+                        .requests = static_cast<int>(requests),
+                    },
+                .block_offsets = request_block_offsets.data_ptr<std::int32_t>(),
+                .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
+                .page_size = static_cast<int>(page_size),
+                .ratio = static_cast<int>(ratio),
+                .index_key_offset = index_key_offset,
+                .key_group_offset = key_group_offset,
+                .norm_weight = norm_weight.data_ptr<float>(),
+                .eps = static_cast<float>(eps),
+            }
+        );
+    });
 }
 
 }  // namespace pulsarlm::ops::cuda

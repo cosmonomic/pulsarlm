@@ -1,7 +1,7 @@
-#include "pulsarlm/ops/cuda/dispatch.cuh"
+#include "pulsarlm/ops/cuda/dispatch.hpp"
 #include "pulsarlm/ops/cuda/device.hpp"
-#include "pulsarlm/ops/cuda/kernel.cuh"
-#include "pulsarlm/ops/sampling.hpp"
+#include "pulsarlm/ops/cuda/launch.cuh"
+#include "pulsarlm/ops/cuda/gumbel_race.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>

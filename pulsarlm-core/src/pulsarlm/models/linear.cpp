@@ -1,6 +1,6 @@
 #include "pulsarlm/models/linear.hpp"
 
-#include "pulsarlm/ops/dequant_gemm.hpp"
+#include "pulsarlm/ops.hpp"
 
 #include <ATen/ATen.h>
 

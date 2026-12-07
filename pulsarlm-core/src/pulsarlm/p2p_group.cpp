@@ -1,6 +1,6 @@
 #include "pulsarlm/p2p_group.hpp"
 
-#include "pulsarlm/ops/p2p_collectives.hpp"
+#include "pulsarlm/ops.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAException.h>

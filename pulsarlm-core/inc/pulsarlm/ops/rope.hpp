@@ -8,21 +8,6 @@
 
 #include "pulsarlm/ops/rope_parameters.hpp"
 
-namespace pulsarlm::ops::cuda {
-
-// x [n_heads, seq, head_dim], head_dim even, with row i rotated to position pos[i] (int64 [seq]) in the rotate_half
-// convention with the frequencies that the rope_parameters of fields theta, partial_rotary_factor and llama3_scaling
-// states.
-at::Tensor rope(
-    const at::Tensor& x,
-    const at::Tensor& pos,
-    double theta,
-    double partial_rotary_factor,
-    const std::optional<llama3_rope_scaling>& llama3_scaling
-);
-
-}  // namespace pulsarlm::ops::cuda
-
 namespace pulsarlm::ops {
 
 // x with its trailing head_dim axis rotated to position in the rotate_half convention ops::cuda::rope uses, to the

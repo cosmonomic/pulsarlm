@@ -31,11 +31,16 @@ int sm_count();
 // Whether device runs a dependent launch before the kernels ahead of it in its stream complete.
 bool supports_dependent_launch(int device);
 
-// The shared memory a CTA may use when the cudaFuncAttributeMaxDynamicSharedMemorySize of its kernel was not raised.
-constexpr std::size_t shared_memory_without_opt_in = 48 * 1024;
-
 // Whether a CTA on the current CUDA device may use bytes of shared memory.
 bool fits_shared_memory(std::size_t bytes);
+
+inline bool on_cuda(const at::Tensor& t) {
+    return t.is_cuda();
+}
+
+inline bool contiguous_of(const at::Tensor& t, at::ScalarType dtype, std::int64_t dims) {
+    return t.scalar_type() == dtype && t.dim() == dims && t.is_contiguous();
+}
 
 constexpr std::int64_t int32_max = std::numeric_limits<std::int32_t>::max();
 

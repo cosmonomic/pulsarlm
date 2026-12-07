@@ -1,4 +1,4 @@
-#include "pulsarlm/ops/block_packing.hpp"
+#include "pulsarlm/ops.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/Sleep.h>

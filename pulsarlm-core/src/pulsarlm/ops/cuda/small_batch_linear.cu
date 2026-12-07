@@ -1,9 +1,9 @@
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
-#include "pulsarlm/ops/cuda/dispatch.cuh"
-#include "pulsarlm/ops/cuda/kernel.cuh"
-#include "pulsarlm/ops/gating.hpp"
-#include "pulsarlm/ops/small_batch_linear.hpp"
+#include "pulsarlm/ops/cuda/dispatch.hpp"
+#include "pulsarlm/ops/cuda/launch.cuh"
+#include "pulsarlm/ops/cuda/gating.hpp"
+#include "pulsarlm/ops/cuda/small_batch_linear.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>

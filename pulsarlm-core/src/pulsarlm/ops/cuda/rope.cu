@@ -1,7 +1,7 @@
-#include "pulsarlm/ops/cuda/dispatch.cuh"
+#include "pulsarlm/ops/cuda/dispatch.hpp"
 #include "pulsarlm/ops/cuda/device.hpp"
-#include "pulsarlm/ops/cuda/kernel.cuh"
-#include "pulsarlm/ops/rope.hpp"
+#include "pulsarlm/ops/cuda/launch.cuh"
+#include "pulsarlm/ops/cuda/rope.hpp"
 #include "pulsarlm/ops/rope_tables.hpp"
 
 #include <ATen/ATen.h>

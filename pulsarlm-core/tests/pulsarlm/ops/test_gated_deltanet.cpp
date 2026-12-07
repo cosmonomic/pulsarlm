@@ -1,4 +1,4 @@
-#include "pulsarlm/ops/cuda/gated_deltanet.hpp"
+#include "pulsarlm/ops.hpp"
 
 #include "pulsarlm/ops/recurrent_fixtures.hpp"
 

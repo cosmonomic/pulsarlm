@@ -1,7 +1,8 @@
-#include "pulsarlm/ops/p2p_collectives.hpp"
+#include "pulsarlm/ops/cuda/p2p_collectives.hpp"
 
 #include "pulsarlm/ops/cuda/device.hpp"
-#include "pulsarlm/ops/cuda/kernel.cuh"
+#include "pulsarlm/ops/cuda/launch.cuh"
+#include "pulsarlm/ops/cuda/synchronization.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -26,16 +27,6 @@ struct rank_pointers {
     std::byte* buffers[p2p_max_ranks];
     std::uint64_t* flags[p2p_max_ranks];
 };
-
-__device__ __forceinline__ void store_release(std::uint64_t* address, std::uint64_t value) {
-    asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(address), "l"(value) : "memory");
-}
-
-__device__ __forceinline__ std::uint64_t load_acquire(const std::uint64_t* address) {
-    std::uint64_t value;
-    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(value) : "l"(address) : "memory");
-    return value;
-}
 
 // Thread p below ranks sets flag (phase, block, rank) of rank p to epoch and waits for its own flag (phase, block,
 // p) to reach it, so every rank's block has passed the point.

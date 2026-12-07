@@ -128,4 +128,48 @@ void write_hidden_states(
     std::int64_t offset
 );
 
+/*!
+ * @brief Queues on the current stream one kernel that writes the key groups that the input tokens of a batch complete,
+ * for the index key layout of a layer.
+ *
+ * A key group consists of ratio consecutive index keys of one block. For each input token whose RoPE position is the
+ * last position of a key group, the op reads the ratio index keys of that key group from the block of the input token,
+ * takes their mean x in fp32 rounded to dtype, computes x × rsqrt(mean(x²) + eps) × norm_weight in fp32 rounded to
+ * dtype, and writes the result, unrotated, at key_group_offset + (index of the key group in the block) × index_head_dim
+ * × element bytes. The op finds the block of an input token as ops::cuda::write_index_keys finds it. The op runs for
+ * every such input token, including an input token at a position that an earlier step already wrote, so a key group
+ * that rejected drafts completed is computed again from the corrected index keys.
+ *
+ * @param request_offsets int32 [max_running_requests + 1].
+ * @param request_rope_positions int64 [max_running_requests].
+ * @param request_block_offsets int32 [max_running_requests], the row of the layer's index key layout.
+ * @param sequence_block_ptrs int64 [sequence blocks].
+ * @param page_size The number of positions in one block.
+ * @param ratio The number of index keys in one key group.
+ * @param index_key_offset The byte offset of the index keys, [page_size, index_head_dim], in a block.
+ * @param key_group_offset The byte offset of the key groups, [page_size / ratio, index_head_dim], in a block.
+ * @param norm_weight fp32 [index_head_dim], the weight of the RMSNorm, which multiplies the normalized mean.
+ * @param eps The epsilon of the RMSNorm.
+ * @param dtype The dtype of the index keys and of the key groups, float16 or bfloat16.
+ * @pre ratio divides page_size.
+ * @pre The input tokens of each request lie in consecutive blocks from request_block_offsets[r] on, one block per page.
+ * @pre ops::cuda::write_index_keys has written the index keys of the batch before this op runs on the stream, and qsa
+ * reads the key groups after this op.
+ * @pre Every block pointer plus index_key_offset and plus key_group_offset is a multiple of 16 bytes.
+ * @throws c10::Error When a tensor has another dtype, shape or device, or is not contiguous.
+ */
+void write_key_groups(
+    const at::Tensor& request_offsets,
+    const at::Tensor& request_rope_positions,
+    const at::Tensor& request_block_offsets,
+    const at::Tensor& sequence_block_ptrs,
+    std::int64_t page_size,
+    std::int64_t ratio,
+    std::int64_t index_key_offset,
+    std::int64_t key_group_offset,
+    const at::Tensor& norm_weight,
+    double eps,
+    at::ScalarType dtype
+);
+
 }  // namespace pulsarlm::ops::cuda

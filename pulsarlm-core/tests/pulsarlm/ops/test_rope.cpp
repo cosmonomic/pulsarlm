@@ -1,43 +1,17 @@
-#include "pulsarlm/ops/normalization.hpp"
-#include "pulsarlm/ops/rope.hpp"
+#include "pulsarlm/ops.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>
-
 #include <catch2/catch_test_macros.hpp>
-#include <catch2/matchers/catch_matchers_string.hpp>
 
-#include <algorithm>
-#include <array>
-#include <cmath>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <vector>
 
 // Kernel correctness against an ATen reference. Also checks that the op is
 // reachable through the dispatcher, i.e. registration took effect.
 
-TEST_CASE("rmsnorm matches ATen reference", "[ops][cuda]") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    const double eps = 1e-6;
-    auto x = at::randn({4, 512}, at::device(at::kCUDA).dtype(at::kFloat));
-    auto w = at::randn({512}, at::device(at::kCUDA).dtype(at::kFloat));
-
-    auto got = pulsarlm::ops::cuda::rmsnorm(x, w, eps);
-
-    auto ms = x.pow(2).mean(-1, /*keepdim=*/true);
-    auto ref = x * at::rsqrt(ms + eps) * w;
-
-    REQUIRE(at::allclose(got, ref, /*rtol=*/1e-5, /*atol=*/1e-5));
-
-    // eps is what keeps an all-zero row finite; on unit-variance input it shifts the
-    // result far below any tolerance, so nothing above would notice it being dropped.
-    auto zeros = at::zeros({4, 512}, at::device(at::kCUDA).dtype(at::kFloat));
-    REQUIRE(at::allclose(pulsarlm::ops::cuda::rmsnorm(zeros, w, eps), zeros));
-}
+namespace pulsarlm::ops::testing {
 
 // The attention tests rotate their reference keys with rope_rotate, so it must agree with the rope kernel at every
 // position a view reaches. An angle whose rounding scales with the position (an fp32 frequency table) drifts here,
@@ -105,3 +79,5 @@ TEST_CASE("partial RoPE passes the unrotated pairs through", "[ops][cuda]") {
     }
     CHECK(!at::equal(rotated_x.slice(-1, 0, rotated), x.slice(-1, 0, rotated)));
 }
+
+}  // namespace pulsarlm::ops::testing

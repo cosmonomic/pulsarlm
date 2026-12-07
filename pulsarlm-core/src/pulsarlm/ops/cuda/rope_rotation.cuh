@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace pulsarlm::ops::cuda::attn {
+namespace pulsarlm::ops::cuda::kernel {
 
 // cos/sin of the RoPE angle position * turns_per_position, rounded to fp32.
 //
@@ -46,4 +46,4 @@ __device__ __forceinline__ rotated_pair<scalar_type> rope_rotate(float lo, float
     };
 }
 
-}  // namespace pulsarlm::ops::cuda::attn
+}  // namespace pulsarlm::ops::cuda::kernel

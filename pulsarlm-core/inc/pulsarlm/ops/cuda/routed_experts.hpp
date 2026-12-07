@@ -1,10 +1,14 @@
 #pragma once
 
-#include "pulsarlm/ops/expert_activation.hpp"
-
 #include <ATen/core/Tensor.h>
 
 #include <cstdint>
+
+namespace pulsarlm::ops {
+
+enum class expert_activation { silu, gelu_tanh };
+
+}  // namespace pulsarlm::ops
 
 namespace pulsarlm::ops::cuda {
 
@@ -38,7 +42,7 @@ at::Tensor routed_experts(
     const at::Tensor& counters
 );
 
-// The arrival counters (arrival_counters.cuh) ops::cuda::routed_experts needs for tokens rows of h, each routed to
+// The arrival counters (synchronization.cuh) ops::cuda::routed_experts needs for tokens rows of h, each routed to
 // top_k of the held experts, as both forms use them.
 int64_t
 routed_experts_counters(int64_t tokens, int64_t top_k, int64_t held_experts, int64_t intermediate, int64_t hidden);

@@ -1,4 +1,4 @@
-#include "pulsarlm/ops/dequant_gemm.hpp"
+#include "pulsarlm/ops.hpp"
 
 #include <ATen/ATen.h>
 
@@ -8,6 +8,8 @@
 #include <cstdint>
 
 using namespace pulsarlm;
+
+namespace pulsarlm::ops::testing {
 
 namespace {
 
@@ -122,3 +124,5 @@ TEST_CASE("int4 marlin matches a dequantize-then-matmul reference", "[ops][cuda]
 
     REQUIRE(at::allclose(y.to(at::kFloat), reference, 2e-2, 2e-2));
 }
+
+}  // namespace pulsarlm::ops::testing

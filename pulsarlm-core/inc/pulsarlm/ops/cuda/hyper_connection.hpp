@@ -7,6 +7,10 @@
 
 namespace pulsarlm::ops::cuda {
 
+// The RMSNorm of each of x's n_streams streams over its hidden entries, in fp32, times weight, in x's dtype. x is
+// contiguous [tokens, n_streams * hidden], weight fp32 [n_streams * hidden].
+at::Tensor stream_rmsnorm(const at::Tensor& x, const at::Tensor& weight, int64_t n_streams, double eps);
+
 // Each stream's RMSNorm of x as ops::cuda::stream_rmsnorm computes it, and that normed x times weight^T [out,
 // n_streams * hidden], in x's dtype: (normed, projected). Batches of up to 4 tokens run as one kernel.
 std::tuple<at::Tensor, at::Tensor> stream_rmsnorm_linear(

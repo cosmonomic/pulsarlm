@@ -1,5 +1,5 @@
-#include "pulsarlm/ops/cuda/block_writes.hpp"
-
+#include "pulsarlm/model.hpp"
+#include "pulsarlm/ops.hpp"
 #include "pulsarlm/ops/block_fixtures.hpp"
 
 #include <ATen/ATen.h>
@@ -179,6 +179,159 @@ write_case one_row_case(std::int64_t block_bytes) {
     };
 }
 
+/*!
+ * @brief Index key blocks of one row for write_key_groups, each with index keys [page_size, index_head_dim] and key
+ * groups [page_size / ratio, index_head_dim]. Request 1 lacks the page at 0, and every list has a block after the
+ * blocks that the tests write.
+ */
+struct key_group_batch {
+    static constexpr std::int64_t page_size = 16;
+    static constexpr std::int64_t ratio = 4;
+    static constexpr std::int64_t index_head_dim = 32;
+    static constexpr std::size_t max_running_requests = 3;
+    static constexpr double eps = 1e-6;
+
+    explicit key_group_batch(at::ScalarType dtype)
+    : dtype(dtype),
+      layout(block_offsets(
+          {static_cast<std::size_t>(page_size * index_head_dim) * c10::elementSize(dtype),
+           static_cast<std::size_t>(page_size / ratio * index_head_dim) * c10::elementSize(dtype)}
+      )),
+      block_starts{{{0, 16, 32}, {16, 32}, {0}}},
+      memory(static_cast<std::int64_t>(this->layout[2]) * 8),
+      lists(this->make_lists()),
+      sequence(make_sequence_tensors(this->memory, this->lists, max_running_requests, lead_blocks)),
+      norm_weight(at::randn({index_head_dim}, at::device(device).dtype(at::kFloat)) * 0.1 + 1.0) {
+        for (const auto& row : this->lists) {
+            for (const auto& blocks : row) {
+                for (const auto& [offset, start] : blocks) {
+                    this->index_keys(offset).copy_(
+                        at::randn({page_size, index_head_dim}, at::device(device).dtype(dtype))
+                    );
+                    this->key_groups(offset).fill_(9.0);
+                }
+            }
+        }
+    }
+
+    at::Tensor index_keys(std::int64_t block_offset) const {
+        return this->memory.view(block_offset, this->dtype, {page_size, index_head_dim});
+    }
+
+    at::Tensor key_groups(std::int64_t block_offset) const {
+        return this->memory.view(
+            block_offset + static_cast<std::int64_t>(this->layout[1]),
+            this->dtype,
+            {page_size / ratio, index_head_dim}
+        );
+    }
+
+    /*!
+     * @brief Runs write_key_groups for requests with token_counts input tokens from rope_positions [requests] on.
+     */
+    void write(const std::vector<std::int64_t>& token_counts, const std::vector<std::int64_t>& rope_positions) const {
+        cuda::write_key_groups(
+            int32_device(make_request_offsets(token_counts, max_running_requests)),
+            int64_device(rope_positions),
+            make_request_block_offsets(this->sequence, this->lists, 0, 1, token_counts, rope_positions, page_size)
+                .select(0, 0),
+            this->sequence.block_ptrs,
+            page_size,
+            ratio,
+            0,
+            static_cast<std::int64_t>(this->layout[1]),
+            this->norm_weight,
+            eps,
+            this->dtype
+        );
+    }
+
+    /*!
+     * @brief The key group of the block at block_offset that write_key_groups computes from the index keys in the
+     * block: the mean in fp32 rounded to the dtype, then RMSNorm with norm_weight.
+     */
+    at::Tensor expected_key_group(std::int64_t block_offset, std::int64_t key_group) const {
+        const at::Tensor keys = this->index_keys(block_offset)
+                                    .slice(0, key_group * ratio, (key_group + 1) * ratio)
+                                    .cpu()
+                                    .to(at::kFloat);
+        const at::Tensor mean = keys.mean(0).to(this->dtype).to(at::kFloat);
+        const at::Tensor inverse_rms = at::rsqrt(mean.pow(2).mean() + eps);
+        return (mean * inverse_rms * this->norm_weight.cpu()).to(this->dtype).to(at::kFloat);
+    }
+
+    at::ScalarType dtype;
+    std::array<std::size_t, 3> layout;
+    std::vector<std::vector<std::vector<std::int64_t>>> block_starts;  // [1][requests][blocks]
+    block_memory memory;
+    block_lists lists;
+    sequence_tensors sequence;
+    at::Tensor norm_weight;
+
+  private:
+    block_lists make_lists() const {
+        block_lists made;
+        auto next_offset = static_cast<std::int64_t>(this->layout[2]);
+        for (const auto& row : this->block_starts) {
+            std::vector<std::vector<block_place>> row_lists;
+            for (const auto& starts : row) {
+                std::vector<block_place> blocks;
+                for (std::int64_t start : starts) {
+                    blocks.emplace_back(next_offset, start);
+                    next_offset += static_cast<std::int64_t>(this->layout[2]);
+                }
+                row_lists.push_back(blocks);
+            }
+            made.push_back(row_lists);
+        }
+        return made;
+    }
+};
+
+/*!
+ * @brief Requires that the key groups that the input tokens complete equal their expected values, and that every other
+ * key group still has the value it had in before.
+ */
+void require_key_groups(
+    const key_group_batch& b,
+    const std::vector<std::int64_t>& token_counts,
+    const std::vector<std::int64_t>& rope_positions,
+    const std::vector<at::Tensor>& before
+) {
+    const double tol = b.dtype == at::kBFloat16 ? 1e-2 : 2e-3;
+    std::size_t block_index = 0;
+    for (const auto& row : b.lists) {
+        for (std::size_t request = 0; request < row.size(); request++) {
+            const std::int64_t count = request < token_counts.size() ? token_counts[request] : 0;
+            const std::int64_t first = rope_positions[request];
+            for (const auto& [offset, start] : row[request]) {
+                const at::Tensor actual = b.key_groups(offset).cpu().to(at::kFloat);
+                for (std::int64_t g = 0; g < key_group_batch::page_size / key_group_batch::ratio; g++) {
+                    const std::int64_t last = start + (g + 1) * key_group_batch::ratio - 1;
+                    if (count > 0 && first <= last && last <= first + count - 1) {
+                        REQUIRE(at::allclose(actual[g], b.expected_key_group(offset, g), tol, tol));
+                    } else {
+                        REQUIRE(at::equal(actual[g], before[block_index][g]));
+                    }
+                }
+                block_index++;
+            }
+        }
+    }
+}
+
+std::vector<at::Tensor> snapshot_key_groups(const key_group_batch& b) {
+    std::vector<at::Tensor> groups;
+    for (const auto& row : b.lists) {
+        for (const auto& blocks : row) {
+            for (const auto& [offset, start] : blocks) {
+                groups.push_back(b.key_groups(offset).cpu().to(at::kFloat));
+            }
+        }
+    }
+    return groups;
+}
+
 }  // namespace
 
 TEST_CASE("write_kvs writes the keys and the values at their offsets into the block of each row of each input token") {
@@ -321,6 +474,54 @@ TEST_CASE("the block writes write nothing for padding tokens and for requests wi
         0
     );
     b.require_expected();
+}
+
+TEST_CASE("write_key_groups writes the key groups whose last position an input token has, and no other key group") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(15);
+    for (at::ScalarType dtype : {at::kBFloat16, at::kHalf}) {
+        const key_group_batch b(dtype);
+        const std::vector<std::int64_t> token_counts{9, 1};
+        const std::vector<std::int64_t> rope_positions{21, 19, 0};
+        const std::vector<at::Tensor> before = snapshot_key_groups(b);
+        b.write(token_counts, rope_positions);
+        require_key_groups(b, token_counts, rope_positions, before);
+    }
+}
+
+TEST_CASE("write_key_groups writes the key groups of input tokens that span two pages from the middle of a page") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(29);
+    const key_group_batch b(at::kBFloat16);
+    const std::vector<std::int64_t> token_counts{20, 0, 3};
+    const std::vector<std::int64_t> rope_positions{6, 0, 1};
+    const std::vector<at::Tensor> before = snapshot_key_groups(b);
+    b.write(token_counts, rope_positions);
+    require_key_groups(b, token_counts, rope_positions, before);
+}
+
+TEST_CASE("write_key_groups computes a key group again when an input token writes its last position again") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(16);
+    const key_group_batch b(at::kBFloat16);
+    const std::vector<std::int64_t> first_counts{9, 1};
+    const std::vector<std::int64_t> first_positions{21, 19, 0};
+    b.write(first_counts, first_positions);
+    const std::int64_t corrected_block = b.lists[0][0][1].first;
+    b.index_keys(corrected_block)
+        .slice(0, 8, 12)
+        .copy_(at::randn({4, key_group_batch::index_head_dim}, at::device(device).dtype(at::kBFloat16)));
+    const std::vector<std::int64_t> second_counts{3, 0};
+    const std::vector<std::int64_t> second_positions{25, 0, 0};
+    const std::vector<at::Tensor> before = snapshot_key_groups(b);
+    b.write(second_counts, second_positions);
+    require_key_groups(b, second_counts, second_positions, before);
 }
 
 }  // namespace pulsarlm::ops::testing
