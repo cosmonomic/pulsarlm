@@ -4,6 +4,7 @@
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/dispatch.hpp"
+#include "pulsarlm/ops/cuda/global_loads.cuh"
 #include "pulsarlm/ops/cuda/launch.cuh"
 #include "pulsarlm/ops/cuda/recurrent_requests.cuh"
 
@@ -71,8 +72,8 @@ __device__ void gate_row(
     const float inv_rms = rsqrtf(sums[0] / static_cast<float>(dim) + gate.eps);
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
         const float normed = rounded<scalar_type>(static_cast<float>(x[i]) * inv_rms);
-        const float scaled = rounded<scalar_type>(static_cast<float>(gate.weight[i]) * normed);
-        const float g = static_cast<float>(z[i]);
+        const float scaled = rounded<scalar_type>(static_cast<float>(ldg(gate.weight + i)) * normed);
+        const float g = static_cast<float>(ldg(z + i));
         y[i] = static_cast<scalar_type>(scaled * (gate.activation == gate_activation::silu ? silu(g) : sigmoid(g)));
     }
 }
@@ -121,8 +122,8 @@ struct delta_rule_block {
 
 // log(gain) = neg_a * softplus(a + dt_bias), Hugging Face's softplus threshold 20 included.
 __device__ __forceinline__ float compute_log_decay(float a, const delta_rule_inputs& p, int head) {
-    const float shifted = a + p.dt_bias[head];
-    return (shifted > 20.0f ? shifted : log1pf(expf(shifted))) * p.neg_a[head];
+    const float shifted = a + ldg(p.dt_bias + head);
+    return (shifted > 20.0f ? shifted : log1pf(expf(shifted))) * ldg(p.neg_a + head);
 }
 
 template <typename scalar_type> __device__ __forceinline__ float compute_beta(scalar_type b) {
@@ -222,17 +223,17 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
 #pragma unroll
             for (int e = 0; e < 4; e++) {
                 const int dim = block.key_head * key_dim + compute_row(quad, e);
-                q[quad][e] = static_cast<float>(row[dim]);
-                k[quad][e] = static_cast<float>(row[block.key_dim + dim]);
+                q[quad][e] = static_cast<float>(ldg(row + dim));
+                k[quad][e] = static_cast<float>(ldg(row + block.key_dim + dim));
                 qq += q[quad][e] * q[quad][e];
                 kk += k[quad][e] * k[quad][e];
                 qk += q[quad][e] * k[quad][e];
             }
         }
-        const float v = static_cast<float>(row[2 * block.key_dim + block.head * p.value_dim + column]);
+        const float v = static_cast<float>(ldg(row + 2 * block.key_dim + block.head * p.value_dim + column));
         const int64_t gate = token * p.gate_row_stride + block.head;
-        const float gain = expf(compute_log_decay(static_cast<float>(a[gate]), p, block.head));
-        const float beta = compute_beta(b[gate]);
+        const float gain = expf(compute_log_decay(static_cast<float>(ldg(a + gate)), p, block.head));
+        const float beta = compute_beta(ldg(b + gate));
         const float q_scale = rsqrtf(lane_sum<step_lanes>(qq) + 1e-6f) / p.key_dim_sqrt;
         const float k_scale = rsqrtf(lane_sum<step_lanes>(kk) + 1e-6f);
         qk = lane_sum<step_lanes>(qk) * q_scale * k_scale;
@@ -429,20 +430,20 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
             const int d = i % key_dim;
             const scalar_type* query = chunk_x + static_cast<int64_t>(t) * block.channels + block.key_head * key_dim +
                 d;
-            queries[t * row_stride + d] = t < tokens ? static_cast<float>(query[0]) : 0.0f;
-            keys[t * row_stride + d] = t < tokens ? static_cast<float>(query[block.key_dim]) : 0.0f;
+            queries[t * row_stride + d] = t < tokens ? static_cast<float>(ldg(query)) : 0.0f;
+            keys[t * row_stride + d] = t < tokens ? static_cast<float>(ldg(query + block.key_dim)) : 0.0f;
         });
         for_each_index<chunk * columns, chunk_threads>([&](int i) {
             const int t = i / columns;
             const int64_t value = static_cast<int64_t>(t) * block.channels + 2 * block.key_dim +
                 block.head * p.value_dim + block.first_column + i % columns;
-            deltas[i] = t < tokens ? static_cast<float>(chunk_x[value]) : 0.0f;
+            deltas[i] = t < tokens ? static_cast<float>(ldg(chunk_x + value)) : 0.0f;
         });
         if (threadIdx.x < chunk) {
             const int t = threadIdx.x;
             const int64_t gate = static_cast<int64_t>(first + chunk_first + t) * p.gate_row_stride + block.head;
-            decay[t] = t < tokens ? compute_log_decay(static_cast<float>(a[gate]), p, block.head) : 0.0f;
-            beta[t] = t < tokens ? compute_beta(b[gate]) : 0.0f;
+            decay[t] = t < tokens ? compute_log_decay(static_cast<float>(ldg(a + gate)), p, block.head) : 0.0f;
+            beta[t] = t < tokens ? compute_beta(ldg(b + gate)) : 0.0f;
         }
         __syncthreads();
 
