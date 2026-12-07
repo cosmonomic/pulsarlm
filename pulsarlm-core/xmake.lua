@@ -99,3 +99,19 @@ if has_config("tests") then
         target_end()
     end
 end
+
+target("bench_ops")
+    set_kind("binary")
+    set_group("benchmarks")
+    set_default(false)
+    set_languages("c++20")
+    add_options("cuda_arch")
+    on_load(function (target)
+        target:add("cugencodes", table.unpack(get_config("cuda_arch"):split(",")))
+    end)
+    set_values("cuda.rdc", false)
+    set_policy("build.cuda.devlink", false)
+    add_cuflags("--expt-relaxed-constexpr")
+    add_files("benchmarks/bench_ops.cu")
+    add_deps("pulsarlm_core")
+target_end()
