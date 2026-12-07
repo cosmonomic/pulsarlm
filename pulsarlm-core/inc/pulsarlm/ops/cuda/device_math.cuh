@@ -11,6 +11,10 @@ __device__ __forceinline__ float sigmoid(float value) {
     return 1.0f / (1.0f + expf(-value));
 }
 
+__device__ __forceinline__ float silu(float value) {
+    return value / (1.0f + expf(-value));
+}
+
 // The sum of value over the 32 lanes of a warp, every lane active.
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {

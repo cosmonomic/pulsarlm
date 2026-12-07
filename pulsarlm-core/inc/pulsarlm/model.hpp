@@ -71,9 +71,7 @@ struct recurrent_state_block_descriptor {
 /*!
  * @brief A layout of blocks that contain the index keys of one page.
  *
- * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays. The engine
- * compacts the RoPE positions of this layout with the same rule and in the same step as the RoPE positions of the
- * followed layouts, so a layout that follows exactly one layout has the RoPE positions of that layout.
+ * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays.
  */
 struct index_key_block_descriptor {
     std::size_t bytes;
@@ -84,11 +82,22 @@ struct index_key_block_descriptor {
 /*!
  * @brief A layout of blocks of a draft head that contain the keys and values of one KV head, one page per block.
  *
- * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays. The engine
- * compacts the RoPE positions of this layout with the same rule and in the same step as the RoPE positions of the
- * followed layouts, so a layout that follows exactly one layout has the RoPE positions of that layout.
+ * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays.
  */
 struct draft_kv_block_descriptor {
+    std::size_t bytes;
+    std::uint32_t layout_id;
+    std::vector<std::uint32_t> followed_layout_ids;
+};
+
+/*!
+ * @brief A layout of blocks that contain the final hidden state of the model at the last position of one page, which
+ * the draft head reads.
+ *
+ * The model reports this layout only when the model has a draft head and draft_slots is above 1. A block of this
+ * layout stays as long as a block of one of followed_layout_ids for the same page stays.
+ */
+struct hidden_state_block_descriptor {
     std::size_t bytes;
     std::uint32_t layout_id;
     std::vector<std::uint32_t> followed_layout_ids;
@@ -103,7 +112,8 @@ using block_descriptor = std::variant<
     sliding_window_block_descriptor,
     recurrent_state_block_descriptor,
     index_key_block_descriptor,
-    draft_kv_block_descriptor>;
+    draft_kv_block_descriptor,
+    hidden_state_block_descriptor>;
 
 /*!
  * @brief Places tensors one after another in a block. Each tensor starts at the smallest multiple of 16 bytes that is
@@ -148,12 +158,18 @@ struct batch {
      */
     at::Tensor request_history_positions;  // int64 [max_running_requests]
     /*!
-     * @brief The RoPE position of each request's first input token in each layout. The RoPE position of input token
-     * i of request r in layout d is request_rope_positions[d, r] + i. Each layout has its own RoPE positions, because
-     * the engine compacts the RoPE positions of each layout on its own when the layout evicts blocks. The layouts are
-     * in the order of sequence_offsets.
+     * @brief The RoPE position of each request's first input token. The RoPE position of input token i of request r
+     * is request_rope_positions[r] + i in every layout.
      */
-    at::Tensor request_rope_positions;  // int64 [layouts, max_running_requests]
+    at::Tensor request_rope_positions;  // int64 [max_running_requests]
+    /*!
+     * @brief The index in sequence_block_ptrs of the block of layout d that contains the first input token of request
+     * r, which is the first block that the step writes for request r in layout d. No layout evicts a block that the
+     * step writes, so the input tokens of request r lie in consecutive blocks of layout d from that block on, one
+     * block per page. The entry has undefined contents for a request without input tokens and for a recurrent state
+     * layout. The layouts are in the order of sequence_offsets.
+     */
+    at::Tensor request_block_offsets;  // int32 [layouts, max_running_requests]
     /*!
      * @brief The blocks of every layout and every request, which sequence_offsets splits.
      *
@@ -165,6 +181,12 @@ struct batch {
     at::Tensor sequence_block_ptrs;  // int64 [sequence blocks]
     /*!
      * @brief The RoPE position of the first token in each block.
+     *
+     * RoPE positions belong to tokens, so a page has the same RoPE positions in every layout that lists a block for
+     * it. A RoPE position stays as long as a block of some layout contains it, and the engine removes the RoPE
+     * positions of a page only when no layout contains the page, so the RoPE positions of a request start at 0 and
+     * every page starts at a multiple of page_size. A layout without a block for a page skips the RoPE positions of
+     * that page.
      */
     at::Tensor sequence_rope_positions;  // int32 [sequence blocks]
     /*!
@@ -197,10 +219,10 @@ struct batch_output {
      * @brief The mass of the blocks of every kv layout, one segment per kv layout in the order of the layouts.
      *
      * The segment of kv layout d starts at batch::sequence_mass_offsets[d, 0] and is [blocks of d, draft_slots,
-     * query_heads of d], and its blocks are in the order of sequence_offsets. A layout of another kind has no segment. Column j contains the mass from input token j of a
-     * request with at most draft_slots input tokens. For a request with more input tokens, the mass from all input
-     * tokens adds into column 0. When every input token of a request has the mass weight 0, the rows of the request
-     * have undefined contents. The tensor has padding at the end.
+     * query_heads of d], and its blocks are in the order of sequence_offsets. A layout of another kind has no segment.
+     * Column j contains the mass from input token j of a request with at most draft_slots input tokens. For a request
+     * with more input tokens, the mass from all input tokens adds into column 0. When every input token of a request
+     * has the mass weight 0, the rows of the request have undefined contents. The tensor has padding at the end.
      */
     at::Tensor sequence_mass;  // fp32 [mass elements]
     /*!
@@ -226,9 +248,10 @@ class draft_head {
      * Each input token of b reads the hidden state of the target model at the position before the input token. When
      * the forward of the same step computed that position, the draft pass reads the hidden state from hidden, the
      * batch_output::hidden of that forward. Otherwise the draft pass reads the hidden state that an earlier forward
-     * wrote into the block of the draft head that contains that position. The draft pass writes the keys and values
-     * of the pass into the blocks of the draft head, and returns the logits of the pass. The mass weights of b are
-     * empty, and the draft pass measures no mass, so the mass and the norm in the result are undefined.
+     * wrote into the block of the hidden state layout for the page that ends at that position. The draft pass writes
+     * the keys and values of the pass into the blocks of the draft head, and returns the logits of the pass. The mass
+     * weights of b are empty, and the draft pass measures no mass, so the mass and the norm in the result are
+     * undefined.
      */
     virtual batch_output draft(const batch& b, const at::Tensor& hidden, c10::cuda::CUDAStream stream) = 0;
 };
@@ -252,9 +275,9 @@ class model {
      * @brief Queues the work of the batch on stream, and returns before the work runs.
      *
      * forward reads nothing on the host, so the shard can capture the whole forward in one CUDA graph per size
-     * bucket. When the model has a draft head, forward also writes the hidden state that the draft head reads into
-     * the blocks of the draft head. forward can queue work on streams of the model, and joins all of that work into
-     * stream before it returns.
+     * bucket. When the model reports a hidden_state_block_descriptor, forward also writes the final hidden state of
+     * each input token at the last position of a page into the block of that layout for the page. forward can queue
+     * work on streams of the model, and joins all of that work into stream before it returns.
      */
     virtual batch_output forward(const batch& b, c10::cuda::CUDAStream stream) = 0;
     /*!

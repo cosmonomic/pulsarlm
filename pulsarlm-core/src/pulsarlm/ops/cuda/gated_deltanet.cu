@@ -1,106 +1,30 @@
+#include "pulsarlm/ops/cuda/gated_deltanet.hpp"
+
 #include "pulsarlm/ops/cuda/arrival_counters.cuh"
 #include "pulsarlm/ops/cuda/dependent_launch.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/dispatch.cuh"
-#include "pulsarlm/ops/gated_deltanet.hpp"
+#include "pulsarlm/ops/cuda/recurrent_requests.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
-#include <optional>
-#include <type_traits>
 
 namespace pulsarlm::ops::cuda {
 namespace {
 
-constexpr int conv_threads = 256;
-// The most inputs a convolution line keeps: its history and the draft tokens' inputs.
-constexpr int max_conv_window = 16;
 // Value columns per delta rule CTA.
 constexpr int columns = 16;
 
 }  // namespace
 
 namespace kernel {
-
-// Sequence s holds tokens [cu_seqlens_q[s], cu_seqlens_q[s + 1]).
-struct ragged_tokens {
-    const int32_t* cu_seqlens_q;
-    int num_seqs;
-
-    __device__ int first_token(int s) const {
-        return cu_seqlens_q[s];
-    }
-
-    __device__ int count(int s) const {
-        return cu_seqlens_q[s + 1] - cu_seqlens_q[s];
-    }
-
-    __device__ int find_sequence(int token) const {
-        int lo = 0;
-        int hi = num_seqs - 1;
-        while (lo < hi) {
-            const int mid = (lo + hi) / 2;
-            if (cu_seqlens_q[mid + 1] > token) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        return lo;
-    }
-};
-
-// A sequence's lines in a recurrent layer (state_rows): slots lines holding states, then the boundary lines of its even
-// and odd pages.
-struct state_lines {
-    const int32_t* ids;
-    int64_t row_stride;
-    int slots;
-    const int64_t* history_positions;
-    const int32_t* rejected;
-    int page_size;
-
-    // The slot holding the state before the sequence's first token in the batch.
-    __device__ int64_t start(int s) const {
-        return ids[s * row_stride + slots - 1 - min(rejected[s], slots - 1)];
-    }
-
-    __device__ int64_t slot(int s, int i) const {
-        return ids[s * row_stride + i];
-    }
-
-    __device__ int64_t last_slot(int s) const {
-        return slot(s, slots - 1);
-    }
-
-    __device__ int rejected_tokens(int s) const {
-        return rejected[s];
-    }
-
-    // The sequence's tokens in the batch up to and including the newest of its count tokens that ends a page, 0 when
-    // none does.
-    __device__ int page_end_tokens(int s, int count) const {
-        const int64_t first = history_positions[s];
-        const int64_t end = (first + count) / page_size * page_size;
-        return end > first ? static_cast<int>(end - first) : 0;
-    }
-
-    // The boundary line of the page that the sequence's first page_end tokens in the batch end.
-    __device__ int64_t boundary(int s, int page_end) const {
-        const int64_t page = (history_positions[s] + page_end) / page_size - 1;
-        return ids[s * row_stride + slots + page % 2];
-    }
-};
-
-__device__ __forceinline__ float silu(float value) {
-    return value / (1.0f + expf(-value));
-}
 
 // Sums value over each aligned group of lanes lanes of the warp, lanes a power of two.
 template <int lanes> __device__ __forceinline__ float lane_sum(float value) {
@@ -153,193 +77,13 @@ __device__ void gate_row(
     }
 }
 
-// A convolution line keeps the last window inputs before a sequence's next token, the history (kernel - 1) *
-// dilation the convolution reads and the draft tokens' inputs before it; after a step that did not accept its last
-// rejected tokens, the valid inputs end window - rejected entries in.
-
-// One thread per (token, channel). Reads the lines only: conv_state writes them afterwards.
-template <typename scalar_type>
-__global__ void causal_conv(
-    const scalar_type* __restrict__ x,
-    int64_t x_row_stride,
-    const scalar_type* __restrict__ weight,
-    const scalar_type* __restrict__ conv_pool,
-    int64_t line_stride,
-    state_lines lines,
-    ragged_tokens tokens,
-    int64_t total,
-    int channels,
-    int kernel,
-    int dilation,
-    int window,
-    scalar_type* __restrict__ out
-) {
-    wait_for_prior_kernels();
-    allow_next_kernel();
-    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= total * channels) {
-        return;
-    }
-    const int token = static_cast<int>(index / channels);
-    const int channel = static_cast<int>(index % channels);
-    const int s = tokens.find_sequence(token);
-    const int first = tokens.first_token(s);
-    const int history = (kernel - 1) * dilation;
-    const int valid = window - lines.rejected_tokens(s);
-    const scalar_type* old = conv_pool + lines.start(s) * line_stride + static_cast<int64_t>(channel) * window;
-    float sum = 0.0f;
-    for (int j = 0; j < kernel; j++) {
-        const int input = token - first - history + j * dilation;
-        const scalar_type value = input >= 0 ? x[static_cast<int64_t>(first + input) * x_row_stride + channel]
-                                             : old[valid + input];
-        sum += static_cast<float>(weight[channel * kernel + j]) * static_cast<float>(value);
-    }
-    out[index] = static_cast<scalar_type>(silu(rounded<scalar_type>(sum)));
-}
-
-// The window entry j of the inputs up to count tokens into the sequence's tokens in the batch: the line's valid
-// inputs, then the batch's, zero before the first.
-template <typename scalar_type> struct conv_inputs {
-    const scalar_type* old;
-    int valid;
-    const scalar_type* x;
-    int64_t x_row_stride;
-    int first;
-    int channel;
-    int window;
-
-    __device__ scalar_type entry(int count, int j) const {
-        const int index = valid + count - window + j;
-        if (index < 0) {
-            return scalar_type(0);
-        }
-        return index < valid ? old[index] : x[static_cast<int64_t>(first + index - valid) * x_row_stride + channel];
-    }
-};
-
-// One thread per (sequence, channel). Writes the window after the sequence's last token in the batch, and the one
-// after the token ending the newest page into that page's boundary line.
-template <typename scalar_type>
-__global__ void conv_state(
-    const scalar_type* __restrict__ x,
-    int64_t x_row_stride,
-    scalar_type* __restrict__ conv_pool,
-    int64_t line_stride,
-    state_lines lines,
-    ragged_tokens tokens,
-    int channels,
-    int window
-) {
-    wait_for_prior_kernels();
-    allow_next_kernel();
-    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= static_cast<int64_t>(tokens.num_seqs) * channels) {
-        return;
-    }
-    const int s = static_cast<int>(index / channels);
-    const int channel = static_cast<int>(index % channels);
-    const int64_t channel_offset = static_cast<int64_t>(channel) * window;
-    scalar_type old[max_conv_window];
-    const scalar_type* start = conv_pool + lines.start(s) * line_stride + channel_offset;
-    for (int i = 0; i < window; i++) {
-        old[i] = start[i];
-    }
-    const conv_inputs<scalar_type> inputs{
-        .old = old,
-        .valid = window - lines.rejected_tokens(s),
-        .x = x,
-        .x_row_stride = x_row_stride,
-        .first = tokens.first_token(s),
-        .channel = channel,
-        .window = window,
-    };
-    const int n = tokens.count(s);
-    const int page_end = lines.page_end_tokens(s, n);
-    if (page_end > 0) {
-        scalar_type* boundary = conv_pool + lines.boundary(s, page_end) * line_stride + channel_offset;
-        for (int j = 0; j < window; j++) {
-            boundary[j] = inputs.entry(page_end, j);
-        }
-    }
-    scalar_type* last = conv_pool + lines.last_slot(s) * line_stride + channel_offset;
-    for (int j = 0; j < window; j++) {
-        last[j] = inputs.entry(n, j);
-    }
-}
-
-// One thread per (sequence, channel): causal_conv's output for each of the sequence's tokens in turn, then
-// conv_state's update of the sequence's lines.
-template <typename scalar_type>
-__global__ void conv_step(
-    const scalar_type* __restrict__ x,
-    int64_t x_row_stride,
-    const scalar_type* __restrict__ weight,
-    scalar_type* __restrict__ conv_pool,
-    int64_t line_stride,
-    state_lines lines,
-    ragged_tokens tokens,
-    int channels,
-    int kernel,
-    int dilation,
-    int window,
-    scalar_type* __restrict__ out
-) {
-    wait_for_prior_kernels();
-    allow_next_kernel();
-    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= static_cast<int64_t>(tokens.num_seqs) * channels) {
-        return;
-    }
-    const int s = static_cast<int>(index / channels);
-    const int channel = static_cast<int>(index % channels);
-    const int history = (kernel - 1) * dilation;
-    const int64_t channel_offset = static_cast<int64_t>(channel) * window;
-    scalar_type old[max_conv_window];
-    const scalar_type* start = conv_pool + lines.start(s) * line_stride + channel_offset;
-    for (int i = 0; i < window; i++) {
-        old[i] = start[i];
-    }
-    const int first = tokens.first_token(s);
-    const conv_inputs<scalar_type> inputs{
-        .old = old,
-        .valid = window - lines.rejected_tokens(s),
-        .x = x,
-        .x_row_stride = x_row_stride,
-        .first = first,
-        .channel = channel,
-        .window = window,
-    };
-    const int n = tokens.count(s);
-    for (int t = 0; t < n; t++) {
-        float sum = 0.0f;
-        for (int j = 0; j < kernel; j++) {
-            sum += static_cast<float>(weight[channel * kernel + j]) *
-                static_cast<float>(inputs.entry(t + 1, window - 1 - history + j * dilation));
-        }
-        out[static_cast<int64_t>(first + t) * channels + channel] = static_cast<scalar_type>(
-            silu(rounded<scalar_type>(sum))
-        );
-    }
-    const int page_end = lines.page_end_tokens(s, n);
-    if (page_end > 0) {
-        scalar_type* boundary = conv_pool + lines.boundary(s, page_end) * line_stride + channel_offset;
-        for (int j = 0; j < window; j++) {
-            boundary[j] = inputs.entry(page_end, j);
-        }
-    }
-    scalar_type* last = conv_pool + lines.last_slot(s) * line_stride + channel_offset;
-    for (int j = 0; j < window; j++) {
-        last[j] = inputs.entry(n, j);
-    }
-}
-
-struct delta_rule_params {
+// The inputs that every delta rule kernel shares. The state of a request is fp32 [value_heads, key dim, value_dim] at
+// state_offset bytes in a block.
+struct delta_rule_inputs {
     const float* dt_bias;
     const float* neg_a;
-    float* state_pool;
-    int64_t line_stride;
-    state_lines lines;
-    ragged_tokens tokens;
+    recurrent_requests requests;
+    int64_t state_offset;
     int key_heads;
     int value_heads;
     int value_dim;
@@ -347,9 +91,10 @@ struct delta_rule_params {
     int64_t gate_row_stride;
 };
 
-// A CTA's place in the batch: sequence s, value head head, value columns [first_column, first_column + columns).
+// The place of work item item in the batch: request r, value head head, value columns [first_column, first_column +
+// columns).
 struct delta_rule_block {
-    int s;
+    int r;
     int head;
     int first_column;
     int key_head;
@@ -357,25 +102,25 @@ struct delta_rule_block {
     int channels;
     int64_t state_offset;
 
-    __device__ explicit delta_rule_block(const delta_rule_params& p, int key_head_dim) {
+    __device__ delta_rule_block(const delta_rule_inputs& p, int key_head_dim, int item) {
         const int column_tiles = p.value_dim / columns;
-        s = blockIdx.x / (p.value_heads * column_tiles);
-        head = blockIdx.x / column_tiles % p.value_heads;
-        first_column = blockIdx.x % column_tiles * columns;
+        r = item / (p.value_heads * column_tiles);
+        head = item / column_tiles % p.value_heads;
+        first_column = item % column_tiles * columns;
         key_head = head / (p.value_heads / p.key_heads);
         key_dim = p.key_heads * key_head_dim;
         channels = 2 * key_dim + p.value_heads * p.value_dim;
         state_offset = static_cast<int64_t>(head) * key_head_dim * p.value_dim + first_column;
     }
 
-    // The block's part of the state in line.
-    __device__ float* state(const delta_rule_params& p, int64_t line) const {
-        return p.state_pool + line * p.line_stride + state_offset;
+    // The block's part of the state in the block at block_ptr.
+    __device__ float* state(const delta_rule_inputs& p, int64_t block_ptr) const {
+        return reinterpret_cast<float*>(block_ptr + p.state_offset) + state_offset;
     }
 };
 
 // log(gain) = neg_a * softplus(a + dt_bias), Hugging Face's softplus threshold 20 included.
-__device__ __forceinline__ float compute_log_decay(float a, const delta_rule_params& p, int head) {
+__device__ __forceinline__ float compute_log_decay(float a, const delta_rule_inputs& p, int head) {
     const float shifted = a + p.dt_bias[head];
     return (shifted > 20.0f ? shifted : log1pf(expf(shifted))) * p.neg_a[head];
 }
@@ -406,32 +151,40 @@ constexpr int step_threads = columns * step_lanes;
 
 namespace kernel {
 
-// tokens.count(s) tokens per sequence, one after another, the state after each of the last kept_state_counts[s] tokens
-// written into its slot. One CTA per (sequence, value head, run of value columns); step_lanes lanes keep a column, lane
-// l of them its rows 32 i + 4 l + e, e < 4. The last CTA of a (sequence, value head) to finish gates the head's
-// outputs.
+template <typename scalar_type> struct delta_rule_step_params {
+    const scalar_type* x;
+    const scalar_type* a;
+    const scalar_type* b;
+    delta_rule_inputs rule;
+    output_gate<scalar_type> gate;
+    int32_t* head_counters;
+    scalar_type* out;
+};
+
+// The input tokens of each request with between 1 and draft_slots input tokens, one after another, the state after
+// each input token t written into slot draft_slots - n + t. One CTA per (request, value head, run of value columns);
+// step_lanes lanes keep a column, lane l of them its rows 32 i + 4 l + e, e < 4. The last CTA of a (request, value
+// head) to finish gates the head's outputs.
 template <typename scalar_type, int key_dim>
-__global__ void __launch_bounds__(step_threads) delta_rule_step(
-    const scalar_type* __restrict__ x,
-    const scalar_type* __restrict__ a,
-    const scalar_type* __restrict__ b,
-    delta_rule_params p,
-    const int32_t* __restrict__ kept_state_counts,
-    output_gate<scalar_type> output,
-    int32_t* __restrict__ head_counters,
-    scalar_type* out
-) {
+__global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule_step_params<scalar_type> step) {
     wait_for_prior_kernels();
     allow_next_kernel();
     constexpr int quads = key_dim / 32;
-    const delta_rule_block block(p, key_dim);
+    const delta_rule_inputs& p = step.rule;
+    const scalar_type* __restrict__ x = step.x;
+    const scalar_type* __restrict__ a = step.a;
+    const scalar_type* __restrict__ b = step.b;
+    scalar_type* out = step.out;
+    const delta_rule_block block(p, key_dim, static_cast<int>(blockIdx.x));
+    if (!p.requests.stepped(block.r)) {
+        return;
+    }
     const int block_column = threadIdx.x / step_lanes;
     const int row_lane = threadIdx.x % step_lanes;
     const int column = block.first_column + block_column;
-    const int first = p.tokens.first_token(block.s);
-    const int count = p.tokens.count(block.s);
-    const int kept = kept_state_counts[block.s];
-    CUDA_KERNEL_ASSERT(kept >= 1 && kept <= count && kept <= p.lines.slots);
+    const int first = p.requests.first_token(block.r);
+    const int count = p.requests.token_count(block.r);
+    const int page_end = p.requests.page_end_tokens(block.r);
     auto compute_row = [&](int quad, int e) { return 32 * quad + 4 * row_lane + e; };
     auto head_out = [&](int t) {
         return out + (static_cast<int64_t>(first + t) * p.value_heads + block.head) * p.value_dim;
@@ -447,12 +200,13 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(
     };
 
     float state[quads][4];
-    const float* start = block.state(p, p.lines.start(block.s)) + block_column;
+    const bool zero = p.requests.starts_from_zero(block.r);
+    const float* start = block.state(p, p.requests.last_slot(block.r)) + block_column;
 #pragma unroll
     for (int quad = 0; quad < quads; quad++) {
 #pragma unroll
         for (int e = 0; e < 4; e++) {
-            state[quad][e] = start[static_cast<int64_t>(compute_row(quad, e)) * p.value_dim];
+            state[quad][e] = zero ? 0.0f : start[static_cast<int64_t>(compute_row(quad, e)) * p.value_dim];
         }
     }
     for (int t = 0; t < count; t++) {
@@ -504,22 +258,20 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(
                 state[quad][e] = state[quad][e] * gain + k[quad][e] * delta;
             }
         }
-        if (t >= count - kept) {
-            store(block.state(p, p.lines.slot(block.s, p.lines.slots - count + t)) + block_column, state);
-        }
-        if (p.lines.page_end_tokens(block.s, t + 1) == t + 1) {
-            store(block.state(p, p.lines.boundary(block.s, t + 1)) + block_column, state);
+        store(block.state(p, p.requests.token_slot(block.r, t)) + block_column, state);
+        if (t + 1 == page_end) {
+            store(block.state(p, p.requests.page_end_block(block.r)) + block_column, state);
         }
         if (row_lane == 0) {
             head_out(t)[column] = static_cast<scalar_type>(gain * q_state + qk * delta);
         }
     }
-    const int64_t head_row = static_cast<int64_t>(block.s) * p.value_heads + block.head;
-    if (last_to_arrive(head_counters + head_row, p.value_dim / columns)) {
+    const int64_t head_row = static_cast<int64_t>(block.r) * p.value_heads + block.head;
+    if (last_to_arrive(step.head_counters + head_row, p.value_dim / columns)) {
         __shared__ float sums[step_threads];
         for (int t = 0; t < count; t++) {
-            const scalar_type* z = output.z + (first + t) * output.z_row_stride + block.head * p.value_dim;
-            gate_row(head_out(t), z, output, head_out(t), p.value_dim, sums);
+            const scalar_type* z = step.gate.z + (first + t) * step.gate.z_row_stride + block.head * p.value_dim;
+            gate_row(head_out(t), z, step.gate, head_out(t), p.value_dim, sums);
             __syncthreads();
         }
     }
@@ -535,6 +287,14 @@ constexpr int solve_lanes = 8;
 }  // namespace
 
 namespace kernel {
+
+template <typename scalar_type> struct delta_rule_chunk_params {
+    const scalar_type* x;
+    const scalar_type* a;
+    const scalar_type* b;
+    delta_rule_inputs rule;
+    scalar_type* out;
+};
 
 // The chunked CTA's shared memory, in floats. Query and key rows lie row_stride apart.
 template <int key_dim> struct delta_rule_chunk_tile {
@@ -566,21 +326,18 @@ __device__ __forceinline__ float dot(const float4& l, const float4& r) {
     return l.x * r.x + l.y * r.y + l.z * r.z + l.w * r.w;
 }
 
-// One CTA per (sequence, value head, run of value columns), over the sequence's tokens in chunks that end at its
-// page end. With cum_i the summed log decay of the chunk's tokens up to i and S the state before the chunk, its deltas
+// The work item (request, value head, run of value columns) of a request with more than draft_slots input tokens, over
+// the input tokens of the request in chunks that end at its page end. With cum_i the summed log decay of the chunk's tokens up to i and S the state before the chunk, its deltas
 // are u_i = beta_i (v_i - e^cum_i k_i.S - sum_{j < i} e^(cum_i - cum_j) (k_i.k_j) u_j), its outputs
 // o_i = e^cum_i q_i.S + sum_{j <= i} e^(cum_i - cum_j) (q_i.k_j) u_j and the state after it
 // e^cum_last S + sum_j e^(cum_last - cum_j) k_j u_j.
 template <typename scalar_type, int key_dim>
-__global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(
-    const scalar_type* __restrict__ x,
-    const scalar_type* __restrict__ a,
-    const scalar_type* __restrict__ b,
-    delta_rule_params p,
-    scalar_type* __restrict__ out
-) {
-    wait_for_prior_kernels();
-    allow_next_kernel();
+__device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chunked, const delta_rule_block& block) {
+    const delta_rule_inputs& p = chunked.rule;
+    const scalar_type* __restrict__ x = chunked.x;
+    const scalar_type* __restrict__ a = chunked.a;
+    const scalar_type* __restrict__ b = chunked.b;
+    scalar_type* __restrict__ out = chunked.out;
     using tile = delta_rule_chunk_tile<key_dim>;
     constexpr int chunk = tile::chunk;
     constexpr int row_stride = tile::row_stride;
@@ -600,10 +357,9 @@ __global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(
 
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
-    const delta_rule_block block(p, key_dim);
-    const int first = p.tokens.first_token(block.s);
-    const int n = p.tokens.count(block.s);
-    const int page_end = p.lines.page_end_tokens(block.s, n);
+    const int first = p.requests.first_token(block.r);
+    const int n = p.requests.token_count(block.r);
+    const int page_end = p.requests.page_end_tokens(block.r);
     auto line_index = [&](int i) {
         return static_cast<int64_t>(i / (columns / 4)) * p.value_dim + i % (columns / 4) * 4;
     };
@@ -658,9 +414,11 @@ __global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(
         }
     };
 
-    const float* start = block.state(p, p.lines.start(block.s));
+    const bool zero = p.requests.starts_from_zero(block.r);
+    const float* start = block.state(p, p.requests.last_slot(block.r));
     for_each_index<key_dim * columns / 4, chunk_threads>([&](int i) {
-        vector_at(state, 4 * i) = *reinterpret_cast<const float4*>(start + line_index(i));
+        vector_at(state, 4 * i) = zero ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                                       : *reinterpret_cast<const float4*>(start + line_index(i));
     });
     for (int chunk_first = 0; chunk_first < n;) {
         const int chunk_end = min(min(chunk_first + chunk, n), chunk_first < page_end ? page_end : n);
@@ -857,602 +615,266 @@ __global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(
                 i % columns] = static_cast<scalar_type>(outputs[i]);
         }
         if (chunk_end == page_end) {
-            store_state(block.state(p, p.lines.boundary(block.s, page_end)));
+            store_state(block.state(p, p.requests.page_end_block(block.r)));
         }
         chunk_first = chunk_end;
     }
-    store_state(block.state(p, p.lines.last_slot(block.s)));
+    store_state(block.state(p, p.requests.last_slot(block.r)));
 }
 
-// One CTA per (token, value head) of out [tokens, value heads, value dim], gated in place. blockDim.x is a power of
-// two.
-template <typename scalar_type>
-__global__ void gate_outputs(scalar_type* out, output_gate<scalar_type> gate, int value_heads, int value_dim) {
+// One CTA per (request, value head, run of value columns), for the requests with more than draft_slots input tokens.
+template <typename scalar_type, int key_dim>
+__global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(const delta_rule_chunk_params<scalar_type> chunked) {
+    wait_for_prior_kernels();
+    allow_next_kernel();
+    const delta_rule_block block(chunked.rule, key_dim, static_cast<int>(blockIdx.x));
+    if (chunked.rule.requests.chunked(block.r)) {
+        run_chunked_item<scalar_type, key_dim>(chunked, block);
+    }
+}
+
+template <typename scalar_type> struct gate_outputs_params {
+    scalar_type* out;  // [input tokens, value_heads, value_dim]
+    output_gate<scalar_type> gate;
+    recurrent_requests requests;
+    int value_heads;
+    int value_dim;
+};
+
+// One CTA per (input token, value head) of out, gated in place for the input tokens of the requests with more than
+// draft_slots input tokens. blockDim.x is a power of two.
+template <typename scalar_type> __global__ void gate_outputs(const gate_outputs_params<scalar_type> p) {
     wait_for_prior_kernels();
     allow_next_kernel();
     extern __shared__ float sums[];
-    const int64_t token = blockIdx.x / value_heads;
-    const int head = static_cast<int>(blockIdx.x % value_heads);
-    scalar_type* row = out + static_cast<int64_t>(blockIdx.x) * value_dim;
-    gate_row(row, gate.z + token * gate.z_row_stride + head * value_dim, gate, row, value_dim, sums);
+    const int token = static_cast<int>(blockIdx.x / p.value_heads);
+    const int head = static_cast<int>(blockIdx.x % p.value_heads);
+    if (!p.requests.real_token(token) || !p.requests.chunked(p.requests.find_request(token))) {
+        return;
+    }
+    scalar_type* row = p.out + static_cast<int64_t>(blockIdx.x) * p.value_dim;
+    gate_row(row, p.gate.z + token * p.gate.z_row_stride + head * p.value_dim, p.gate, row, p.value_dim, sums);
 }
 
 }  // namespace kernel
 
 namespace {
 
-int blocks_for(int64_t threads) {
-    return static_cast<int>((threads + conv_threads - 1) / conv_threads);
-}
-
-void check_rows(
-    const char* op,
-    const at::Tensor& lines,
-    std::int64_t slots,
-    const at::Tensor& history_positions,
-    const at::Tensor& rejected_tokens,
-    std::int64_t page_size
-) {
-    TORCH_CHECK(
-        slots >= 1 && page_size >= 1 && lines.is_cuda() && lines.scalar_type() == at::kInt && lines.dim() == 2 &&
-            lines.size(1) >= slots + 2 && lines.stride(1) == 1,
-        op,
-        ": lines must be CUDA int32 [num_seqs, >= slots + 2] with its columns adjacent, slots and page_size at "
-        "least 1"
-    );
-    const int64_t num_seqs = lines.size(0);
-    TORCH_CHECK(
-        slots <= int32_max && page_size <= int32_max && num_seqs <= int32_max,
-        op,
-        ": slots, page_size and the sequences must fit 32 bits"
-    );
-    TORCH_CHECK(
-        history_positions.is_cuda() && history_positions.scalar_type() == at::kLong && history_positions.dim() == 1 &&
-            history_positions.size(0) == num_seqs && history_positions.is_contiguous(),
-        op,
-        ": history_positions must be contiguous CUDA int64 [num_seqs]"
-    );
-    TORCH_CHECK(
-        rejected_tokens.is_cuda() && rejected_tokens.scalar_type() == at::kInt && rejected_tokens.dim() == 1 &&
-            rejected_tokens.size(0) == num_seqs && rejected_tokens.is_contiguous(),
-        op,
-        ": rejected_tokens must be contiguous CUDA int32 [num_seqs]"
-    );
-}
-
-// x's tokens split into the sequences of lines by cu_seqlens_q.
-void check_tokens(const char* op, const at::Tensor& x, const at::Tensor& lines, const at::Tensor& cu_seqlens_q) {
-    TORCH_CHECK(
-        x.is_cuda() && x.dim() == 2 && x.stride(1) == 1,
-        op,
-        ": x must be CUDA [tokens, dim], each row contiguous"
-    );
-    const int64_t num_seqs = lines.size(0);
-    TORCH_CHECK(
-        cu_seqlens_q.is_cuda() && cu_seqlens_q.scalar_type() == at::kInt && cu_seqlens_q.dim() == 1 &&
-            cu_seqlens_q.size(0) == num_seqs + 1 && cu_seqlens_q.is_contiguous(),
-        op,
-        ": cu_seqlens_q must be contiguous CUDA int32 [num_seqs + 1]"
-    );
-}
-
-// out when given, checked to be contiguous of sizes in x's dtype on x's device, or a new such tensor.
-at::Tensor
-make_output(const char* op, const std::optional<at::Tensor>& out, at::IntArrayRef sizes, const at::Tensor& x) {
-    if (!out.has_value()) {
-        return at::empty(sizes, x.options());
-    }
-    TORCH_CHECK(
-        out->sizes() == sizes && out->scalar_type() == x.scalar_type() && out->device() == x.device() &&
-            out->is_contiguous(),
-        op,
-        ": out must be contiguous ",
-        sizes,
-        " in x's dtype on x's device"
-    );
-    return *out;
-}
-
-kernel::ragged_tokens ragged(const at::Tensor& lines, const at::Tensor& cu_seqlens_q) {
-    return kernel::ragged_tokens{
-        cu_seqlens_q.const_data_ptr<int32_t>(),
-        static_cast<int>(lines.size(0)),
-    };
-}
-
-kernel::state_lines make_state_lines(
-    const at::Tensor& lines,
-    std::int64_t slots,
-    const at::Tensor& history_positions,
-    const at::Tensor& rejected_tokens,
-    std::int64_t page_size
-) {
-    return kernel::state_lines{
-        lines.const_data_ptr<int32_t>(),
-        lines.stride(0),
-        static_cast<int>(slots),
-        history_positions.const_data_ptr<int64_t>(),
-        rejected_tokens.const_data_ptr<int32_t>(),
-        static_cast<int>(page_size),
-    };
-}
-
 using supported_key_dims = dim_list<"key head dim", 32, 64, 128, 256>;
 
-}  // namespace
-
-namespace {
-
-enum class recurrence_algorithm { step, chunked };
-
-// The convolution of x's tokens, cu_seqlens_q splitting them into sequences, by kernel::conv_step or by
-// kernel::causal_conv and kernel::conv_state.
-at::Tensor causal_conv(
-    recurrence_algorithm algorithm,
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const at::Tensor& conv_pool,
-    const at::Tensor& lines,
-    std::int64_t slots,
-    const at::Tensor& history_positions,
-    const at::Tensor& rejected_tokens,
-    std::int64_t page_size,
-    const at::Tensor& cu_seqlens_q,
-    int64_t dilation,
-    const std::optional<at::Tensor>& out
-) {
-    check_on_current_device(
-        "causal_conv",
-        {x, weight, conv_pool, lines, history_positions, rejected_tokens, cu_seqlens_q, out.value_or(at::Tensor())}
-    );
-    check_rows("causal_conv", lines, slots, history_positions, rejected_tokens, page_size);
-    TORCH_CHECK(slots == 1, "causal_conv: slots must be 1");
-    check_tokens("causal_conv", x, lines, cu_seqlens_q);
-    const int64_t channels = x.size(1);
-    TORCH_CHECK(
-        weight.scalar_type() == x.scalar_type() && weight.dim() == 3 && weight.size(0) == channels &&
-            weight.size(1) == 1 && weight.size(2) >= 1 && weight.is_contiguous(),
-        "causal_conv: weight must be contiguous [channels, 1, kernel] in x's dtype"
-    );
-    const int64_t kernel = weight.size(2);
-    const int64_t history = (kernel - 1) * dilation;
-    TORCH_CHECK(
-        conv_pool.scalar_type() == x.scalar_type() && conv_pool.dim() == 3 && conv_pool.size(1) == channels &&
-            conv_pool.stride(2) == 1 && conv_pool.stride(1) == conv_pool.size(2),
-        "causal_conv: conv_pool must be [lines, channels, window] in x's dtype, each line packed"
-    );
-    const int64_t window = conv_pool.size(2);
-    TORCH_CHECK(
-        dilation >= 1 && history <= window && window <= max_conv_window,
-        "causal_conv: the window must hold (kernel - 1) * dilation inputs, dilation at least 1, and at most ",
-        max_conv_window
-    );
-    const int64_t total = x.size(0);
-    const int64_t num_seqs = lines.size(0);
-    TORCH_CHECK(
-        total <= int32_max && channels * kernel <= int32_max && dilation <= int32_max &&
-            (std::max(total, num_seqs) * channels + conv_threads - 1) / conv_threads <= int32_max,
-        "causal_conv: too many tokens, sequences or channels"
-    );
-    at::Tensor convolved = make_output("causal_conv", out, x.sizes(), x);
-    if (num_seqs == 0) {
-        return convolved;
-    }
-    auto stream = at::cuda::getCurrentCUDAStream();
-    dispatch<floating_dtypes>("causal_conv", {x.scalar_type()}, [&](auto dtype) {
-        using scalar_type = typename decltype(dtype)::type;
-        if (algorithm == recurrence_algorithm::step) {
-            launch_dependent(
-                kernel::conv_step<scalar_type>,
-                blocks_for(num_seqs * channels),
-                conv_threads,
-                0,
-                stream,
-                x.const_data_ptr<scalar_type>(),
-                x.stride(0),
-                weight.const_data_ptr<scalar_type>(),
-                conv_pool.mutable_data_ptr<scalar_type>(),
-                conv_pool.stride(0),
-                make_state_lines(lines, slots, history_positions, rejected_tokens, page_size),
-                ragged(lines, cu_seqlens_q),
-                static_cast<int>(channels),
-                static_cast<int>(kernel),
-                static_cast<int>(dilation),
-                static_cast<int>(window),
-                convolved.mutable_data_ptr<scalar_type>()
-            );
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-            return;
-        }
-        if (total > 0) {
-            launch_dependent(
-                kernel::causal_conv<scalar_type>,
-                blocks_for(total * channels),
-                conv_threads,
-                0,
-                stream,
-                x.const_data_ptr<scalar_type>(),
-                x.stride(0),
-                weight.const_data_ptr<scalar_type>(),
-                conv_pool.const_data_ptr<scalar_type>(),
-                conv_pool.stride(0),
-                make_state_lines(lines, slots, history_positions, rejected_tokens, page_size),
-                ragged(lines, cu_seqlens_q),
-                total,
-                static_cast<int>(channels),
-                static_cast<int>(kernel),
-                static_cast<int>(dilation),
-                static_cast<int>(window),
-                convolved.mutable_data_ptr<scalar_type>()
-            );
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-        }
-        launch_dependent(
-            kernel::conv_state<scalar_type>,
-            blocks_for(num_seqs * channels),
-            conv_threads,
-            0,
-            stream,
-            x.const_data_ptr<scalar_type>(),
-            x.stride(0),
-            conv_pool.mutable_data_ptr<scalar_type>(),
-            conv_pool.stride(0),
-            make_state_lines(lines, slots, history_positions, rejected_tokens, page_size),
-            ragged(lines, cu_seqlens_q),
-            static_cast<int>(channels),
-            static_cast<int>(window)
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    });
-    return convolved;
-}
-
-// The gated delta rule over x's tokens, cu_seqlens_q splitting them into sequences: by kernel::delta_rule_step,
-// which reads kept_state_counts, or by kernel::delta_rule_chunk and kernel::gate_outputs, which do not.
-at::Tensor gated_delta_rule(
-    recurrence_algorithm algorithm,
+/*!
+ * @brief Checks the token inputs of gated_delta_rule: x, a and b, dt_bias and neg_a, z and norm_weight.
+ */
+void check_delta_rule_inputs(
+    const char* op,
     const at::Tensor& x,
     const at::Tensor& a,
     const at::Tensor& b,
     const at::Tensor& dt_bias,
     const at::Tensor& neg_a,
-    const at::Tensor& state_pool,
-    const at::Tensor& lines,
-    std::int64_t slots,
-    const at::Tensor& history_positions,
-    const at::Tensor& rejected_tokens,
-    std::int64_t page_size,
-    const at::Tensor& cu_seqlens_q,
-    const at::Tensor& kept_state_counts,
-    int64_t key_heads,
     const at::Tensor& z,
-    const at::Tensor& norm_weight,
-    double eps,
-    gate_activation activation,
-    const at::Tensor& counters,
-    const std::optional<at::Tensor>& out
+    const at::Tensor& norm_weight
 ) {
-    check_on_current_device(
-        "gated_delta_rule",
-        {x,
-         a,
-         b,
-         dt_bias,
-         neg_a,
-         state_pool,
-         lines,
-         history_positions,
-         rejected_tokens,
-         cu_seqlens_q,
-         kept_state_counts,
-         z,
-         norm_weight,
-         counters,
-         out.value_or(at::Tensor())}
-    );
-    check_rows("gated_delta_rule", lines, slots, history_positions, rejected_tokens, page_size);
-    check_tokens("gated_delta_rule", x, lines, cu_seqlens_q);
-    TORCH_CHECK(x.is_contiguous(), "gated_delta_rule: x must be contiguous");
-    if (algorithm == recurrence_algorithm::step) {
-        TORCH_CHECK(
-            kept_state_counts.is_cuda() && kept_state_counts.scalar_type() == at::kInt &&
-                kept_state_counts.dim() == 1 && kept_state_counts.size(0) == lines.size(0) &&
-                kept_state_counts.is_contiguous(),
-            "gated_delta_rule: kept_state_counts must be contiguous CUDA int32 [num_seqs]"
-        );
-    }
     TORCH_CHECK(
-        state_pool.is_cuda() && state_pool.scalar_type() == at::kFloat && state_pool.dim() == 4 &&
-            state_pool.stride(3) == 1 && state_pool.stride(2) == state_pool.size(3) &&
-            state_pool.stride(1) == state_pool.size(2) * state_pool.size(3) && state_pool.stride(0) % 4 == 0 &&
-            reinterpret_cast<uintptr_t>(state_pool.const_data_ptr()) % 16 == 0,
-        "gated_delta_rule: state_pool must be fp32 [lines, value heads, key dim, value dim], each line packed and "
-        "16-byte aligned"
+        x.is_cuda() && a.is_cuda() && b.is_cuda() && dt_bias.is_cuda() && neg_a.is_cuda() && z.is_cuda() &&
+            norm_weight.is_cuda(),
+        op,
+        ": all tensors must be CUDA tensors"
     );
-    const int64_t value_heads = state_pool.size(1);
-    const int64_t key_dim = state_pool.size(2);
-    const int64_t value_dim = state_pool.size(3);
+    check_on_current_device(op, {x, a, b, dt_bias, neg_a, z, norm_weight});
     TORCH_CHECK(
-        key_heads > 0 && value_heads % key_heads == 0,
-        "gated_delta_rule: the value heads must be a multiple of the key heads"
+        x.dim() == 2 && x.is_contiguous() && x.size(0) <= int32_max && x.size(1) <= int32_max,
+        op,
+        ": x must be contiguous [input tokens, channels]"
     );
-    TORCH_CHECK(value_dim % columns == 0, "gated_delta_rule: the value head dim must be a multiple of ", columns);
-    TORCH_CHECK(
-        x.size(1) == 2 * key_heads * key_dim + value_heads * value_dim,
-        "gated_delta_rule: x must be [tokens, 2 * key heads * key dim + value heads * value dim]"
-    );
-    const int64_t total = x.size(0);
+    const int64_t tokens = x.size(0);
+    const int64_t value_heads = a.dim() == 2 ? a.size(1) : 0;
     for (const at::Tensor* gate : {&a, &b}) {
         TORCH_CHECK(
-            gate->scalar_type() == x.scalar_type() && gate->dim() == 2 && gate->size(0) == total &&
+            gate->scalar_type() == x.scalar_type() && gate->dim() == 2 && gate->size(0) == tokens &&
                 gate->size(1) == value_heads && gate->stride(1) == 1 && gate->stride(0) == a.stride(0),
-            "gated_delta_rule: a and b must be [tokens, value heads] in x's dtype, each row contiguous, their rows "
-            "equally far apart"
+            op,
+            ": a and b must be [input tokens, value heads] in the dtype of x, each row contiguous, their rows equally "
+            "far apart"
         );
     }
     for (const at::Tensor* head_values : {&dt_bias, &neg_a}) {
         TORCH_CHECK(
-            head_values->is_cuda() && head_values->scalar_type() == at::kFloat && head_values->dim() == 1 &&
+            head_values->scalar_type() == at::kFloat && head_values->dim() == 1 &&
                 head_values->size(0) == value_heads && head_values->is_contiguous(),
-            "gated_delta_rule: dt_bias and neg_a must be contiguous CUDA fp32 [value heads]"
+            op,
+            ": dt_bias and neg_a must be contiguous fp32 [value heads]"
         );
     }
     TORCH_CHECK(
-        z.scalar_type() == x.scalar_type() && z.dim() == 2 && z.size(0) == total &&
-            z.size(1) == value_heads * value_dim && z.stride(1) == 1,
-        "gated_delta_rule: z must be [tokens, value heads * value dim] in x's dtype, each row contiguous"
+        norm_weight.scalar_type() == x.scalar_type() && norm_weight.dim() == 1 && norm_weight.is_contiguous(),
+        op,
+        ": norm_weight must be contiguous [value dim] in the dtype of x"
     );
     TORCH_CHECK(
-        norm_weight.scalar_type() == x.scalar_type() && norm_weight.dim() == 1 && norm_weight.size(0) == value_dim &&
-            norm_weight.is_contiguous(),
-        "gated_delta_rule: norm_weight must be contiguous [value dim] in x's dtype"
+        z.scalar_type() == x.scalar_type() && z.dim() == 2 && z.size(0) == tokens &&
+            z.size(1) == value_heads * norm_weight.size(0) && z.stride(1) == 1,
+        op,
+        ": z must be [input tokens, value heads × value dim] in the dtype of x, each row contiguous"
     );
-    const int64_t num_seqs = lines.size(0);
+}
+
+}  // namespace
+
+at::Tensor gated_delta_rule(
+    const at::Tensor& x,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& dt_bias,
+    const at::Tensor& neg_a,
+    const at::Tensor& request_offsets,
+    const at::Tensor& request_history_positions,
+    const at::Tensor& sequence_block_ptrs,
+    const at::Tensor& sequence_offsets,
+    std::int64_t page_size,
+    std::int64_t draft_slots,
+    std::int64_t state_offset,
+    std::int64_t key_heads,
+    const at::Tensor& z,
+    const at::Tensor& norm_weight,
+    double eps,
+    gate_activation activation,
+    at::Tensor& counters
+) {
+    const char* op = "gated_delta_rule";
+    check_delta_rule_inputs(op, x, a, b, dt_bias, neg_a, z, norm_weight);
+    const kernel::recurrent_requests requests = check_recurrent_requests(
+        op,
+        request_offsets,
+        request_history_positions,
+        sequence_block_ptrs,
+        sequence_offsets,
+        page_size,
+        draft_slots,
+        state_offset
+    );
+    const int64_t tokens = x.size(0);
+    const int64_t value_heads = a.size(1);
+    const int64_t value_dim = norm_weight.size(0);
+    TORCH_CHECK(key_heads >= 1, op, ": key_heads must be positive");
+    assert(value_heads % key_heads == 0);
+    const int64_t key_channels = x.size(1) - value_heads * value_dim;
     TORCH_CHECK(
-        total <= int32_max && x.size(1) <= int32_max && total * value_heads <= int32_max &&
-            num_seqs * value_heads * (value_dim / columns) <= int32_max,
-        "gated_delta_rule: too many tokens, sequences, heads or channels"
+        key_channels > 0 && key_channels % (2 * key_heads) == 0,
+        op,
+        ": x must be [input tokens, 2 × key_heads × key dim + value heads × value dim]"
     );
-    at::Tensor gated = make_output("gated_delta_rule", out, {total, value_heads * value_dim}, x);
+    const int64_t key_dim = key_channels / (2 * key_heads);
+    TORCH_CHECK(
+        value_dim >= columns && value_dim % columns == 0,
+        op,
+        ": unsupported value dim ",
+        value_dim,
+        " (supported: multiples of ",
+        columns,
+        ")"
+    );
+    const int64_t requests_count = requests.requests;
+    TORCH_CHECK(
+        tokens * value_heads <= int32_max && requests_count * value_heads * (value_dim / columns) <= int32_max,
+        op,
+        ": too many input tokens, requests or heads"
+    );
     TORCH_CHECK(
         counters.is_cuda() && counters.device() == x.device() && counters.scalar_type() == at::kInt &&
-            counters.is_contiguous() && counters.numel() >= gated_delta_rule_counters(num_seqs, value_heads),
-        "gated_delta_rule: counters must be contiguous int32 on x's device, at least gated_delta_rule_counters of them"
+            counters.is_contiguous() && counters.numel() >= gated_delta_rule_counters(requests_count, value_heads),
+        op,
+        ": counters must be contiguous int32 on the device of x, at least gated_delta_rule_counters of them"
     );
-    if (num_seqs == 0) {
+    at::Tensor gated = at::empty({tokens, value_heads * value_dim}, x.options());
+    if (requests_count == 0) {
         return gated;
     }
-    const kernel::delta_rule_params params{
-        dt_bias.const_data_ptr<float>(),
-        neg_a.const_data_ptr<float>(),
-        state_pool.mutable_data_ptr<float>(),
-        state_pool.stride(0),
-        make_state_lines(lines, slots, history_positions, rejected_tokens, page_size),
-        ragged(lines, cu_seqlens_q),
-        static_cast<int>(key_heads),
-        static_cast<int>(value_heads),
-        static_cast<int>(value_dim),
-        static_cast<float>(std::sqrt(static_cast<double>(key_dim))),
-        a.stride(0),
+    const kernel::delta_rule_inputs rule{
+        .dt_bias = dt_bias.const_data_ptr<float>(),
+        .neg_a = neg_a.const_data_ptr<float>(),
+        .requests = requests,
+        .state_offset = state_offset,
+        .key_heads = static_cast<int>(key_heads),
+        .value_heads = static_cast<int>(value_heads),
+        .value_dim = static_cast<int>(value_dim),
+        .key_dim_sqrt = static_cast<float>(std::sqrt(static_cast<double>(key_dim))),
+        .gate_row_stride = a.stride(0),
     };
-    const auto blocks = static_cast<int>(num_seqs * value_heads * (value_dim / columns));
+    const auto ctas = static_cast<int>(requests_count * value_heads * (value_dim / columns));
     int gate_threads = 1;
     while (gate_threads < std::min<int64_t>(1024, value_dim)) {
         gate_threads <<= 1;
     }
-    auto stream = at::cuda::getCurrentCUDAStream();
-    dispatch<
-        floating_dtypes,
-        supported_key_dims>("gated_delta_rule", {x.scalar_type(), key_dim}, [&](auto dtype, auto key_dim) {
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    dispatch<recurrent_dtypes, supported_key_dims>(op, {x.scalar_type(), key_dim}, [&](auto dtype, auto key_dim) {
         using scalar_type = typename decltype(dtype)::type;
         const scalar_type* x_data = x.const_data_ptr<scalar_type>();
         const scalar_type* a_data = a.const_data_ptr<scalar_type>();
         const scalar_type* b_data = b.const_data_ptr<scalar_type>();
         scalar_type* out_data = gated.mutable_data_ptr<scalar_type>();
         const kernel::output_gate<scalar_type> gate{
-            z.const_data_ptr<scalar_type>(),
-            z.stride(0),
-            norm_weight.const_data_ptr<scalar_type>(),
-            static_cast<float>(eps),
-            activation,
+            .z = z.const_data_ptr<scalar_type>(),
+            .z_row_stride = z.stride(0),
+            .weight = norm_weight.const_data_ptr<scalar_type>(),
+            .eps = static_cast<float>(eps),
+            .activation = activation,
         };
-        if (algorithm == recurrence_algorithm::step) {
-            launch_dependent(
-                kernel::delta_rule_step<scalar_type, key_dim>,
-                blocks,
-                step_threads,
-                0,
-                stream,
-                x_data,
-                a_data,
-                b_data,
-                params,
-                kept_state_counts.const_data_ptr<int32_t>(),
-                gate,
-                counters.mutable_data_ptr<int32_t>(),
-                out_data
-            );
-        } else {
-            const auto kernel = kernel::delta_rule_chunk<scalar_type, key_dim>;
-            constexpr size_t bytes = kernel::delta_rule_chunk_tile<key_dim>::bytes;
-            allow_shared_memory(kernel, bytes);
-            launch_dependent(kernel, blocks, chunk_threads, bytes, stream, x_data, a_data, b_data, params, out_data);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-            if (total > 0) {
-                launch_dependent(
-                    kernel::gate_outputs<scalar_type>,
-                    static_cast<int>(total * value_heads),
-                    gate_threads,
-                    gate_threads * sizeof(float),
-                    stream,
-                    out_data,
-                    gate,
-                    static_cast<int>(value_heads),
-                    static_cast<int>(value_dim)
-                );
+        launch_dependent(
+            kernel::delta_rule_step<scalar_type, key_dim>,
+            ctas,
+            step_threads,
+            0,
+            stream,
+            kernel::delta_rule_step_params<scalar_type>{
+                .x = x_data,
+                .a = a_data,
+                .b = b_data,
+                .rule = rule,
+                .gate = gate,
+                .head_counters = counters.mutable_data_ptr<int32_t>(),
+                .out = out_data,
             }
+        );
+        const auto chunk_kernel = kernel::delta_rule_chunk<scalar_type, key_dim>;
+        constexpr std::size_t chunk_smem = kernel::delta_rule_chunk_tile<key_dim>::bytes;
+        prepare_kernel(chunk_kernel, chunk_threads, chunk_smem);
+        launch_dependent(
+            chunk_kernel,
+            ctas,
+            chunk_threads,
+            chunk_smem,
+            stream,
+            kernel::delta_rule_chunk_params<scalar_type>{
+                .x = x_data,
+                .a = a_data,
+                .b = b_data,
+                .rule = rule,
+                .out = out_data,
+            }
+        );
+        if (tokens > 0) {
+            launch_dependent(
+                kernel::gate_outputs<scalar_type>,
+                static_cast<int>(tokens * value_heads),
+                gate_threads,
+                gate_threads * sizeof(float),
+                stream,
+                kernel::gate_outputs_params<scalar_type>{
+                    .out = out_data,
+                    .gate = gate,
+                    .requests = requests,
+                    .value_heads = static_cast<int>(value_heads),
+                    .value_dim = static_cast<int>(value_dim),
+                }
+            );
         }
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
     return gated;
 }
 
-}  // namespace
-
-at::Tensor causal_conv_step(
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const at::Tensor& conv_pool,
-    const at::Tensor& lines,
-    std::int64_t slots,
-    const at::Tensor& history_positions,
-    const at::Tensor& rejected_tokens,
-    std::int64_t page_size,
-    const at::Tensor& cu_seqlens_q,
-    std::int64_t dilation,
-    const std::optional<at::Tensor>& out
-) {
-    return causal_conv(
-        recurrence_algorithm::step,
-        x,
-        weight,
-        conv_pool,
-        lines,
-        slots,
-        history_positions,
-        rejected_tokens,
-        page_size,
-        cu_seqlens_q,
-        dilation,
-        out
-    );
-}
-
-at::Tensor causal_conv_chunked(
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const at::Tensor& conv_pool,
-    const at::Tensor& lines,
-    std::int64_t slots,
-    const at::Tensor& history_positions,
-    const at::Tensor& rejected_tokens,
-    std::int64_t page_size,
-    const at::Tensor& cu_seqlens_q,
-    std::int64_t dilation,
-    const std::optional<at::Tensor>& out
-) {
-    return causal_conv(
-        recurrence_algorithm::chunked,
-        x,
-        weight,
-        conv_pool,
-        lines,
-        slots,
-        history_positions,
-        rejected_tokens,
-        page_size,
-        cu_seqlens_q,
-        dilation,
-        out
-    );
-}
-
-// One per (sequence, value head) of a ops::cuda::gated_delta_rule_step call.
-int64_t gated_delta_rule_counters(int64_t num_seqs, int64_t value_heads) {
-    return num_seqs * value_heads;
-}
-
-at::Tensor gated_delta_rule_step(
-    const at::Tensor& x,
-    const at::Tensor& a,
-    const at::Tensor& b,
-    const at::Tensor& dt_bias,
-    const at::Tensor& neg_a,
-    const at::Tensor& state_pool,
-    const at::Tensor& lines,
-    std::int64_t slots,
-    const at::Tensor& history_positions,
-    const at::Tensor& rejected_tokens,
-    std::int64_t page_size,
-    const at::Tensor& cu_seqlens_q,
-    const at::Tensor& kept_state_counts,
-    int64_t key_heads,
-    const at::Tensor& z,
-    const at::Tensor& norm_weight,
-    double eps,
-    gate_activation activation,
-    const at::Tensor& counters,
-    const std::optional<at::Tensor>& out
-) {
-    return gated_delta_rule(
-        recurrence_algorithm::step,
-        x,
-        a,
-        b,
-        dt_bias,
-        neg_a,
-        state_pool,
-        lines,
-        slots,
-        history_positions,
-        rejected_tokens,
-        page_size,
-        cu_seqlens_q,
-        kept_state_counts,
-        key_heads,
-        z,
-        norm_weight,
-        eps,
-        activation,
-        counters,
-        out
-    );
-}
-
-at::Tensor gated_delta_rule_chunked(
-    const at::Tensor& x,
-    const at::Tensor& a,
-    const at::Tensor& b,
-    const at::Tensor& dt_bias,
-    const at::Tensor& neg_a,
-    const at::Tensor& state_pool,
-    const at::Tensor& lines,
-    std::int64_t slots,
-    const at::Tensor& history_positions,
-    const at::Tensor& rejected_tokens,
-    std::int64_t page_size,
-    const at::Tensor& cu_seqlens_q,
-    int64_t key_heads,
-    const at::Tensor& z,
-    const at::Tensor& norm_weight,
-    double eps,
-    gate_activation activation,
-    const at::Tensor& counters,
-    const std::optional<at::Tensor>& out
-) {
-    return gated_delta_rule(
-        recurrence_algorithm::chunked,
-        x,
-        a,
-        b,
-        dt_bias,
-        neg_a,
-        state_pool,
-        lines,
-        slots,
-        history_positions,
-        rejected_tokens,
-        page_size,
-        cu_seqlens_q,
-        at::Tensor(),
-        key_heads,
-        z,
-        norm_weight,
-        eps,
-        activation,
-        counters,
-        out
-    );
+std::int64_t gated_delta_rule_counters(std::int64_t max_running_requests, std::int64_t value_heads) {
+    return max_running_requests * value_heads;
 }
 
 }  // namespace pulsarlm::ops::cuda

@@ -10,11 +10,11 @@ namespace pulsarlm::ops::cuda::attention::kernel {
 
 /*!
  * @brief The input tokens of the requests of a call: the input tokens of request r are [offsets[r], offsets[r + 1]),
- * and the first of them is at RoPE position rope_positions[k × requests + r] in row k.
+ * and the first of them is at RoPE position rope_positions[r] in every row.
  */
 struct token_list {
     const std::int32_t* offsets;  // [requests + 1]
-    const std::int64_t* rope_positions;  // [rows, requests]
+    const std::int64_t* rope_positions;  // [requests]
     int requests;
 };
 
@@ -105,29 +105,28 @@ __device__ __forceinline__ int find_block(const std::int32_t* positions, int blo
 }
 
 /*!
- * @brief Sets block to the index in the sequence blocks of the block that holds the RoPE position of token in row
- * row, and index to the position minus the start of that block.
- * @pre token is below request_offsets[requests], and the blocks of its request in row row hold its position.
+ * @brief Sets block to the pointer of the block that contains token in the row whose request_block_offsets are
+ * block_offsets, and index to the index of the RoPE position of token in that block.
+ *
+ * Input token i of request r at the RoPE position P = rope_positions[r] + i lies in the block block_ptrs[
+ * block_offsets[r] + (rope_positions[r] % page_size + i) / page_size], at the index P % page_size.
+ * @pre token is below tokens.offsets[tokens.requests], and the input tokens of its request lie in consecutive blocks
+ * from block_offsets[r] on, one block per page.
  */
 __device__ __forceinline__ void find_token_block(
-    const std::int32_t* request_offsets,
-    const std::int64_t* request_rope_positions,
-    const std::int32_t* block_rope_positions,
-    const std::int32_t* sequence_offsets,
-    int requests,
-    int row,
+    const token_list& tokens,
+    const std::int32_t* block_offsets,
+    const std::int64_t* block_ptrs,
+    int page_size,
     int token,
-    int& block,
+    std::int64_t& block,
     int& index
 ) {
-    const int r = find_request(request_offsets, requests, token);
-    const std::int32_t* offsets = sequence_offsets + static_cast<std::int64_t>(row) * (requests + 1);
-    const std::int64_t position = request_rope_positions[static_cast<std::int64_t>(row) * requests + r] +
-        (token - request_offsets[r]);
-    const std::int32_t* positions = block_rope_positions + offsets[r];
-    const int block_in_request = find_block(positions, offsets[r + 1] - offsets[r], position);
-    block = offsets[r] + block_in_request;
-    index = static_cast<int>(position - positions[block_in_request]);
+    const int r = find_request(tokens.offsets, tokens.requests, token);
+    const std::int64_t first = tokens.rope_positions[r];
+    const int i = token - tokens.offsets[r];
+    block = block_ptrs[block_offsets[r] + (static_cast<int>(first % page_size) + i) / page_size];
+    index = static_cast<int>((first + i) % page_size);
 }
 
 /*!
@@ -174,7 +173,7 @@ find_request_blocks(const token_list& tokens, const block_list& blocks, int r, i
     request.segment_block = offsets[r] - offsets[0];
     request.first_token = tokens.offsets[r];
     request.tokens = tokens.offsets[r + 1] - request.first_token;
-    request.first_position = tokens.rope_positions[static_cast<std::int64_t>(request.row) * tokens.requests + r];
+    request.first_position = tokens.rope_positions[r];
     request.key_count = request.tokens > 0 && request.blocks > 0
         ? key_at<page_size>(request, request.first_position + request.tokens - 1) + 1
         : 0;

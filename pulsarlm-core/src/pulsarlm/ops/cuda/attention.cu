@@ -1874,11 +1874,14 @@ __global__ void __launch_bounds__(attn::cta_threads) combine_splits(const combin
 }
 
 /*!
- * @brief The inputs of one launch of write_key_groups, where row k of tokens and blocks belongs to index key row k.
+ * @brief The inputs of one launch of write_key_groups, where block_offsets are the request_block_offsets of the index
+ * key layout.
  */
 struct write_key_groups_params {
     token_list tokens;
-    block_list blocks;
+    const std::int32_t* block_offsets;  // [requests]
+    const std::int64_t* block_ptrs;  // [sequence blocks]
+    int page_size;
     int ratio;
     std::int64_t index_key_offset;
     std::int64_t key_group_offset;
@@ -1887,9 +1890,9 @@ struct write_key_groups_params {
 };
 
 /*!
- * @brief Each CTA takes the (input token, row) pairs blockIdx.x, blockIdx.x + gridDim.x, and so on, with one thread
- * per index dim, and writes the key group that the input token completes in the row, when the input token is at the
- * last position of a key group.
+ * @brief Each CTA takes the input tokens blockIdx.x, blockIdx.x + gridDim.x, and so on, with one thread per index dim,
+ * and writes the key group that the input token completes, when the input token is at the last position of a key
+ * group.
  */
 template <typename scalar_type> __global__ void write_key_groups(const write_key_groups_params p) {
     wait_for_prior_kernels();
@@ -1898,29 +1901,15 @@ template <typename scalar_type> __global__ void write_key_groups(const write_key
     __shared__ float total;
     const int dim = blockDim.x;
     const int d = threadIdx.x;
-    const int rows = p.blocks.rows;
-    const std::int64_t entries = static_cast<std::int64_t>(p.tokens.offsets[p.tokens.requests]) * rows;
-    for (std::int64_t entry = blockIdx.x; entry < entries; entry += gridDim.x) {
-        const int token = static_cast<int>(entry / rows);
-        const int row = static_cast<int>(entry % rows);
-        int block_index;
+    const int tokens = p.tokens.offsets[p.tokens.requests];
+    for (int token = blockIdx.x; token < tokens; token += gridDim.x) {
+        std::int64_t block;
         int index;
-        find_token_block(
-            p.tokens.offsets,
-            p.tokens.rope_positions,
-            p.blocks.rope_positions,
-            p.blocks.offsets,
-            p.tokens.requests,
-            row,
-            token,
-            block_index,
-            index
-        );
+        find_token_block(p.tokens, p.block_offsets, p.block_ptrs, p.page_size, token, block, index);
         if ((index + 1) % p.ratio != 0) {
             continue;
         }
         const int group = index / p.ratio;
-        const std::int64_t block = p.blocks.block_ptrs[block_index];
         const auto keys = reinterpret_cast<const scalar_type*>(block + p.index_key_offset) +
             static_cast<std::int64_t>(group) * p.ratio * dim;
         float sum = 0.0f;
@@ -2008,8 +1997,7 @@ template <typename scalar_type, int row_elems> struct score_tiles {
 };
 
 /*!
- * @brief The inputs of one launch of score_key_groups, where row k of tokens and blocks belongs to index key row
- * k.
+ * @brief The inputs of one launch of score_key_groups, where the single row of blocks is the index key row.
  */
 template <typename scalar_type> struct score_key_groups_params {
     token_list tokens;
@@ -2024,13 +2012,13 @@ template <typename scalar_type> struct score_key_groups_params {
     int end_token;
     int max_groups;
     int slices;
-    float* scores;  // [end_token - first_token, blocks.rows, max_groups]
+    float* scores;  // [end_token - first_token, max_groups]
 };
 
 /*!
- * @brief One CTA per (query tile of the input tokens [first_token, end_token), index key row, slice of
- * score_groups_per_slice key groups): the scores of the complete key groups of the slice for each input token of the
- * tile, into scores[((input token - first_token) × rows + row) × max_groups + key group].
+ * @brief One CTA per (query tile of the input tokens [first_token, end_token), slice of score_groups_per_slice key
+ * groups): the scores of the complete key groups of the index key row in the slice for each input token of the tile,
+ * into scores[(input token - first_token) × max_groups + key group].
  *
  * A query tile holds score_rows / index_heads input tokens of one request, and row m of the tile is index head
  * m % index_heads of input token m / index_heads of the tile.
@@ -2047,8 +2035,7 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(const score
     const auto tiles = tiles_type::carve(shared_memory);
     const int tid = threadIdx.x;
     const int slice = blockIdx.x % p.slices;
-    const int k = blockIdx.x / p.slices % p.blocks.rows;
-    const int tile = blockIdx.x / p.slices / p.blocks.rows;
+    const int tile = blockIdx.x / p.slices;
     const int tokens_per_tile = score_rows / p.index_heads;
     int r;
     int tile_in_request;
@@ -2064,7 +2051,7 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(const score
         )) {
         return;
     }
-    const request_blocks request = find_request_blocks<page_size>(p.tokens, p.blocks, r, k);
+    const request_blocks request = find_request_blocks<page_size>(p.tokens, p.blocks, r, 0);
     const int tile_first = max(request.first_token, p.first_token) + tile_in_request * tokens_per_tile;
     const int tile_tokens = min(tokens_per_tile, min(request.first_token + request.tokens, p.end_token) - tile_first);
     const std::int64_t tile_position = request.first_position + (tile_first - request.first_token);
@@ -2124,8 +2111,7 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(const score
         );
         attn::cp_async_commit();
     };
-    float* tile_scores_out = p.scores +
-        (static_cast<std::int64_t>(tile_first - p.first_token) * p.blocks.rows + k) * p.max_groups;
+    float* tile_scores_out = p.scores + static_cast<std::int64_t>(tile_first - p.first_token) * p.max_groups;
     stage(first_group);
     for (int tile_group = first_group; tile_group < end_group; tile_group += key_tile) {
         attn::cp_async_wait<0>();
@@ -2178,8 +2164,7 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(const score
             for (int h = 0; h < p.index_heads; ++h) {
                 score += fmaxf(head_scores[h * key_tile], 0.0f);
             }
-            tile_scores_out[static_cast<std::int64_t>(token) * p.blocks.rows * p.max_groups + group] = p.index_scale *
-                score;
+            tile_scores_out[static_cast<std::int64_t>(token) * p.max_groups + group] = p.index_scale * score;
         }
     }
 }
@@ -2229,52 +2214,125 @@ __device__ int block_exclusive_sum(int value, int* sums) {
 }
 
 /*!
- * @brief The inputs of one launch of select_key_groups, where row k of tokens and blocks belongs to index key row
- * k.
+ * @brief The inputs of one launch of select_key_groups, where the single row of index_blocks is the index key row and
+ * row k of kv_blocks belongs to KV head k.
  */
 struct select_key_groups_params {
     token_list tokens;
-    block_list blocks;
-    const float* scores;  // [chunk tokens, blocks.rows, max_groups]
+    block_list index_blocks;
+    block_list kv_blocks;
+    const float* scores;  // [chunk tokens, max_groups]
     int first_token;
     int max_groups;
     int ratio;
     int top;
     int words;
-    std::int32_t* groups;  // [input tokens, blocks.rows, top + 1]
-    std::int32_t* counts;  // [input tokens, blocks.rows]
+    int block_words;
+    std::int32_t* groups;  // [input tokens, kv_blocks.rows, top + 1]
+    std::int32_t* counts;  // [input tokens, kv_blocks.rows]
 };
 
 /*!
- * @brief One CTA per (input token of the chunk, index key row): selects the top key groups by score, the lower key
- * group first among equal scores, and the key group that contains the position of the input token, and writes them
- * in ascending order into the selection of the input token.
+ * @brief Sets bit b of kept for each block b below blocks of index_request whose first RoPE position is the first RoPE
+ * position of a block of kv_request, and sets kept_before[w] to the number of set bits in the words of kept before word
+ * w. Every thread of the CTA calls it.
+ * @pre kv_request has at least one block, and kept and kept_before hold (blocks + 31) / 32 words.
+ */
+__device__ void mark_kept_blocks(
+    const request_blocks& index_request,
+    const request_blocks& kv_request,
+    int blocks,
+    std::uint32_t* kept,
+    int* kept_before,
+    int* warp_sums
+) {
+    const int used_words = (blocks + 31) / 32;
+    for (int w = threadIdx.x; w < used_words; w += select_threads) {
+        kept[w] = 0;
+    }
+    __syncthreads();
+    for (int b = threadIdx.x; b < blocks; b += select_threads) {
+        const std::int32_t position = index_request.positions[b];
+        const int kv_block = find_block(kv_request.positions, kv_request.blocks, position);
+        if (kv_request.positions[kv_block] == position) {
+            atomicOr(&kept[b / 32], 1u << (b % 32));
+        }
+    }
+    __syncthreads();
+    const int chunk = (used_words + select_threads - 1) / select_threads;
+    const int first = threadIdx.x * chunk;
+    const int end = min(first + chunk, used_words);
+    int count = 0;
+    for (int w = first; w < end; ++w) {
+        count += __popc(kept[w]);
+    }
+    int before = block_exclusive_sum(count, warp_sums);
+    for (int w = first; w < end; ++w) {
+        kept_before[w] = before;
+        before += __popc(kept[w]);
+    }
+    __syncthreads();
+}
+
+/*!
+ * @return Whether the block of key group group of the index key row has its bit set in kept.
+ */
+__device__ __forceinline__ bool in_kept_block(const std::uint32_t* kept, int group, int groups_per_block) {
+    const int block = group / groups_per_block;
+    return (kept[block / 32] >> (block % 32)) & 1u;
+}
+
+/*!
+ * @return The index among the key groups of the kv row of key group group of the index key row, whose block is kept,
+ * where the kv row lists the kept blocks in their order.
+ */
+__device__ __forceinline__ int
+kv_group(const std::uint32_t* kept, const int* kept_before, int group, int groups_per_block) {
+    const int block = group / groups_per_block;
+    const int word = block / 32;
+    const int kv_block = kept_before[word] + __popc(kept[word] & ((1u << (block % 32)) - 1u));
+    return kv_block * groups_per_block + group % groups_per_block;
+}
+
+/*!
+ * @brief One CTA per (input token of the chunk, KV head): selects the top key groups by score among the complete key
+ * groups of the blocks of the index key row whose pages the row of the KV head also lists, the lower key group first
+ * among equal scores, and the key group that contains the position of the input token, and writes them in ascending
+ * order into the selection of the input token, as indices among the key groups of the row of the KV head.
  *
  * The top-th largest score comes from four radix passes of 8 bits over the scores. Shared memory: the selection as a
- * bitmask of words words.
+ * bitmask over the key groups of the index key row of words words, and the kept blocks of the index key row as a
+ * bitmask of block_words words with the set bits before each word.
  */
 template <int page_size>
 __global__ void __launch_bounds__(select_threads) select_key_groups(const select_key_groups_params p) {
     wait_for_prior_kernels();
     allow_next_kernel();
-    extern __shared__ std::uint32_t bits[];
+    extern __shared__ std::uint32_t shared_words[];
+    std::uint32_t* bits = shared_words;
+    std::uint32_t* kept = bits + p.words;
+    int* kept_before = reinterpret_cast<int*>(kept + p.block_words);
     __shared__ std::uint32_t histogram[256];
     __shared__ std::uint32_t prefix;
     __shared__ int remaining;
     __shared__ int warp_sums[select_threads / 32];
     const int tid = threadIdx.x;
-    const int local = blockIdx.x / p.blocks.rows;
-    const int k = blockIdx.x % p.blocks.rows;
+    const int local = blockIdx.x / p.kv_blocks.rows;
+    const int k = blockIdx.x % p.kv_blocks.rows;
     const int token = p.first_token + local;
     if (token >= p.tokens.offsets[p.tokens.requests]) {
         return;
     }
     const int r = find_request(p.tokens.offsets, p.tokens.requests, token);
-    const request_blocks request = find_request_blocks<page_size>(p.tokens, p.blocks, r, k);
+    const request_blocks request = find_request_blocks<page_size>(p.tokens, p.index_blocks, r, 0);
+    const request_blocks kv_request = find_request_blocks<page_size>(p.tokens, p.kv_blocks, r, k);
     const std::int64_t position = request.first_position + (token - request.first_token);
     const int last_key = key_at<page_size>(request, position);
     const int complete = (last_key + 1) / p.ratio;
-    const float* row_scores = p.scores + (static_cast<std::int64_t>(local) * p.blocks.rows + k) * p.max_groups;
+    const int groups_per_block = page_size / p.ratio;
+    mark_kept_blocks(request, kv_request, last_key / page_size + 1, kept, kept_before, warp_sums);
+    auto candidate = [&](int group) { return in_kept_block(kept, group, groups_per_block); };
+    const float* row_scores = p.scores + static_cast<std::int64_t>(local) * p.max_groups;
     for (int w = tid; w < p.words; w += select_threads) {
         bits[w] = 0;
     }
@@ -2291,7 +2349,7 @@ __global__ void __launch_bounds__(select_threads) select_key_groups(const select
         const std::uint32_t high_mask = shift == 24 ? 0u : ~0u << (shift + 8);
         for (int group = tid; group < complete; group += select_threads) {
             const std::uint32_t key = score_key(row_scores[group]);
-            if ((key & high_mask) == prefix) {
+            if (candidate(group) && (key & high_mask) == prefix) {
                 atomicAdd(&histogram[(key >> shift) & 255u], 1u);
             }
         }
@@ -2312,10 +2370,13 @@ __global__ void __launch_bounds__(select_threads) select_key_groups(const select
     const int end = min(first + chunk, complete);
     int ties = 0;
     for (int group = first; group < end; ++group) {
-        ties += score_key(row_scores[group]) == threshold;
+        ties += candidate(group) && score_key(row_scores[group]) == threshold;
     }
     int tie_rank = block_exclusive_sum(ties, warp_sums);
     for (int group = first; group < end; ++group) {
+        if (!candidate(group)) {
+            continue;
+        }
         const std::uint32_t key = score_key(row_scores[group]);
         bool chosen = key > threshold;
         if (key == threshold) {
@@ -2329,6 +2390,7 @@ __global__ void __launch_bounds__(select_threads) select_key_groups(const select
     __syncthreads();
     if (tid == 0) {
         const int containing = last_key / p.ratio;
+        assert(candidate(containing));
         bits[containing / 32] |= 1u << (containing % 32);
     }
     __syncthreads();
@@ -2340,13 +2402,13 @@ __global__ void __launch_bounds__(select_threads) select_key_groups(const select
         selected += __popc(bits[w]);
     }
     int at = block_exclusive_sum(selected, warp_sums);
-    const std::int64_t list = static_cast<std::int64_t>(token) * p.blocks.rows + k;
+    const std::int64_t list = static_cast<std::int64_t>(token) * p.kv_blocks.rows + k;
     std::int32_t* list_groups = p.groups + list * (p.top + 1);
     for (int w = first_word; w < end_word; ++w) {
         std::uint32_t word = bits[w];
         while (word != 0) {
             const int bit = __ffs(word) - 1;
-            list_groups[at++] = w * 32 + bit;
+            list_groups[at++] = kv_group(kept, kept_before, w * 32 + bit, groups_per_block);
             word &= word - 1;
         }
     }
@@ -2368,8 +2430,7 @@ bool contiguous_of(const at::Tensor& t, at::ScalarType dtype, std::int64_t dims)
 }
 
 /*!
- * @brief Checks the request and block tensors of op, with the rows of sequence_offsets and request_rope_positions given
- * as 2-D tensors.
+ * @brief Checks the request and block tensors of op, with the rows of sequence_offsets given as a 2-D tensor.
  */
 void check_request_blocks(
     const char* op,
@@ -2402,10 +2463,9 @@ void check_request_blocks(
         ": sequence_offsets must be contiguous int32 [rows, max_running_requests + 1]"
     );
     TORCH_CHECK(
-        contiguous_of(request_rope_positions, at::kLong, 2) && request_rope_positions.size(0) == rows &&
-            request_rope_positions.size(1) == requests,
+        contiguous_of(request_rope_positions, at::kLong, 1) && request_rope_positions.size(0) == requests,
         op,
-        ": request_rope_positions must be contiguous int64 [rows, max_running_requests]"
+        ": request_rope_positions must be contiguous int64 [max_running_requests]"
     );
     TORCH_CHECK(
         contiguous_of(sequence_block_ptrs, at::kLong, 1) && contiguous_of(sequence_rope_positions, at::kInt, 1) &&
@@ -2441,8 +2501,7 @@ void check_queries(const char* op, const at::Tensor& q, std::int64_t n_kv_heads)
 }
 
 /*!
- * @brief Checks the inputs that every attention op shares, with the rows of sequence_offsets and
- * request_rope_positions given as 2-D tensors.
+ * @brief Checks the inputs that every attention op shares, with the rows of sequence_offsets given as a 2-D tensor.
  */
 void check_attention_inputs(
     const char* op,
@@ -2571,10 +2630,10 @@ void check_index_inputs(
         " heads"
     );
     TORCH_CHECK(
-        index_sequence_offsets.sizes() == sequence_offsets.sizes() &&
-            contiguous_of(index_sequence_offsets, at::kInt, 2),
+        contiguous_of(index_sequence_offsets, at::kInt, 1) &&
+            index_sequence_offsets.size(0) == sequence_offsets.size(1),
         op,
-        ": index_sequence_offsets must be contiguous int32 shaped as sequence_offsets"
+        ": index_sequence_offsets must be contiguous int32 [max_running_requests + 1]"
     );
     TORCH_CHECK(ratio >= 1 && page_size % ratio == 0, op, ": ratio must divide page_size");
     TORCH_CHECK(top_key_groups >= 0 && top_key_groups < int32_max, op, ": top_key_groups must not be negative");
@@ -2685,7 +2744,8 @@ void launch_attention(
 }
 
 /*!
- * @brief Queues the selection of the key groups of every input token in each row of index_sequence_offsets.
+ * @brief Queues the scores of the key groups of the index key row for every input token, and the selection of the key
+ * groups of every input token for each row of sequence_offsets.
  * @pre The inputs passed check_attention_inputs and check_index_inputs, and the batch has at least one request and one
  * input token.
  * @return The selected key groups, int32 [input tokens, rows, top_key_groups + 1], and their counts, int32
@@ -2698,6 +2758,7 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
     const at::Tensor& request_rope_positions,
     const at::Tensor& sequence_block_ptrs,
     const at::Tensor& sequence_rope_positions,
+    const at::Tensor& sequence_offsets,
     const at::Tensor& index_sequence_offsets,
     std::int64_t page_size,
     std::int64_t key_group_offset,
@@ -2712,11 +2773,13 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
     const std::int64_t index_heads = index_queries.size(1);
     const std::int64_t dim = index_queries.size(2);
     const std::int64_t requests = request_offsets.size(0) - 1;
-    const std::int64_t rows = index_sequence_offsets.size(0);
+    const std::int64_t rows = sequence_offsets.size(0);
     const std::int64_t max_groups = max_context_window / ratio + 1;
     const std::int64_t words = max_groups / 32 + 1;
+    const std::int64_t block_words = (max_context_window / page_size + 1) / 32 + 1;
+    const std::size_t select_smem = static_cast<std::size_t>(words + 2 * block_words) * sizeof(std::uint32_t);
     TORCH_CHECK(
-        fits_shared_memory(static_cast<std::size_t>(words) * sizeof(std::uint32_t)),
+        fits_shared_memory(select_smem),
         op,
         ": the selection bitmask of max_context_window / ratio key groups must fit in shared memory"
     );
@@ -2724,8 +2787,8 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
     at::Tensor groups = at::empty({tokens, rows, top_key_groups + 1}, int_options);
     at::Tensor counts = at::empty({tokens, rows}, int_options);
     constexpr std::int64_t score_budget = std::int64_t{1} << 26;
-    const std::int64_t chunk_tokens = std::clamp<std::int64_t>(score_budget / (rows * max_groups), 1, tokens);
-    at::Tensor scores = at::empty({chunk_tokens, rows, max_groups}, index_queries.options().dtype(at::kFloat));
+    const std::int64_t chunk_tokens = std::clamp<std::int64_t>(score_budget / max_groups, 1, tokens);
+    at::Tensor scores = at::empty({chunk_tokens, max_groups}, index_queries.options().dtype(at::kFloat));
     const at::Tensor index_turns = rope_turns_per_position(
         rope_parameters{index_theta, index_partial_rotary_factor, std::nullopt},
         dim,
@@ -2745,16 +2808,15 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
             TORCH_CHECK(fits_shared_memory(score_smem), op, ": the score tiles exceed the shared memory of the device");
             prepare_kernel(score_kernel, kernel::score_warps * 32, score_smem);
             const auto select_kernel = kernel::select_key_groups<page_size>;
-            const std::size_t select_smem = static_cast<std::size_t>(words) * sizeof(std::uint32_t);
             prepare_kernel(select_kernel, kernel::select_threads, select_smem);
             for (std::int64_t first = 0; first < tokens; first += chunk_tokens) {
                 const std::int64_t chunk = std::min(chunk_tokens, tokens - first);
                 const std::int64_t score_tiles = chunk / tokens_per_tile + requests;
                 TORCH_CHECK(chunk * rows <= int32_max, op, ": the selection grid must fit a 32-bit index");
-                TORCH_CHECK(score_tiles * rows * slices <= int32_max, op, ": the score grid must fit a 32-bit index");
+                TORCH_CHECK(score_tiles * slices <= int32_max, op, ": the score grid must fit a 32-bit index");
                 launch_dependent(
                     score_kernel,
-                    static_cast<int>(score_tiles * rows * slices),
+                    static_cast<int>(score_tiles * slices),
                     kernel::score_warps * 32,
                     score_smem,
                     stream,
@@ -2770,7 +2832,7 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
                                 .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
                                 .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
                                 .offsets = index_sequence_offsets.data_ptr<std::int32_t>(),
-                                .rows = static_cast<int>(rows),
+                                .rows = 1,
                             },
                         .index_queries = index_queries.data_ptr<scalar_type>(),
                         .index_heads = static_cast<int>(index_heads),
@@ -2798,11 +2860,18 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
                                 .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
                                 .requests = static_cast<int>(requests),
                             },
-                        .blocks =
+                        .index_blocks =
                             {
                                 .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
                                 .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
                                 .offsets = index_sequence_offsets.data_ptr<std::int32_t>(),
+                                .rows = 1,
+                            },
+                        .kv_blocks =
+                            {
+                                .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
+                                .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
+                                .offsets = sequence_offsets.data_ptr<std::int32_t>(),
                                 .rows = static_cast<int>(rows),
                             },
                         .scores = scores.data_ptr<float>(),
@@ -2811,6 +2880,7 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
                         .ratio = static_cast<int>(ratio),
                         .top = static_cast<int>(top_key_groups),
                         .words = static_cast<int>(words),
+                        .block_words = static_cast<int>(block_words),
                         .groups = groups.data_ptr<std::int32_t>(),
                         .counts = counts.data_ptr<std::int32_t>(),
                     }
@@ -3091,17 +3161,13 @@ swa(const at::Tensor& q,
     double scale,
     std::int64_t window) {
     TORCH_CHECK(window >= 1 && window <= int32_max, "swa: window must be at least 1 and fit a 32-bit index");
-    TORCH_CHECK(
-        request_rope_positions.dim() == 1 && sequence_offsets.dim() == 1,
-        "swa: request_rope_positions and sequence_offsets must be the 1-D rows of the layout"
-    );
-    const at::Tensor request_rope_rows = request_rope_positions.unsqueeze(0);
+    TORCH_CHECK(sequence_offsets.dim() == 1, "swa: sequence_offsets must be the 1-D row of the layout");
     const at::Tensor sequence_offset_rows = sequence_offsets.unsqueeze(0);
     check_attention_inputs(
         "swa",
         q,
         request_offsets,
-        request_rope_rows,
+        request_rope_positions,
         sequence_block_ptrs,
         sequence_rope_positions,
         sequence_offset_rows,
@@ -3152,7 +3218,7 @@ swa(const at::Tensor& q,
                     .tokens =
                         {
                             .offsets = request_offsets.data_ptr<std::int32_t>(),
-                            .rope_positions = request_rope_rows.data_ptr<std::int64_t>(),
+                            .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
                             .requests = static_cast<int>(requests),
                         },
                     .blocks =
@@ -3185,9 +3251,8 @@ swa(const at::Tensor& q,
 void write_key_groups(
     const at::Tensor& request_offsets,
     const at::Tensor& request_rope_positions,
+    const at::Tensor& request_block_offsets,
     const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_rope_positions,
-    const at::Tensor& sequence_offsets,
     std::int64_t page_size,
     std::int64_t ratio,
     std::int64_t index_key_offset,
@@ -3197,16 +3262,38 @@ void write_key_groups(
     at::ScalarType dtype
 ) {
     const char* op = "write_key_groups";
-    check_request_blocks(
+    TORCH_CHECK(
+        on_cuda(request_offsets) && on_cuda(request_rope_positions) && on_cuda(request_block_offsets) &&
+            on_cuda(sequence_block_ptrs) && on_cuda(norm_weight),
         op,
-        request_offsets,
-        request_rope_positions,
-        sequence_block_ptrs,
-        sequence_rope_positions,
-        sequence_offsets
+        ": all tensors must be CUDA tensors"
     );
-    TORCH_CHECK(on_cuda(norm_weight), op, ": all tensors must be CUDA tensors");
-    check_on_current_device(op, {norm_weight});
+    check_on_current_device(
+        op,
+        {request_offsets, request_rope_positions, request_block_offsets, sequence_block_ptrs, norm_weight}
+    );
+    TORCH_CHECK(
+        contiguous_of(request_offsets, at::kInt, 1) && request_offsets.size(0) >= 1 &&
+            request_offsets.size(0) - 1 <= int32_max,
+        op,
+        ": request_offsets must be contiguous int32 [max_running_requests + 1]"
+    );
+    const std::int64_t requests = request_offsets.size(0) - 1;
+    TORCH_CHECK(
+        contiguous_of(request_rope_positions, at::kLong, 1) && request_rope_positions.size(0) == requests,
+        op,
+        ": request_rope_positions must be contiguous int64 [max_running_requests]"
+    );
+    TORCH_CHECK(
+        contiguous_of(request_block_offsets, at::kInt, 1) && request_block_offsets.size(0) == requests,
+        op,
+        ": request_block_offsets must be contiguous int32 [max_running_requests]"
+    );
+    TORCH_CHECK(
+        contiguous_of(sequence_block_ptrs, at::kLong, 1),
+        op,
+        ": sequence_block_ptrs must be contiguous int64 [sequence blocks]"
+    );
     TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16, op, ": dtype must be float16 or bfloat16");
     const std::int64_t dim = norm_weight.dim() == 1 ? norm_weight.size(0) : 0;
     TORCH_CHECK(
@@ -3214,9 +3301,12 @@ void write_key_groups(
         op,
         ": norm_weight must be contiguous fp32 [index_head_dim], a power of two up to 1024"
     );
-    TORCH_CHECK(ratio >= 1 && page_size % ratio == 0, op, ": ratio must divide page_size");
+    TORCH_CHECK(
+        ratio >= 1 && page_size % ratio == 0 && page_size <= int32_max,
+        op,
+        ": ratio must divide page_size, and page_size must fit 32 bits"
+    );
     TORCH_CHECK(index_key_offset >= 0 && key_group_offset >= 0, op, ": the offsets must not be negative");
-    const std::int64_t requests = request_offsets.size(0) - 1;
     if (requests == 0) {
         return;
     }
@@ -3235,13 +3325,9 @@ void write_key_groups(
                         .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
                         .requests = static_cast<int>(requests),
                     },
-                .blocks =
-                    {
-                        .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
-                        .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
-                        .offsets = sequence_offsets.data_ptr<std::int32_t>(),
-                        .rows = static_cast<int>(sequence_offsets.size(0)),
-                    },
+                .block_offsets = request_block_offsets.data_ptr<std::int32_t>(),
+                .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
+                .page_size = static_cast<int>(page_size),
                 .ratio = static_cast<int>(ratio),
                 .index_key_offset = index_key_offset,
                 .key_group_offset = key_group_offset,
@@ -3340,6 +3426,7 @@ qsa(const at::Tensor& q,
         request_rope_positions,
         sequence_block_ptrs,
         sequence_rope_positions,
+        sequence_offsets,
         index_sequence_offsets,
         page_size,
         key_group_offset,
@@ -3499,6 +3586,7 @@ at::Tensor draft_qsa(
         request_rope_positions,
         sequence_block_ptrs,
         sequence_rope_positions,
+        sequence_offsets,
         index_sequence_offsets,
         page_size,
         key_group_offset,

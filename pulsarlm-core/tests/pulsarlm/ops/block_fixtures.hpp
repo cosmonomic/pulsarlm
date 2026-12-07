@@ -2,8 +2,10 @@
 
 #include <ATen/ATen.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -85,14 +87,6 @@ inline at::Tensor int32_device(const std::vector<std::int64_t>& values) {
     return at::tensor(values, at::dtype(at::kLong)).to(at::kInt).to(device);
 }
 
-inline at::Tensor int64_device_rows(const std::vector<std::vector<std::int64_t>>& rows) {
-    std::vector<at::Tensor> row_tensors;
-    for (const auto& row : rows) {
-        row_tensors.push_back(at::tensor(row, at::dtype(at::kLong)));
-    }
-    return at::stack(row_tensors).to(device);
-}
-
 inline sequence_tensors make_sequence_tensors(
     const block_memory& memory,
     const block_lists& lists,
@@ -134,6 +128,48 @@ inline sequence_tensors make_sequence_tensors(
         at::stack(offset_rows).to(at::kInt).to(device),
         offsets,
     };
+}
+
+/*!
+ * @brief The request_block_offsets of count rows of lists from first_row on, int32 [count, max_running_requests].
+ *
+ * The entry of a row and a request with input tokens is the index in the sequence blocks of the block of the row that
+ * starts at the page of the first RoPE position of the request. The entry of a request without input tokens is 0.
+ * @throws std::logic_error When a request with input tokens has no block at that page in a row.
+ */
+inline at::Tensor make_request_block_offsets(
+    const sequence_tensors& sequence,
+    const block_lists& lists,
+    std::size_t first_row,
+    std::size_t count,
+    const std::vector<std::int64_t>& token_counts,
+    const std::vector<std::int64_t>& rope_positions,
+    std::int64_t page_size
+) {
+    const std::size_t max_running_requests = sequence.host_offsets.front().size() - 1;
+    std::vector<std::int64_t> offsets;
+    for (std::size_t row = first_row; row < first_row + count; row++) {
+        for (std::size_t request = 0; request < max_running_requests; request++) {
+            const bool has_tokens = request < token_counts.size() && token_counts[request] > 0;
+            if (!has_tokens) {
+                offsets.push_back(0);
+                continue;
+            }
+            const std::int64_t page_start = rope_positions[request] - rope_positions[request] % page_size;
+            const std::vector<block_place>& blocks = lists[row][request];
+            const auto found = std::find_if(blocks.begin(), blocks.end(), [&](const block_place& place) {
+                return place.second == page_start;
+            });
+            if (found == blocks.end()) {
+                throw std::logic_error("a request with input tokens has no block at the page of its first token");
+            }
+            offsets.push_back(sequence.host_offsets[1 + row][request] + (found - blocks.begin()));
+        }
+    }
+    return at::tensor(offsets, at::dtype(at::kLong))
+        .to(at::kInt)
+        .view({static_cast<std::int64_t>(count), static_cast<std::int64_t>(max_running_requests)})
+        .to(device);
 }
 
 /*!

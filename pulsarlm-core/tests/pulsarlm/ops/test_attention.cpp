@@ -30,11 +30,13 @@ constexpr std::int64_t lead_blocks = 3;
 /*!
  * @brief How a qsa test fills the index queries and the key groups.
  *
- * integer_scores gives each key group a small integer score with ties, without rotation. zero_queries gives every key
- * group the score 0. aligned_phases rotates the first frequency pair so that the score of a key group is its amplitude
- * only when the op rotates the index query to P and the key group to its first position, for one KV head.
+ * integer_scores gives each key group a small integer score with ties, without rotation. missing_page_peaks gives the
+ * same scores plus 40 to the key groups of the pages that a kv row lacks, so that those key groups would take the top
+ * places of a KV head that scored them. zero_queries gives every key group the score 0. aligned_phases rotates the
+ * first frequency pair so that the score of a key group is its amplitude only when the op rotates the index query to P
+ * and the key group to its first position.
  */
-enum class index_fill_type { integer_scores, zero_queries, aligned_phases };
+enum class index_fill_type { integer_scores, missing_page_peaks, zero_queries, aligned_phases };
 
 struct index_case {
     std::int64_t ratio;
@@ -50,7 +52,8 @@ struct index_case {
 
 /*!
  * @brief The inputs of one attention batch on blocks, for gqa, draft_gqa and qsa (one row per KV head and one KV head
- * per block), and for swa (one row and every KV head in each block).
+ * per block), and for swa (one row and every KV head in each block). Every block starts at a multiple of page_size, and
+ * a row lacks the pages that it does not list.
  */
 struct attention_case {
     at::ScalarType dtype;
@@ -62,7 +65,7 @@ struct attention_case {
     std::int64_t draft_slots;
     std::vector<std::int64_t> token_counts;
     std::int64_t padding_tokens;
-    std::vector<std::vector<std::int64_t>> rope_positions;  // [rows][max_running_requests]
+    std::vector<std::int64_t> rope_positions;  // [max_running_requests]
     std::vector<std::vector<std::vector<std::int64_t>>> block_starts;  // [rows][requests][blocks]
     std::vector<std::size_t> weightless_requests;
     bool k_norm;
@@ -116,9 +119,9 @@ struct request_spec {
 };
 
 /*!
- * @brief A case with rows block lists of page_size blocks per request. In row k, the RoPE positions of a request whose
- * history reaches past its first block skip 5 × k positions after the first block, so the rows differ in their RoPE
- * positions and have gaps. Each list ends with one block past the end of its request.
+ * @brief A case with rows block lists of page_size blocks per request. Row k lacks each page p before the page of the
+ * first input token of a request with (p + k) % 3 == 1, so the rows lack different pages. Each list ends with one block
+ * past the end of its request.
  */
 attention_case generated_case(
     at::ScalarType dtype,
@@ -143,10 +146,7 @@ attention_case generated_case(
         draft_slots,
         {},
         padding_tokens,
-        std::vector<std::vector<std::int64_t>>(
-            static_cast<std::size_t>(rows),
-            std::vector<std::int64_t>(max_running_requests, 0)
-        ),
+        std::vector<std::int64_t>(max_running_requests, 0),
         std::vector<std::vector<std::vector<std::int64_t>>>(static_cast<std::size_t>(rows)),
         {},
         false,
@@ -157,24 +157,22 @@ attention_case generated_case(
         window,
         std::nullopt,
     };
-    for (const request_spec& request : requests) {
-        c.token_counts.push_back(request.tokens);
+    for (std::size_t r = 0; r < requests.size(); r++) {
+        c.token_counts.push_back(requests[r].tokens);
+        c.rope_positions[r] = requests[r].tokens > 0 ? requests[r].history : 0;
     }
     for (std::int64_t row = 0; row < rows; row++) {
-        const std::int64_t gap = 5 * row;
         for (std::size_t r = 0; r < requests.size(); r++) {
             std::vector<std::int64_t> starts{0};
             if (requests[r].tokens > 0) {
-                const std::int64_t skipped = requests[r].history >= page_size ? gap : 0;
-                const std::int64_t first = requests[r].history + skipped;
-                const std::int64_t last = first + requests[r].tokens - 1;
-                c.rope_positions[row][r] = first;
-                std::int64_t start = page_size + skipped;
-                while (start <= last) {
-                    starts.push_back(start);
-                    start += page_size;
+                const std::int64_t first_page = requests[r].history / page_size;
+                const std::int64_t last_page = (requests[r].history + requests[r].tokens - 1) / page_size;
+                starts.clear();
+                for (std::int64_t page = 0; page <= last_page + 1; page++) {
+                    if (page >= first_page || (page + row) % 3 != 1) {
+                        starts.push_back(page * page_size);
+                    }
                 }
-                starts.push_back(start);
             }
             c.block_starts[row].push_back(starts);
         }
@@ -216,9 +214,42 @@ readable_slots(const attention_case& c, std::int64_t start, std::int64_t count, 
 }
 
 /*!
+ * @brief The block starts of the index key row of c, [1][requests][blocks]: for each request, the pages that some kv
+ * row lists, in ascending order.
+ */
+std::vector<std::vector<std::vector<std::int64_t>>> index_block_starts(const attention_case& c) {
+    std::vector<std::vector<std::int64_t>> requests;
+    for (const auto& row : c.block_starts) {
+        requests.resize(std::max(requests.size(), row.size()));
+        for (std::size_t request = 0; request < row.size(); request++) {
+            requests[request].insert(requests[request].end(), row[request].begin(), row[request].end());
+        }
+    }
+    for (std::vector<std::int64_t>& starts : requests) {
+        std::sort(starts.begin(), starts.end());
+        starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+    }
+    return {requests};
+}
+
+/*!
+ * @return Whether some kv row of c lacks the page at start of request.
+ */
+bool lacking_row(const attention_case& c, std::size_t request, std::int64_t start) {
+    for (const auto& row : c.block_starts) {
+        const std::vector<std::int64_t> empty;
+        const std::vector<std::int64_t>& starts = request < row.size() ? row[request] : empty;
+        if (std::find(starts.begin(), starts.end(), start) == starts.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*!
  * @brief Block memory, sequence tensors, queries and mass weights of an attention_case, filled with random keys and
- * values. Every key and value that no input token reads has the value unread_value. With an index_case, the rows after
- * the kv rows are the index key rows, one per KV head, with the block starts of the kv row of that KV head.
+ * values. Every key and value that no input token reads has the value unread_value. With an index_case, the row after
+ * the kv rows is the index key row, which lists a block for every page that a kv row lists.
  */
 class attention_batch {
   public:
@@ -228,7 +259,8 @@ class attention_batch {
       index_layout(make_index_layout(c)),
       memory(
           static_cast<std::int64_t>(this->kv_layout[3]) * (block_count(c.block_starts) + 1) +
-          static_cast<std::int64_t>(this->index_layout[2]) * (c.index.has_value() ? block_count(c.block_starts) : 0)
+          static_cast<std::int64_t>(this->index_layout[2]) *
+              (c.index.has_value() ? block_count(index_block_starts(c)) : 0)
       ),
       lists(this->make_lists()),
       sequence(make_sequence_tensors(this->memory, this->lists, c.max_running_requests, lead_blocks)),
@@ -258,16 +290,16 @@ class attention_batch {
         return static_cast<std::int64_t>(this->index_layout[1]);
     }
 
-    at::Tensor rope_rows() const {
-        return int64_device_rows(this->c.rope_positions);
+    at::Tensor rope_positions() const {
+        return int64_device(this->c.rope_positions);
     }
 
     at::Tensor offset_rows() const {
         return this->sequence.offsets.narrow(0, 1, this->c.rows());
     }
 
-    at::Tensor index_offset_rows() const {
-        return this->sequence.offsets.narrow(0, 1 + this->c.rows(), this->c.rows());
+    at::Tensor index_offset_row() const {
+        return this->sequence.offsets.select(0, 1 + this->c.rows());
     }
 
     /*!
@@ -357,8 +389,9 @@ class attention_batch {
     block_lists make_lists() const {
         block_lists made;
         auto next_offset = static_cast<std::int64_t>(this->kv_layout[3]);
-        auto add_rows = [&](std::int64_t block_bytes) {
-            for (const auto& row : this->c.block_starts) {
+        auto add_rows = [&](const std::vector<std::vector<std::vector<std::int64_t>>>& block_starts,
+                            std::int64_t block_bytes) {
+            for (const auto& row : block_starts) {
                 std::vector<std::vector<block_place>> row_lists;
                 for (const auto& starts : row) {
                     std::vector<block_place> blocks;
@@ -371,9 +404,9 @@ class attention_batch {
                 made.push_back(row_lists);
             }
         };
-        add_rows(static_cast<std::int64_t>(this->kv_layout[3]));
+        add_rows(this->c.block_starts, static_cast<std::int64_t>(this->kv_layout[3]));
         if (this->c.index.has_value()) {
-            add_rows(static_cast<std::int64_t>(this->index_layout[2]));
+            add_rows(index_block_starts(this->c), static_cast<std::int64_t>(this->index_layout[2]));
         }
         return made;
     }
@@ -394,13 +427,13 @@ class attention_batch {
         }
         const index_case& index = *this->c.index;
         at::Tensor made = at::zeros({this->c.total_tokens(), index.index_heads, index.index_head_dim});
-        if (index.fill == index_fill_type::integer_scores) {
+        if (index.fill == index_fill_type::integer_scores || index.fill == index_fill_type::missing_page_peaks) {
             made.select(2, 0).select(1, 0).fill_(1.0);
         } else if (index.fill == index_fill_type::aligned_phases) {
             for (std::size_t request = 0; request < this->c.max_running_requests; request++) {
                 for (std::int64_t i = 0; i < this->c.token_count(request); i++) {
                     const std::int64_t token = this->host_request_offsets[request] + i;
-                    const auto position = static_cast<double>(this->c.rope_positions[0][request] + i);
+                    const auto position = static_cast<double>(this->c.rope_positions[request] + i);
                     made[token][0][0] = std::cos(-position);
                     made[token][0][index.index_head_dim / 2] = std::sin(-position);
                 }
@@ -415,7 +448,7 @@ class attention_batch {
         for (std::int64_t row = 0; row < this->c.rows(); row++) {
             for (std::size_t request = 0; request < this->lists[row].size(); request++) {
                 const std::int64_t count = this->c.token_count(request);
-                const std::int64_t first_position = this->c.rope_positions[row][request];
+                const std::int64_t first_position = this->c.rope_positions[request];
                 for (const auto& [offset, start] : this->lists[row][request]) {
                     const auto [first, end] = readable_slots(this->c, start, count, first_position);
                     for (const at::Tensor& tensor : {this->keys(offset), this->values(offset)}) {
@@ -433,27 +466,28 @@ class attention_batch {
         }
         const index_case& index = *this->c.index;
         double next_amplitude = 1.0;
-        for (std::int64_t row = this->c.rows(); row < 2 * this->c.rows(); row++) {
-            for (const auto& blocks : this->lists[row]) {
-                for (const auto& [offset, start] : blocks) {
-                    const std::int64_t group_count = this->c.page_size / index.ratio;
-                    at::Tensor groups = at::zeros({group_count, index.index_head_dim});
-                    if (index.fill == index_fill_type::integer_scores) {
-                        groups.select(1, 0).copy_(at::randint(1, 7, {group_count}).to(at::kFloat));
-                    } else if (index.fill == index_fill_type::aligned_phases) {
-                        for (std::int64_t g = 0; g < group_count; g++) {
-                            const auto first = static_cast<double>(start + g * index.ratio);
-                            groups[g][0] = next_amplitude * std::cos(-first);
-                            groups[g][index.index_head_dim / 2] = next_amplitude * std::sin(-first);
-                            next_amplitude += 3.0;
-                        }
-                    } else {
-                        groups.normal_();
+        const auto& index_row = this->lists[static_cast<std::size_t>(this->c.rows())];
+        for (std::size_t request = 0; request < index_row.size(); request++) {
+            for (const auto& [offset, start] : index_row[request]) {
+                const std::int64_t group_count = this->c.page_size / index.ratio;
+                at::Tensor groups = at::zeros({group_count, index.index_head_dim});
+                if (index.fill == index_fill_type::integer_scores) {
+                    groups.select(1, 0).copy_(at::randint(1, 7, {group_count}).to(at::kFloat));
+                } else if (index.fill == index_fill_type::missing_page_peaks) {
+                    const double peak = lacking_row(this->c, request, start) ? 40.0 : 0.0;
+                    groups.select(1, 0).copy_(at::randint(1, 7, {group_count}).to(at::kFloat) + peak);
+                } else if (index.fill == index_fill_type::aligned_phases) {
+                    for (std::int64_t g = 0; g < group_count; g++) {
+                        const auto first = static_cast<double>(start + g * index.ratio);
+                        groups[g][0] = next_amplitude * std::cos(-first);
+                        groups[g][index.index_head_dim / 2] = next_amplitude * std::sin(-first);
+                        next_amplitude += 3.0;
                     }
-                    this->memory
-                        .view(offset + this->key_group_offset(), this->c.dtype, {group_count, index.index_head_dim})
-                        .copy_(groups.to(this->c.dtype));
+                } else {
+                    groups.normal_();
                 }
+                this->memory.view(offset + this->key_group_offset(), this->c.dtype, {group_count, index.index_head_dim})
+                    .copy_(groups.to(this->c.dtype));
             }
         }
     }
@@ -476,7 +510,7 @@ request_keys gather_keys(const attention_batch& b, std::int64_t kv_head, std::si
     const attention_case& c = b.c;
     const std::int64_t row = c.row_of(kv_head);
     const std::int64_t count = c.token_count(request);
-    const std::int64_t first_position = c.rope_positions[row][request];
+    const std::int64_t first_position = c.rope_positions[request];
     std::vector<at::Tensor> keys;
     std::vector<at::Tensor> values;
     std::vector<at::Tensor> positions;
@@ -525,7 +559,7 @@ request_keys gather_keys(const attention_batch& b, std::int64_t kv_head, std::si
 
 /*!
  * @brief The keys that the input tokens of a request attend, bool [input tokens of the request, keys], for kv_head.
- * tokens holds the batch index of each input token, and positions its RoPE position in the row of kv_head.
+ * tokens holds the batch index of each input token, and positions its RoPE position.
  */
 using mask_function = std::function<at::Tensor(
     const request_keys& keys,
@@ -624,7 +658,7 @@ reference_attention(const attention_batch& b, double scale, const mask_function&
             const request_keys keys = gather_keys(b, kv_head, request);
             const std::int64_t first_token = b.host_request_offsets[request];
             const at::Tensor tokens = at::arange(first_token, first_token + count, at::dtype(at::kLong));
-            const at::Tensor positions = c.rope_positions[row][request] + at::arange(count, at::dtype(at::kLong));
+            const at::Tensor positions = c.rope_positions[request] + at::arange(count, at::dtype(at::kLong));
             const at::Tensor token_mask = mask(keys, kv_head, request, tokens, positions);
             const at::Tensor queries = host_q.slice(0, first_token, first_token + count)
                                            .slice(1, kv_head * c.group, (kv_head + 1) * c.group);
@@ -824,7 +858,7 @@ measured_attention run_gqa(const attention_batch& b, const expected_mass& layout
     measured.output = cuda::attention::gqa(
         b.q,
         b.request_offsets,
-        b.rope_rows(),
+        b.rope_positions(),
         b.weights,
         b.sequence.block_ptrs,
         b.sequence.rope_positions,
@@ -871,8 +905,9 @@ void require_bitwise_equal(
 
 /*!
  * @brief Two KV heads over two query heads each, with a decode request, a request verifying drafts, a prefill chunk, a
- * request without input tokens and a slot past the real requests. The block lists differ per KV head, have gaps
- * between the RoPE positions of their blocks, and run past the end of their requests.
+ * request without input tokens and a slot past the real requests. The RoPE positions are shared, and the block lists of
+ * the decode request lack a page that the other KV head keeps, in each KV head. The lists run past the end of their
+ * requests.
  */
 attention_case mixed_case(at::ScalarType dtype) {
     return attention_case{
@@ -885,10 +920,10 @@ attention_case mixed_case(at::ScalarType dtype) {
         4,
         {1, 3, 21, 0},
         3,
-        {{40, 7, 3, 0, 0}, {24, 9, 3, 0, 0}},
+        {40, 7, 3, 0, 0},
         {
-            {{0, 16, 32, 48}, {0, 16}, {0, 16, 40}, {0}},
-            {{0, 20, 64}, {0, 30}, {0, 16, 36}, {}},
+            {{16, 32, 48}, {0, 16}, {0, 16, 32}, {0}},
+            {{0, 32, 48}, {0, 16}, {0, 16, 32}, {}},
         },
         {},
         false,
@@ -997,6 +1032,31 @@ TEST_CASE("gqa with sixteen query heads per KV head matches the reference") {
     }
 }
 
+TEST_CASE("gqa skips the pages that the row of a KV head lacks and reads the RoPE positions of the kept pages") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(27);
+    for (std::int64_t page_size : {16, 32}) {
+        CAPTURE(page_size);
+        const attention_case c = generated_case(
+            at::kBFloat16,
+            page_size,
+            128,
+            3,
+            2,
+            3,
+            4,
+            4,
+            {{10 * page_size + 3, 1}, {7 * page_size + 5, 3}, {5 * page_size, 40}},
+            1,
+            0
+        );
+        REQUIRE(c.block_starts[0][0] != c.block_starts[1][0]);
+        check_gqa(c);
+    }
+}
+
 TEST_CASE("gqa decodes on the kernel without splits when the requests times the KV heads fill the device") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
@@ -1064,7 +1124,7 @@ TEST_CASE("draft_gqa returns the output of gqa") {
     const at::Tensor output = cuda::attention::draft_gqa(
         b.q,
         b.request_offsets,
-        b.rope_rows(),
+        b.rope_positions(),
         b.sequence.block_ptrs,
         b.sequence.rope_positions,
         b.offset_rows(),
@@ -1099,7 +1159,7 @@ attention_case window_case(at::ScalarType dtype, std::int64_t window) {
         4,
         {1, 4, 20},
         2,
-        {{50, 31, 5, 0}},
+        {50, 31, 5, 0},
         {{{16, 32, 48, 64}, {0, 16, 32, 48}, {0, 16, 32}}},
         {},
         false,
@@ -1117,7 +1177,7 @@ at::Tensor run_swa(const attention_batch& b) {
     return cuda::attention::swa(
         b.q,
         b.request_offsets,
-        b.rope_rows().select(0, 0),
+        b.rope_positions(),
         b.sequence.block_ptrs,
         b.sequence.rope_positions,
         b.offset_rows().select(0, 0),
@@ -1212,10 +1272,10 @@ at::Tensor index_rotate(
 /*!
  * @brief The selection mask of qsa: the keys that each input token of request attends, for kv_head.
  *
- * The reference scores every complete key group of the index key row of kv_head, sorts the key groups by score with
- * the lower position first among equal scores, takes the first min(top_key_groups, complete key groups), adds the key
- * group that contains the position of the input token, and keeps the keys of the selected key groups at most at that
- * position.
+ * The reference scores every complete key group of the blocks of the index key row whose pages the kv row of kv_head
+ * also lists, sorts the key groups by score with the lower position first among equal scores, takes the first
+ * min(top_key_groups, scored key groups), adds the key group that contains the position of the input token, and keeps
+ * the keys of the selected key groups at most at that position.
  */
 at::Tensor selection_mask(
     const attention_batch& b,
@@ -1227,9 +1287,13 @@ at::Tensor selection_mask(
 ) {
     const attention_case& c = b.c;
     const index_case& index = *c.index;
+    const std::vector<std::int64_t>& kept_starts = c.block_starts[static_cast<std::size_t>(c.row_of(kv_head))][request];
     std::vector<at::Tensor> groups;
     std::vector<at::Tensor> firsts;
-    for (const auto& [offset, start] : b.lists[static_cast<std::size_t>(c.rows() + kv_head)][request]) {
+    for (const auto& [offset, start] : b.lists[static_cast<std::size_t>(c.rows())][request]) {
+        if (std::find(kept_starts.begin(), kept_starts.end(), start) == kept_starts.end()) {
+            continue;
+        }
         groups.push_back(b.host_key_groups(offset));
         firsts.push_back(at::arange(start, start + c.page_size, index.ratio, at::dtype(at::kLong)));
     }
@@ -1279,7 +1343,7 @@ mask_function selection_masks(const attention_batch& b) {
 }
 
 /*!
- * @brief The mixed batch of gqa with one index key row per KV head and a ratio of 4.
+ * @brief The mixed batch of gqa with an index key row and a ratio of 4.
  */
 attention_case qsa_case(at::ScalarType dtype, index_fill_type fill, std::int64_t top_key_groups) {
     attention_case c = mixed_case(dtype);
@@ -1302,7 +1366,7 @@ attention_case aligned_qsa_case(at::ScalarType dtype) {
         4,
         {1, 2, 1},
         1,
-        {{45, 33, 60}},
+        {45, 33, 60},
         {{{0, 16, 32}, {0, 16, 32}, {0, 16, 32, 48}}},
         {},
         false,
@@ -1323,12 +1387,12 @@ measured_attention run_qsa(const attention_batch& b, const expected_mass& layout
         b.q,
         b.index_queries,
         b.request_offsets,
-        b.rope_rows(),
+        b.rope_positions(),
         b.weights,
         b.sequence.block_ptrs,
         b.sequence.rope_positions,
         b.offset_rows(),
-        b.index_offset_rows(),
+        b.index_offset_row(),
         layout.offsets().narrow(0, 1, c.rows()),
         c.page_size,
         b.key_offset(),
@@ -1364,8 +1428,8 @@ void check_qsa(const attention_case& c) {
 }
 
 /*!
- * @brief A generated case of two KV heads with one index key row per KV head, integer scores and ratio, top_key_groups
- * and max_context_window as given.
+ * @brief A generated case of two KV heads with an index key row, integer scores and ratio, top_key_groups and
+ * max_context_window as given.
  */
 attention_case generated_qsa_case(
     const std::vector<request_spec>& requests,
@@ -1432,6 +1496,45 @@ TEST_CASE("qsa rotates the index queries to their positions and the key groups t
     check_qsa(aligned_qsa_case(at::kHalf));
 }
 
+TEST_CASE("qsa scores for each KV head only the pages that its row keeps, and fills top_key_groups from them") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(28);
+    attention_case c = generated_qsa_case({{150, 1}, {120, 3}, {100, 9}, {0, 0}}, 4, 6, 256);
+    c.index->fill = index_fill_type::missing_page_peaks;
+    REQUIRE(c.block_starts[0][0] != c.block_starts[1][0]);
+    check_qsa(c);
+    const attention_batch b(c);
+    const index_case& index = *c.index;
+    const at::Tensor draft = cuda::attention::draft_qsa(
+        b.q,
+        b.index_queries,
+        b.request_offsets,
+        b.rope_positions(),
+        b.sequence.block_ptrs,
+        b.sequence.rope_positions,
+        b.offset_rows(),
+        b.index_offset_row(),
+        c.page_size,
+        b.key_offset(),
+        b.value_offset(),
+        b.key_group_offset(),
+        index.ratio,
+        index.top_key_groups,
+        index.max_context_window,
+        c.rope.theta,
+        c.rope.partial_rotary_factor,
+        c.rope.llama3_scaling,
+        scale_of(c),
+        index.index_theta,
+        index.index_partial_rotary_factor,
+        index.index_scale
+    );
+    const auto [expected_output, expected] = reference_attention(b, scale_of(c), selection_masks(b));
+    require_real_rows_close(b, draft, expected_output);
+}
+
 TEST_CASE("qsa selects among more than 1024 complete key groups of one input token") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
@@ -1444,10 +1547,10 @@ namespace {
 
 /*!
  * @brief A prefill chunk of 300 input tokens, a verify request and a decode request, with ratio 1 and a
- * max_context_window of 2^17, so that the scores of all input tokens do not fit one chunk of 2^26 scores.
+ * max_context_window of 2^18, so that the scores of all input tokens do not fit one chunk of 2^26 scores.
  */
 attention_case chunked_qsa_case() {
-    return generated_qsa_case({{100, 300}, {50, 3}, {80, 1}}, 1, 16, std::int64_t{1} << 17);
+    return generated_qsa_case({{100, 300}, {50, 3}, {80, 1}}, 1, 16, std::int64_t{1} << 18);
 }
 
 }  // namespace
@@ -1459,7 +1562,7 @@ TEST_CASE("qsa scores the input tokens in several chunks, with prefill and verif
     at::manual_seed(25);
     const attention_case c = chunked_qsa_case();
     const std::int64_t max_groups = c.index->max_context_window / c.index->ratio + 1;
-    const std::int64_t chunk_tokens = (std::int64_t{1} << 26) / (c.rows() * max_groups);
+    const std::int64_t chunk_tokens = (std::int64_t{1} << 26) / max_groups;
     CAPTURE(chunk_tokens);
     REQUIRE(chunk_tokens < c.total_tokens());
     check_qsa(c);
@@ -1491,11 +1594,11 @@ TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs, and dr
         b.q,
         b.index_queries,
         b.request_offsets,
-        b.rope_rows(),
+        b.rope_positions(),
         b.sequence.block_ptrs,
         b.sequence.rope_positions,
         b.offset_rows(),
-        b.index_offset_rows(),
+        b.index_offset_row(),
         c.page_size,
         b.key_offset(),
         b.value_offset(),
@@ -1518,8 +1621,9 @@ TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs, and dr
 namespace {
 
 /*!
- * @brief Index key blocks of two rows for write_key_groups, each with index keys [page_size, index_head_dim] and key
- * groups [page_size / ratio, index_head_dim].
+ * @brief Index key blocks of one row for write_key_groups, each with index keys [page_size, index_head_dim] and key
+ * groups [page_size / ratio, index_head_dim]. Request 1 lacks the page at 0, and every list has a block after the
+ * blocks that the tests write.
  */
 struct key_group_batch {
     static constexpr std::int64_t page_size = 16;
@@ -1534,7 +1638,7 @@ struct key_group_batch {
           {static_cast<std::size_t>(page_size * index_head_dim) * c10::elementSize(dtype),
            static_cast<std::size_t>(page_size / ratio * index_head_dim) * c10::elementSize(dtype)}
       )),
-      block_starts{{{0, 16}, {8, 24}}, {{3, 19}, {0}}},
+      block_starts{{{0, 16, 32}, {16, 32}, {0}}},
       memory(static_cast<std::int64_t>(this->layout[2]) * 8),
       lists(this->make_lists()),
       sequence(make_sequence_tensors(this->memory, this->lists, max_running_requests, lead_blocks)),
@@ -1564,18 +1668,15 @@ struct key_group_batch {
     }
 
     /*!
-     * @brief Runs write_key_groups for requests with token_counts input tokens at rope_positions [rows][requests].
+     * @brief Runs write_key_groups for requests with token_counts input tokens from rope_positions [requests] on.
      */
-    void write(
-        const std::vector<std::int64_t>& token_counts,
-        const std::vector<std::vector<std::int64_t>>& rope_positions
-    ) const {
+    void write(const std::vector<std::int64_t>& token_counts, const std::vector<std::int64_t>& rope_positions) const {
         cuda::attention::write_key_groups(
             int32_device(make_request_offsets(token_counts, max_running_requests)),
-            int64_device_rows(rope_positions),
+            int64_device(rope_positions),
+            make_request_block_offsets(this->sequence, this->lists, 0, 1, token_counts, rope_positions, page_size)
+                .select(0, 0),
             this->sequence.block_ptrs,
-            this->sequence.rope_positions,
-            this->sequence.offsets.narrow(0, 1, 2),
             page_size,
             ratio,
             0,
@@ -1602,7 +1703,7 @@ struct key_group_batch {
 
     at::ScalarType dtype;
     std::array<std::size_t, 3> layout;
-    std::vector<std::vector<std::vector<std::int64_t>>> block_starts;  // [rows][requests][blocks]
+    std::vector<std::vector<std::vector<std::int64_t>>> block_starts;  // [1][requests][blocks]
     block_memory memory;
     block_lists lists;
     sequence_tensors sequence;
@@ -1630,21 +1731,21 @@ struct key_group_batch {
 
 /*!
  * @brief Requires that the key groups that the input tokens complete equal their expected values, and that every other
- * key group of the rows still has the value it had in before.
+ * key group still has the value it had in before.
  */
 void require_key_groups(
     const key_group_batch& b,
     const std::vector<std::int64_t>& token_counts,
-    const std::vector<std::vector<std::int64_t>>& rope_positions,
+    const std::vector<std::int64_t>& rope_positions,
     const std::vector<at::Tensor>& before
 ) {
     const double tol = b.dtype == at::kBFloat16 ? 1e-2 : 2e-3;
     std::size_t block_index = 0;
-    for (std::size_t row = 0; row < b.lists.size(); row++) {
-        for (std::size_t request = 0; request < b.lists[row].size(); request++) {
+    for (const auto& row : b.lists) {
+        for (std::size_t request = 0; request < row.size(); request++) {
             const std::int64_t count = request < token_counts.size() ? token_counts[request] : 0;
-            const std::int64_t first = rope_positions[row][request];
-            for (const auto& [offset, start] : b.lists[row][request]) {
+            const std::int64_t first = rope_positions[request];
+            for (const auto& [offset, start] : row[request]) {
                 const at::Tensor actual = b.key_groups(offset).cpu().to(at::kFloat);
                 for (std::int64_t g = 0; g < key_group_batch::page_size / key_group_batch::ratio; g++) {
                     const std::int64_t last = start + (g + 1) * key_group_batch::ratio - 1;
@@ -1682,11 +1783,24 @@ TEST_CASE("write_key_groups writes the key groups whose last position an input t
     for (at::ScalarType dtype : {at::kBFloat16, at::kHalf}) {
         const key_group_batch b(dtype);
         const std::vector<std::int64_t> token_counts{9, 1};
-        const std::vector<std::vector<std::int64_t>> rope_positions{{5, 23, 0}, {10, 3, 0}};
+        const std::vector<std::int64_t> rope_positions{21, 19, 0};
         const std::vector<at::Tensor> before = snapshot_key_groups(b);
         b.write(token_counts, rope_positions);
         require_key_groups(b, token_counts, rope_positions, before);
     }
+}
+
+TEST_CASE("write_key_groups writes the key groups of input tokens that span two pages from the middle of a page") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(29);
+    const key_group_batch b(at::kBFloat16);
+    const std::vector<std::int64_t> token_counts{20, 0, 3};
+    const std::vector<std::int64_t> rope_positions{6, 0, 1};
+    const std::vector<at::Tensor> before = snapshot_key_groups(b);
+    b.write(token_counts, rope_positions);
+    require_key_groups(b, token_counts, rope_positions, before);
 }
 
 TEST_CASE("write_key_groups computes a key group again when an input token writes its last position again") {
@@ -1696,14 +1810,14 @@ TEST_CASE("write_key_groups computes a key group again when an input token write
     at::manual_seed(16);
     const key_group_batch b(at::kBFloat16);
     const std::vector<std::int64_t> first_counts{9, 1};
-    const std::vector<std::vector<std::int64_t>> first_positions{{5, 23, 0}, {10, 3, 0}};
+    const std::vector<std::int64_t> first_positions{21, 19, 0};
     b.write(first_counts, first_positions);
-    const std::int64_t corrected_block = b.lists[0][0][0].first;
+    const std::int64_t corrected_block = b.lists[0][0][1].first;
     b.index_keys(corrected_block)
         .slice(0, 8, 12)
         .copy_(at::randn({4, key_group_batch::index_head_dim}, at::device(device).dtype(at::kBFloat16)));
     const std::vector<std::int64_t> second_counts{3, 0};
-    const std::vector<std::vector<std::int64_t>> second_positions{{9, 0, 0}, {14, 0, 0}};
+    const std::vector<std::int64_t> second_positions{25, 0, 0};
     const std::vector<at::Tensor> before = snapshot_key_groups(b);
     b.write(second_counts, second_positions);
     require_key_groups(b, second_counts, second_positions, before);

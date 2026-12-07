@@ -1,7 +1,6 @@
 #pragma once
 
 #include "pulsarlm/ops/dequant_gemm.hpp"
-#include "pulsarlm/ops/gated_deltanet.hpp"
 #include "pulsarlm/ops/gating.hpp"
 #include "pulsarlm/ops/hyper_connection.hpp"
 #include "pulsarlm/ops/normalization.hpp"
