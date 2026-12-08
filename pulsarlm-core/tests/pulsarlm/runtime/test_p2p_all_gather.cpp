@@ -60,7 +60,20 @@ template <typename body_type> void on_every_rank(body_type body) {
     }
 }
 
+// The ranks share one CUDA context. The first launch of a kernel in a context loads the kernel, and the load can wait
+// for every kernel that runs in the context, among them the kernels of ranks that spin until this rank's kernel runs.
+// A group of one rank runs each kernel that the ranks launch once, so that no kernel loads while ranks spin.
+void load_kernels() {
+    std::vector<at::Device> devices(1, at::Device(at::kCUDA, 0));
+    std::unique_ptr<pulsarlm::p2p_group> group = pulsarlm::p2p_group::make(devices, max_bytes);
+    group->all_gather(0, at::zeros({8}, at::device(at::kCUDA).dtype(at::kBFloat16)));
+    at::Tensor summed = at::zeros({4}, at::device(at::kCUDA).dtype(at::kFloat));
+    group->all_reduce(0, summed);
+    c10::cuda::device_synchronize();
+}
+
 std::unique_ptr<pulsarlm::p2p_group> make_ranks() {
+    load_kernels();
     std::vector<at::Device> devices(ranks, at::Device(at::kCUDA, 0));
     return pulsarlm::p2p_group::make(devices, max_bytes);
 }
