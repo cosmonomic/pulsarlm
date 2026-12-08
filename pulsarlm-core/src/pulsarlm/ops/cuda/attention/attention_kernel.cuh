@@ -3,7 +3,9 @@
 #include "pulsarlm/ops/cuda/attention/inputs.hpp"
 #include "pulsarlm/ops/cuda/attention/tiles.cuh"
 #include "pulsarlm/ops/cuda/mma.cuh"
+#include "pulsarlm/ops/cuda/reductions.cuh"
 #include "pulsarlm/ops/cuda/request_blocks.cuh"
+#include "pulsarlm/ops/cuda/shared_memory_layout.cuh"
 #include "pulsarlm/ops/cuda/rope_rotation.cuh"
 #include "pulsarlm/ops/cuda/synchronization.cuh"
 
@@ -206,8 +208,8 @@ fill_rotated_rows(scalar_type* tile, int rows, int filled_rows, const rotate_typ
         if (row < filled_rows) {
             rotate(row, pair, lo, hi);
         }
-        tile[attention::swizzled_offset<row_elems>(row, pair)] = lo;
-        tile[attention::swizzled_offset<row_elems>(row, pair + half)] = hi;
+        tile[cuda::kernel::swizzled_offset<row_elems>(row, pair)] = lo;
+        tile[cuda::kernel::swizzled_offset<row_elems>(row, pair + half)] = hi;
     }
 }
 
@@ -236,9 +238,9 @@ __device__ __forceinline__ void stage_rows(scalar_type* tile, const staged_type&
         const bool copied = staged(row);
         const scalar_type* row_source = copied ? source(row) : reinterpret_cast<const scalar_type*>(empty_row);
         const int bytes = copied ? 16 : 0;
-        attention::cp_async_16(tile + attention::swizzled_offset<row_elems>(row, d), row_source + d, bytes);
+        attention::cp_async_16(tile + cuda::kernel::swizzled_offset<row_elems>(row, d), row_source + d, bytes);
         attention::cp_async_16(
-            tile + attention::swizzled_offset<row_elems>(row, d + half),
+            tile + cuda::kernel::swizzled_offset<row_elems>(row, d + half),
             row_source + half + d,
             bytes
         );
@@ -269,8 +271,8 @@ __device__ __forceinline__ void rotate_rows(scalar_type* tile, const rotated_typ
         if (!rotated(row)) {
             continue;
         }
-        const int lo_at = attention::swizzled_offset<row_elems>(row, pair);
-        const int hi_at = attention::swizzled_offset<row_elems>(row, pair + half);
+        const int lo_at = cuda::kernel::swizzled_offset<row_elems>(row, pair);
+        const int hi_at = cuda::kernel::swizzled_offset<row_elems>(row, pair + half);
         alignas(16) scalar_type lo[8];
         alignas(16) scalar_type hi[8];
         *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(tile + lo_at);
@@ -306,8 +308,8 @@ tile_scores(const scalar_type* sQ, const scalar_type* sK, float* sS, int used_bl
         for (int dc = 0; dc < row_elems / 16; ++dc) {
             std::uint32_t ra[4];
             std::uint32_t kf[4];
-            mma::ldmatrix_x4(ra, &sQ[attention::swizzled_offset<row_elems>(block * 16 + arow, dc * 16 + acol)]);
-            mma::ldmatrix_x4(kf, &sK[attention::swizzled_offset<row_elems>(chunk * 16 + arow, dc * 16 + acol)]);
+            mma::ldmatrix_x4(ra, &sQ[cuda::kernel::swizzled_offset<row_elems>(block * 16 + arow, dc * 16 + acol)]);
+            mma::ldmatrix_x4(kf, &sK[cuda::kernel::swizzled_offset<row_elems>(chunk * 16 + arow, dc * 16 + acol)]);
             std::uint32_t b[2] = {within ? kf[1] : kf[0], within ? kf[3] : kf[2]};
             mma::mma_m16n8k16<bf16>(acc, ra, b, acc);
         }
@@ -757,11 +759,7 @@ __device__ __forceinline__ void update_softmax(
     constexpr int row_lanes = attention_tiles<scalar_type, head_dim, row_blocks>::row_lanes;
     const int row = threadIdx.x / row_lanes;
     const int row_lane = threadIdx.x % row_lanes;
-    float tmax = lane_max;
-#pragma unroll
-    for (int lanes = row_lanes / 2; lanes > 0; lanes >>= 1) {
-        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, lanes));
-    }
+    const float tmax = cuda::kernel::lane_max<row_lanes>(lane_max);
     const float old_max = tiles.Mrow[row];
     const float new_max = fmaxf(old_max, tmax);
     float lsum = 0.0f;
@@ -772,10 +770,7 @@ __device__ __forceinline__ void update_softmax(
         tiles.sP[row * tiles.key_tile + c] = static_cast<scalar_type>(pw);
         lsum += pw;
     }
-#pragma unroll
-    for (int lanes = row_lanes / 2; lanes > 0; lanes >>= 1) {
-        lsum += __shfl_xor_sync(0xffffffffu, lsum, lanes);
-    }
+    lsum = cuda::kernel::lane_sum<row_lanes>(lsum);
     if (row_lane == 0) {
         const float correction = new_max == -CUDART_INF_F ? 1.0f : __expf(old_max - new_max);
         tiles.row_rescale[row] = correction;
@@ -870,10 +865,7 @@ __device__ __forceinline__ void add_segment_maxima(
                 segment_max = fmaxf(segment_max, scores[j]);
             }
         }
-#pragma unroll
-        for (int lanes = row_lanes / 2; lanes > 0; lanes >>= 1) {
-            segment_max = fmaxf(segment_max, __shfl_xor_sync(0xffffffffu, segment_max, lanes));
-        }
+        segment_max = cuda::kernel::lane_max<row_lanes>(segment_max);
         const int block = key_map(max(start, lo)) / page_size;
         if (block != run_block) {
             if (run_block >= 0) {
@@ -884,6 +876,89 @@ __device__ __forceinline__ void add_segment_maxima(
         } else {
             run_max = fmaxf(run_max, segment_max);
         }
+    }
+}
+
+/*!
+ * @brief Adds the attention of the rows of the tile on the listed keys [lo, hi) of KV head g to out, one key tile at a
+ * time, and updates Mrow and Lrow. The keys and the values of a block start at byte offsets key_offset and
+ * value_offset, and their tokens and their KV heads lie token_stride and head_stride elements apart. In each key tile
+ * t, add_score_maxima(t, scores) runs after the scores of the rows are read, and settle_score_maxima() runs last.
+ * @pre Every thread of the CTA calls attend_key_tiles after the queries and the row keys of the tile are loaded.
+ */
+template <
+    bool bf16,
+    int page_size,
+    typename scalar_type,
+    int head_dim,
+    int row_blocks,
+    int accums,
+    typename key_map_type,
+    typename add_score_maxima_type,
+    typename settle_score_maxima_type>
+__device__ __forceinline__ void attend_key_tiles(
+    const attention_tiles<scalar_type, head_dim, row_blocks>& tiles,
+    const cuda::kernel::request_blocks& request,
+    const key_map_type& key_map,
+    int lo,
+    int hi,
+    std::int64_t key_offset,
+    std::int64_t value_offset,
+    int token_stride,
+    int head_stride,
+    int g,
+    const key_rotation& rotation,
+    int used_blocks,
+    float scale,
+    float (&out)[row_blocks][accums],
+    const add_score_maxima_type& add_score_maxima,
+    const settle_score_maxima_type& settle_score_maxima
+) {
+    using tiles_type = attention_tiles<scalar_type, head_dim, row_blocks>;
+    constexpr int key_tile = tiles_type::key_tile;
+    const int first_tile = lo / key_tile;
+    const int end_tile = lo < hi ? (hi + key_tile - 1) / key_tile : first_tile;
+    auto stage = [&](scalar_type* destination, std::int64_t offset, int t) {
+        stage_key_tile<scalar_type, page_size, head_dim, key_tile>(
+            destination,
+            request,
+            key_map,
+            lo,
+            hi,
+            offset,
+            token_stride,
+            head_stride,
+            g,
+            t,
+            end_tile
+        );
+    };
+    const auto [row_first_key, row_last_key] = row_keys(tiles);
+    stage(tiles.sK, key_offset, first_tile);
+    stage(tiles.sV, value_offset, first_tile);
+    for (int t = first_tile; t < end_tile; ++t) {
+        attention::cp_async_wait<1>();
+        rotate_key_tile<scalar_type, page_size, head_dim, key_tile>(tiles.sK, request, key_map, lo, hi, rotation, t);
+        __syncthreads();
+        tile_scores<scalar_type, key_tile, head_dim, bf16, attention_warps>(
+            tiles.sQ,
+            tiles.sK,
+            tiles.sS,
+            used_blocks,
+            threadIdx.x >> 5
+        );
+        __syncthreads();
+        stage(tiles.sK, key_offset, t + 1);
+        float scores[tiles_type::row_cols];
+        const float lane_max = read_scores(tiles, t, lo, hi, row_first_key, row_last_key, scale, scores);
+        add_score_maxima(t, scores);
+        update_softmax(tiles, scores, lane_max);
+        attention::cp_async_wait<1>();
+        __syncthreads();
+        accumulate_values<bf16>(tiles, used_blocks, out);
+        __syncthreads();
+        stage(tiles.sV, value_offset, t + 1);
+        settle_score_maxima();
     }
 }
 

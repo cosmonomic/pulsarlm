@@ -1,8 +1,11 @@
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/dispatch.hpp"
+#include "pulsarlm/ops/cuda/dot_products.cuh"
 #include "pulsarlm/ops/cuda/launch.cuh"
 #include "pulsarlm/ops/cuda/hyper_connection.hpp"
+#include "pulsarlm/ops/cuda/reductions.cuh"
+#include "pulsarlm/ops/cuda/rmsnorm.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -10,6 +13,7 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
+#include <climits>
 #include <optional>
 #include <tuple>
 #include <type_traits>
@@ -35,28 +39,12 @@ __global__ void stream_rmsnorm(
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
-    __shared__ float partial[cta_threads];
+    __shared__ float sums[cta_threads];
     const int64_t offset = static_cast<int64_t>(blockIdx.x) * hidden;
     const int64_t stream_offset = static_cast<int64_t>(blockIdx.x) % streams * hidden;
-    float squares = 0.0f;
-    for (int64_t i = threadIdx.x; i < hidden; i += cta_threads) {
-        const float v = static_cast<float>(x[offset + i]);
-        squares += v * v;
-    }
-    partial[threadIdx.x] = squares;
-    __syncthreads();
-    for (int stride = cta_threads / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            partial[threadIdx.x] += partial[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-    const float inv_rms = rsqrtf(partial[0] / static_cast<float>(hidden) + eps);
-    for (int64_t i = threadIdx.x; i < hidden; i += cta_threads) {
-        y[offset + i] = static_cast<scalar_type>(
-            static_cast<float>(x[offset + i]) * inv_rms * weight[stream_offset + i]
-        );
-    }
+    // With blockDim.x known at compile time, the loops of normalize_row unroll.
+    __builtin_assume(blockDim.x == cta_threads);
+    normalize_row(x + offset, weight + stream_offset, y + offset, hidden, eps, sums);
 }
 
 // One thread per (token, hidden index): the mean over streams of the rounded sigmoid(gate) times the stream, each
@@ -85,7 +73,7 @@ __global__ void hyper_connection_mix(
     float sum = 0.0f;
     for (int64_t s = 0; s < streams; s++) {
         const int64_t i = row + s * hidden + h;
-        const float gate = rounded<scalar_type>(sigmoid(static_cast<float>(gate_logits[i])));
+        const float gate = rounded_sigmoid<scalar_type>(static_cast<float>(gate_logits[i]));
         sum += rounded<scalar_type>(__fmul_rn(gate, static_cast<float>(normed[i])));
     }
     const float scale = 1.0f / static_cast<float>(streams);
@@ -94,7 +82,7 @@ __global__ void hyper_connection_mix(
         const float logit = rounded<scalar_type>(
             static_cast<float>(inject_logits[token * inject_row_stride + h]) * scale
         );
-        injection_weights[token * streams + h] = static_cast<scalar_type>(2.0f * rounded<scalar_type>(sigmoid(logit)));
+        injection_weights[token * streams + h] = static_cast<scalar_type>(2.0f * rounded_sigmoid<scalar_type>(logit));
     }
 }
 
@@ -138,27 +126,6 @@ constexpr int linear_rows = 2;
 }  // namespace
 
 namespace kernel {
-
-// Adds to sums[t] the dot products of 8 consecutive values of row with those of each token's staged row.
-template <typename scalar_type, int tokens>
-__device__ __forceinline__ void add_staged_dots(
-    const scalar_type* __restrict__ row,
-    const scalar_type* staged,
-    int64_t staged_stride,
-    float (&sums)[tokens]
-) {
-    const uint4 loaded = *reinterpret_cast<const uint4*>(row);
-    const auto* weights = reinterpret_cast<const scalar_type*>(&loaded);
-#pragma unroll
-    for (int t = 0; t < tokens; t++) {
-        const uint4 staged_vector = *reinterpret_cast<const uint4*>(staged + t * staged_stride);
-        const auto* values = reinterpret_cast<const scalar_type*>(&staged_vector);
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-            sums[t] += static_cast<float>(weights[i]) * static_cast<float>(values[i]);
-        }
-    }
-}
 
 // The 8 streams' values of token t at column k: x's, or with INJECTED, x plus the block output at the column's hidden
 // index times the stream's injection weight, as hyper_connection_inject rounds them.
@@ -360,7 +327,7 @@ __global__ void __launch_bounds__(cta_threads) hyper_connection_mix_linear(
         const float scaled = rounded<scalar_type>(
             static_cast<float>(mix_logits[i / rank * mix_row_stride + i % rank]) * scale
         );
-        staged[i] = static_cast<scalar_type>(scaled / (1.0f + expf(-scaled)));
+        staged[i] = static_cast<scalar_type>(silu(scaled));
     }
     __syncthreads();
     const int warp = threadIdx.x / 32;
@@ -371,7 +338,7 @@ __global__ void __launch_bounds__(cta_threads) hyper_connection_mix_linear(
 #pragma unroll
         for (int s = 0; s < streams; s++) {
             for (int64_t v = lane; v < row_vectors; v += 32) {
-                add_staged_dots<scalar_type, tokens>(
+                add_dots<scalar_type, tokens>(
                     up_weight + (s * hidden + h) * up_row_stride + v * 8,
                     staged + v * 8,
                     rank,
@@ -385,7 +352,7 @@ __global__ void __launch_bounds__(cta_threads) hyper_connection_mix_linear(
 #pragma unroll
             for (int s = 0; s < streams; s++) {
                 const float logit = rounded<scalar_type>(warp_sum(sums[s][t]));
-                const float gate = rounded<scalar_type>(sigmoid(logit));
+                const float gate = rounded_sigmoid<scalar_type>(logit);
                 mixed += rounded<scalar_type>(
                     __fmul_rn(gate, static_cast<float>(normed[(t * streams + s) * hidden + h]))
                 );
@@ -397,7 +364,7 @@ __global__ void __launch_bounds__(cta_threads) hyper_connection_mix_linear(
                         static_cast<float>(inject_logits[t * inject_row_stride + h]) * scale
                     );
                     injection_weights[t * streams + h] = static_cast<scalar_type>(
-                        2.0f * rounded<scalar_type>(sigmoid(logit))
+                        2.0f * rounded_sigmoid<scalar_type>(logit)
                     );
                 }
             }
@@ -456,6 +423,7 @@ at::Tensor stream_rmsnorm(const at::Tensor& x, const at::Tensor& weight, int64_t
             weight.is_contiguous(),
         "stream_rmsnorm: weight must be contiguous CUDA fp32 [n_streams * hidden]"
     );
+    TORCH_CHECK(x.size(1) / n_streams <= INT_MAX, "stream_rmsnorm: hidden must be at most INT_MAX");
     at::Tensor y = at::empty_like(x);
     if (x.numel() == 0) {
         return y;

@@ -7,6 +7,7 @@
 #include "pulsarlm/ops/cuda/global_loads.cuh"
 #include "pulsarlm/ops/cuda/launch.cuh"
 #include "pulsarlm/ops/cuda/recurrent_requests.cuh"
+#include "pulsarlm/ops/cuda/reductions.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -26,14 +27,6 @@ constexpr int columns = 16;
 }  // namespace
 
 namespace kernel {
-
-// Sums value over each aligned group of lanes lanes of the warp, lanes a power of two.
-template <int lanes> __device__ __forceinline__ float lane_sum(float value) {
-    for (int offset = lanes / 2; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
-    return value;
-}
 
 // weight * RMSNorm(o) * activation(z) of each value head's output o.
 template <typename scalar_type> struct output_gate {
@@ -61,15 +54,7 @@ __device__ void gate_row(
         const float v = static_cast<float>(x[i]);
         local += v * v;
     }
-    sums[threadIdx.x] = local;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            sums[threadIdx.x] += sums[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-    const float inv_rms = rsqrtf(sums[0] / static_cast<float>(dim) + gate.eps);
+    const float inv_rms = rsqrtf(cta_sum(local, sums) / static_cast<float>(dim) + gate.eps);
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
         const float normed = rounded<scalar_type>(static_cast<float>(x[i]) * inv_rms);
         const float scaled = rounded<scalar_type>(static_cast<float>(ldg(gate.weight + i)) * normed);
@@ -124,10 +109,6 @@ struct delta_rule_block {
 __device__ __forceinline__ float compute_log_decay(float a, const delta_rule_inputs& p, int head) {
     const float shifted = a + ldg(p.dt_bias + head);
     return (shifted > 20.0f ? shifted : log1pf(expf(shifted))) * ldg(p.neg_a + head);
-}
-
-template <typename scalar_type> __device__ __forceinline__ float compute_beta(scalar_type b) {
-    return rounded<scalar_type>(sigmoid(static_cast<float>(b)));
 }
 
 // fn(i) for each i < COUNT, spread over the CTA's THREADS threads, its loop unrolled so that loads issue together.
@@ -233,7 +214,7 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
         const float v = static_cast<float>(ldg(row + 2 * block.key_dim + block.head * p.value_dim + column));
         const int64_t gate = token * p.gate_row_stride + block.head;
         const float gain = expf(compute_log_decay(static_cast<float>(ldg(a + gate)), p, block.head));
-        const float beta = compute_beta(ldg(b + gate));
+        const float beta = rounded_sigmoid<scalar_type>(static_cast<float>(ldg(b + gate)));
         const float q_scale = rsqrtf(lane_sum<step_lanes>(qq) + 1e-6f) / p.key_dim_sqrt;
         const float k_scale = rsqrtf(lane_sum<step_lanes>(kk) + 1e-6f);
         qk = lane_sum<step_lanes>(qk) * q_scale * k_scale;
@@ -443,7 +424,7 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
             const int t = threadIdx.x;
             const int64_t gate = static_cast<int64_t>(first + chunk_first + t) * p.gate_row_stride + block.head;
             decay[t] = t < tokens ? compute_log_decay(static_cast<float>(ldg(a + gate)), p, block.head) : 0.0f;
-            beta[t] = t < tokens ? compute_beta(ldg(b + gate)) : 0.0f;
+            beta[t] = t < tokens ? rounded_sigmoid<scalar_type>(static_cast<float>(ldg(b + gate))) : 0.0f;
         }
         __syncthreads();
 

@@ -4,7 +4,9 @@
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/launch.cuh"
 #include "pulsarlm/ops/cuda/mma.cuh"
+#include "pulsarlm/ops/cuda/reductions.cuh"
 #include "pulsarlm/ops/cuda/routed_experts.hpp"
+#include "pulsarlm/ops/cuda/shared_memory_layout.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -45,7 +47,7 @@ namespace kernel {
 // at::silu and at::gelu(x, "tanh") in fp32.
 __device__ __forceinline__ float activated(float x, expert_activation activation) {
     if (activation == expert_activation::silu) {
-        return x / (1.0f + expf(-x));
+        return silu(x);
     }
     constexpr float beta = M_SQRT2 * M_2_SQRTPI * 0.5f;
     constexpr float kappa = 0.044715f;
@@ -82,21 +84,16 @@ __device__ void block_argmax(float& value, int& index) {
     __syncthreads();
 }
 
-__device__ float block_sum(float value) {
+__device__ float cta_butterfly_sum(float value) {
     __shared__ float values[sort_warps];
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
+    value = warp_sum(value);
     if (lane == 0) {
         values[warp] = value;
     }
     __syncthreads();
-    value = lane < sort_warps ? values[lane] : 0.0f;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
+    value = warp_sum(lane < sort_warps ? values[lane] : 0.0f);
     __syncthreads();
     return value;
 }
@@ -126,7 +123,7 @@ __device__ void route_token(
         probabilities[e] = shifted;
         local += shifted;
     }
-    const float total = block_sum(local);
+    const float total = cta_butterfly_sum(local);
     // A NaN probability ranks below every other, as -inf, so that the top k stay among the experts.
     for (int e = threadIdx.x; e < experts; e += sort_threads) {
         const float probability = probabilities[e] / total;
@@ -335,12 +332,6 @@ __global__ void __launch_bounds__(sort_threads) route_and_sort(
     }
 }
 
-// The element offset of 8-element vector index vector of row row in a staged tile of chunk_k columns, permuted so that
-// the 8 rows an ldmatrix quadrant reads fall in distinct banks.
-__device__ __forceinline__ int staged_offset(int row, int vector) {
-    return row * chunk_k + ((vector ^ (row & 7)) * 8);
-}
-
 // Multiplies the tile's rows of x by tile_weight_rows weight rows of the tile's expert over k, one CTA per (tile of
 // sort_top_experts's tiles, block of weight rows). With gated, the block is the gate rows [n0, n0 + 32) and the
 // up rows [n + n0, n + n0 + 32), x's rows are those of the tile's sorted tokens, and out [rows, n] holds
@@ -415,7 +406,7 @@ __global__ void __launch_bounds__(gemm_threads) expert_tile_gemm(
         const int x_column = k0 + x_vector * 8;
         const bool x_valid = x_row < rows && x_column < k;
         __pipeline_memcpy_async(
-            &staged_x[slot][staged_offset(x_row, x_vector)],
+            &staged_x[slot][swizzled_offset<chunk_k>(x_row, x_vector * 8)],
             x_valid ? x_source + x_column : x,
             16,
             x_valid ? 0 : 16
@@ -428,7 +419,7 @@ __global__ void __launch_bounds__(gemm_threads) expert_tile_gemm(
             const int column = k0 + vector * 8;
             const bool valid = weight_valid[i] && column < k;
             __pipeline_memcpy_async(
-                &staged_weights[slot][staged_offset(row, vector)],
+                &staged_weights[slot][swizzled_offset<chunk_k>(row, vector * 8)],
                 valid ? weight_sources[i] + column : expert_weights,
                 16,
                 valid ? 0 : 16
@@ -461,8 +452,8 @@ __global__ void __launch_bounds__(gemm_threads) expert_tile_gemm(
             const int vector = 2 * step + lane / 16;
             uint32_t a[4];
             uint32_t b[4];
-            mma::ldmatrix_x4(a, x_tile + staged_offset(lane % 16, vector));
-            mma::ldmatrix_x4(b, weight_tile + staged_offset(16 * warp + lane % 16, vector));
+            mma::ldmatrix_x4(a, x_tile + swizzled_offset<chunk_k>(lane % 16, vector * 8));
+            mma::ldmatrix_x4(b, weight_tile + swizzled_offset<chunk_k>(16 * warp + lane % 16, vector * 8));
             const uint32_t first_b[2] = {b[0], b[2]};
             const uint32_t second_b[2] = {b[1], b[3]};
             mma::mma_m16n8k16<bf16>(first_fragment, a, first_b, first_fragment);

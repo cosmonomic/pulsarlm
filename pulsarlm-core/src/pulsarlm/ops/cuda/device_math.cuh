@@ -15,12 +15,11 @@ __device__ __forceinline__ float silu(float value) {
     return value / (1.0f + expf(-value));
 }
 
-// The sum of value over the 32 lanes of a warp, every lane active.
-__device__ __forceinline__ float warp_sum(float value) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
-    return value;
+/*!
+ * @return sigmoid(value) rounded to scalar_type.
+ */
+template <typename scalar_type> __device__ __forceinline__ float rounded_sigmoid(float value) {
+    return rounded<scalar_type>(sigmoid(value));
 }
 
 }  // namespace pulsarlm::ops::cuda::kernel

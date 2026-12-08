@@ -101,23 +101,6 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
             p.output.splits,
             split
         );
-        const int first_tile = lo / key_tile;
-        const int end_tile = lo < hi ? (hi + key_tile - 1) / key_tile : first_tile;
-        auto stage = [&](scalar_type* destination, std::int64_t offset, int t) {
-            stage_key_tile<scalar_type, page_size, head_dim, key_tile>(
-                destination,
-                request,
-                key_map,
-                lo,
-                hi,
-                offset,
-                head_dim,
-                0,
-                g,
-                t,
-                end_tile
-            );
-        };
         const int last_block = key_map(end_key - 1) / page_size;
         int settled_until = split == 0 ? 0 : first_owned_block<page_size>(key_map, lo, end_key, last_block);
         const int owned_end = first_owned_block<page_size>(key_map, hi, end_key, last_block);
@@ -128,57 +111,44 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const 
         int run_block = -1;
         float run_max = -CUDART_INF_F;
         const key_rotation rotation = load_key_rotation<head_dim>(p.rope_turns, p.k_norm_weight);
-        const auto [row_first_key, row_last_key] = row_keys(tiles);
         float out[row_blocks][value_accums<head_dim>()] = {};
-        stage(tiles.sK, p.key_offset, first_tile);
-        stage(tiles.sV, p.value_offset, first_tile);
-        for (int t = first_tile; t < end_tile; ++t) {
-            attention::cp_async_wait<1>();
-            rotate_key_tile<scalar_type, page_size, head_dim, key_tile>(
-                tiles.sK,
-                request,
-                key_map,
-                lo,
-                hi,
-                rotation,
-                t
-            );
-            __syncthreads();
-            tile_scores<scalar_type, key_tile, head_dim, bf16, attention_warps>(
-                tiles.sQ,
-                tiles.sK,
-                tiles.sS,
-                tile.used_blocks,
-                threadIdx.x >> 5
-            );
-            __syncthreads();
-            stage(tiles.sK, p.key_offset, t + 1);
-            float scores[tiles_type::row_cols];
-            const float lane_max = read_scores(tiles, t, lo, hi, row_first_key, row_last_key, p.scale, scores);
-            if (weighted) {
-                add_segment_maxima<page_size>(tiles, key_map, t, lo, hi, scores, run_block, run_max, emitted);
+        attend_key_tiles<bf16, page_size>(
+            tiles,
+            request,
+            key_map,
+            lo,
+            hi,
+            p.key_offset,
+            p.value_offset,
+            head_dim,
+            0,
+            g,
+            rotation,
+            tile.used_blocks,
+            p.scale,
+            out,
+            [&](int t, const float (&scores)[tiles_type::row_cols]) {
+                if (weighted) {
+                    add_segment_maxima<page_size>(tiles, key_map, t, lo, hi, scores, run_block, run_max, emitted);
+                }
+            },
+            [&] {
+                if (weighted && emitted + maxima_per_tile > tiles_type::slots) {
+                    settle_tile_mass<page_size>(
+                        p.mass,
+                        p.group,
+                        tiles,
+                        request,
+                        tile,
+                        p.output.tokens_per_tile,
+                        block_counters,
+                        emitted,
+                        settled_until,
+                        tiles.blocks[emitted - 1] + 1
+                    );
+                }
             }
-            update_softmax(tiles, scores, lane_max);
-            attention::cp_async_wait<1>();
-            __syncthreads();
-            accumulate_values<bf16>(tiles, tile.used_blocks, out);
-            __syncthreads();
-            stage(tiles.sV, p.value_offset, t + 1);
-            if (weighted && emitted + maxima_per_tile > tiles_type::slots) {
-                settle_tile_mass<page_size>(
-                    p.mass,
-                    p.group,
-                    tiles,
-                    request,
-                    tile,
-                    p.output.tokens_per_tile,
-                    block_counters,
-                    emitted,
-                    settled_until,
-                    tiles.blocks[emitted - 1] + 1
-                );
-            }
-        }
+        );
         if (weighted) {
             if (run_block >= 0) {
                 emit_block_maximum(tiles, run_block, run_max, emitted);
@@ -277,50 +247,26 @@ __launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_gqa(
         p.output.splits,
         split
     );
-    const int first_tile = lo / key_tile;
-    const int end_tile = lo < hi ? (hi + key_tile - 1) / key_tile : first_tile;
-    auto stage = [&](scalar_type* destination, std::int64_t offset, int t) {
-        stage_key_tile<scalar_type, page_size, head_dim, key_tile>(
-            destination,
-            request,
-            key_map,
-            lo,
-            hi,
-            offset,
-            head_dim,
-            0,
-            g,
-            t,
-            end_tile
-        );
-    };
     const key_rotation rotation = load_key_rotation<head_dim>(p.rope_turns, nullptr);
-    const auto [row_first_key, row_last_key] = row_keys(tiles);
     float out[row_blocks][value_accums<head_dim>()] = {};
-    stage(tiles.sK, p.key_offset, first_tile);
-    stage(tiles.sV, p.value_offset, first_tile);
-    for (int t = first_tile; t < end_tile; ++t) {
-        attention::cp_async_wait<1>();
-        rotate_key_tile<scalar_type, page_size, head_dim, key_tile>(tiles.sK, request, key_map, lo, hi, rotation, t);
-        __syncthreads();
-        tile_scores<scalar_type, key_tile, head_dim, bf16, attention_warps>(
-            tiles.sQ,
-            tiles.sK,
-            tiles.sS,
-            tile.used_blocks,
-            threadIdx.x >> 5
-        );
-        __syncthreads();
-        stage(tiles.sK, p.key_offset, t + 1);
-        float scores[tiles_type::row_cols];
-        const float lane_max = read_scores(tiles, t, lo, hi, row_first_key, row_last_key, p.scale, scores);
-        update_softmax(tiles, scores, lane_max);
-        attention::cp_async_wait<1>();
-        __syncthreads();
-        accumulate_values<bf16>(tiles, tile.used_blocks, out);
-        __syncthreads();
-        stage(tiles.sV, p.value_offset, t + 1);
-    }
+    attend_key_tiles<bf16, page_size>(
+        tiles,
+        request,
+        key_map,
+        lo,
+        hi,
+        p.key_offset,
+        p.value_offset,
+        head_dim,
+        0,
+        g,
+        rotation,
+        tile.used_blocks,
+        p.scale,
+        out,
+        [](int, const float (&)[tiles_type::row_cols]) {},
+        [] {}
+    );
     if (p.output.splits == 1) {
         store_output(p.output.o, p.n_q_heads, p.group, tiles, request, tile, g, out);
     } else {

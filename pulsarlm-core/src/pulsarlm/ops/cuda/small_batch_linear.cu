@@ -1,7 +1,9 @@
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/dispatch.hpp"
+#include "pulsarlm/ops/cuda/dot_products.cuh"
 #include "pulsarlm/ops/cuda/launch.cuh"
+#include "pulsarlm/ops/cuda/reductions.cuh"
 #include "pulsarlm/ops/cuda/gating.hpp"
 #include "pulsarlm/ops/cuda/small_batch_linear.hpp"
 
@@ -24,27 +26,6 @@ constexpr int rows = 4;
 }  // namespace
 
 namespace kernel {
-
-// Adds to sums[t] the dot product of 8 consecutive values of row with those of token t's row of x.
-template <typename scalar_type, int tokens>
-__device__ __forceinline__ void add_dots(
-    const scalar_type* __restrict__ row,
-    const scalar_type* __restrict__ x,
-    int64_t x_stride,
-    float (&sums)[tokens]
-) {
-    const uint4 loaded = *reinterpret_cast<const uint4*>(row);
-    const auto* weights = reinterpret_cast<const scalar_type*>(&loaded);
-#pragma unroll
-    for (int t = 0; t < tokens; t++) {
-        const uint4 x_vector = *reinterpret_cast<const uint4*>(x + t * x_stride);
-        const auto* values = reinterpret_cast<const scalar_type*>(&x_vector);
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-            sums[t] += static_cast<float>(weights[i]) * static_cast<float>(values[i]);
-        }
-    }
-}
 
 // Each CTA takes rows output columns. With gated, each column c also takes weight row half + c, and the CTA writes
 // silu(x . row c) * (x . row half + c), each rounded as at::linear and ops::cuda::silu_mul round; otherwise x . row c.
@@ -115,7 +96,7 @@ __global__ void __launch_bounds__(cta_threads) small_batch_linear(
             if constexpr (gated) {
                 const float gate = rounded<scalar_type>(dots[0]);
                 const float up = rounded<scalar_type>(dots[1]);
-                value = __fmul_rn(rounded<scalar_type>(gate / (1.0f + expf(-gate))), up);
+                value = __fmul_rn(rounded<scalar_type>(silu(gate)), up);
             }
             out[t * columns + first + r] = static_cast<scalar_type>(value);
         }

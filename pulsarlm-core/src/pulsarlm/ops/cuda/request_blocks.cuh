@@ -1,5 +1,8 @@
 #pragma once
 
+#include "pulsarlm/ops/cuda/reductions.cuh"
+#include "pulsarlm/ops/cuda/search.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -51,43 +54,6 @@ template <int page_size> __device__ __forceinline__ int key_position(const reque
 }
 
 /*!
- * @return The request of token, the largest r with request_offsets[r] at most token.
- * @pre requests is at least 1, and request_offsets[0] is at most token.
- */
-__device__ __forceinline__ int find_request(const std::int32_t* request_offsets, int requests, int token) {
-    int low = 0;
-    int high = requests;
-    while (high - low > 1) {
-        const int middle = (low + high) / 2;
-        if (request_offsets[middle] <= token) {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    return low;
-}
-
-/*!
- * @return The last of the blocks [0, blocks) that starts at most at position, or 0 when none does, where block b
- * starts at positions[b] and the starts ascend.
- * @pre blocks is at least 1.
- */
-__device__ __forceinline__ int find_block(const std::int32_t* positions, int blocks, std::int64_t position) {
-    int low = 0;
-    int high = blocks;
-    while (high - low > 1) {
-        const int middle = (low + high) / 2;
-        if (positions[middle] <= position) {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    return low;
-}
-
-/*!
  * @brief Sets block to the pointer of the block that contains token in the row whose request_block_offsets are
  * block_offsets, and index to the index of the RoPE position of token in that block.
  *
@@ -105,7 +71,7 @@ __device__ __forceinline__ void find_token_block(
     std::int64_t& block,
     int& index
 ) {
-    const int r = find_request(tokens.offsets, tokens.requests, token);
+    const int r = find_last_at_most(tokens.offsets, tokens.requests, token);
     const std::int64_t first = tokens.rope_positions[r];
     const int i = token - tokens.offsets[r];
     block = block_ptrs[block_offsets[r] + (static_cast<int>(first % page_size) + i) / page_size];
@@ -116,7 +82,7 @@ __device__ __forceinline__ void find_token_block(
  * @return The key of the request at position, which lies in one of the blocks of the request.
  */
 template <int page_size> __device__ __forceinline__ int key_at(const request_blocks& request, std::int64_t position) {
-    const int block = find_block(request.positions, request.blocks, position);
+    const int block = find_last_at_most(request.positions, request.blocks, position);
     return block * page_size + static_cast<int>(position - request.positions[block]);
 }
 
@@ -128,7 +94,7 @@ __device__ __forceinline__ int first_key_from(const request_blocks& request, std
     if (request.blocks == 0) {
         return request.key_count;
     }
-    int block = find_block(request.positions, request.blocks, position);
+    int block = find_last_at_most(request.positions, request.blocks, position);
     if (request.positions[block] + page_size - 1 < position) {
         ++block;
     }
@@ -192,14 +158,7 @@ __device__ __forceinline__ bool find_tile(
                 ? max(0, min(request_offsets[r + 1], end_token) - max(request_offsets[r], first_token))
                 : 0;
             const int tiles = (tokens + tokens_per_tile - 1) / tokens_per_tile;
-            int inclusive = tiles;
-#pragma unroll
-            for (int offset = 1; offset < 32; offset <<= 1) {
-                const int other = __shfl_up_sync(0xffffffffu, inclusive, offset);
-                if (lane >= offset) {
-                    inclusive += other;
-                }
-            }
+            const int inclusive = warp_inclusive_scan(tiles);
             const int total = __shfl_sync(0xffffffffu, inclusive, 31);
             if (tile < before + total) {
                 const int found = __ffs(__ballot_sync(0xffffffffu, before + inclusive > tile)) - 1;

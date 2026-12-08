@@ -2,6 +2,7 @@
 
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/dispatch.hpp"
+#include "pulsarlm/ops/cuda/search.cuh"
 
 #include <ATen/core/Tensor.h>
 #include <c10/util/BFloat16.h>
@@ -109,17 +110,7 @@ struct recurrent_requests {
      * @pre requests is at least 1, and token is below request_offsets[requests].
      */
     __device__ int find_request(int token) const {
-        int low = 0;
-        int high = this->requests;
-        while (high - low > 1) {
-            const int middle = (low + high) / 2;
-            if (this->request_offsets[middle] <= token) {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        return low;
+        return find_last_at_most(this->request_offsets, this->requests, token);
     }
 
     /*!

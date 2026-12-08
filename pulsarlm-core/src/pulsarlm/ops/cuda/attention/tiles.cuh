@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include "pulsarlm/ops/cuda/mma.cuh"
+#include "pulsarlm/ops/cuda/shared_memory_layout.cuh"
 
 // Shared m16n8k16 tensor-core attention tiles for the sm_120 paged-attention
 // kernels (decode + prefill). Both GEMMs run on the bf16/fp16 MMA in mma.cuh
@@ -53,24 +54,10 @@ template <int n> __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(n));
 }
 
-// Bank-conflict-free column permutation for a shared tile of row_elems 2-byte
-// elements per row. A row is row_elems/8 chunks of 16 bytes and an ldmatrix
-// quadrant addresses 8 rows at one chunk index; with a plain row-major layout
-// every row of the tile starts on the same bank and all 8 addresses collide.
-// XOR-ing the chunk index with the row's low 3 bits sends them to 8 different
-// chunk slots of the same 128-byte bank period. Both the staging store and the
-// ldmatrix load must apply it. row_elems must be a multiple of 64 so the
-// permuted chunk stays inside the row.
-template <int row_elems> __device__ __forceinline__ int swizzled_offset(int row, int col) {
-    static_assert(row_elems % 64 == 0, "the swizzle needs at least 8 chunks per row");
-    constexpr int chunk_elems = 8;
-    return row * row_elems + ((col / chunk_elems) ^ (row & 7)) * chunk_elems + col % chunk_elems;
-}
-
 // Offset of (row, col) in a tile of row_elems-element rows, permuted or not.
 template <int row_elems, bool swizzle> __device__ __forceinline__ int tile_offset(int row, int col) {
     if constexpr (swizzle) {
-        return swizzled_offset<row_elems>(row, col);
+        return cuda::kernel::swizzled_offset<row_elems>(row, col);
     }
     return row * row_elems + col;
 }

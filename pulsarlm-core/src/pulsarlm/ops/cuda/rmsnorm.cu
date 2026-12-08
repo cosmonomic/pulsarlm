@@ -2,12 +2,14 @@
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/launch.cuh"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
+#include "pulsarlm/ops/cuda/rmsnorm.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
+#include <climits>
 
 // RMSNorm over the last dimension:
 //   y = x / sqrt(mean(x^2) + eps) * weight
@@ -27,32 +29,9 @@ __global__ void rmsnorm(
 ) {
     wait_for_prior_kernels();
     allow_next_kernel();
-    const int64_t row = blockIdx.x;
-    const scalar_type* xr = x + row * dim;
-    scalar_type* yr = y + row * dim;
-
-    float local = 0.0f;
-    for (int64_t i = threadIdx.x; i < dim; i += blockDim.x) {
-        const float v = static_cast<float>(xr[i]);
-        local += v * v;
-    }
-
-    // blockDim.x is a power of two (the launcher rounds it up), so the tree
-    // reduction covers every thread.
-    extern __shared__ float shared[];
-    shared[threadIdx.x] = local;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            shared[threadIdx.x] += shared[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-
-    const float inv_rms = rsqrtf(shared[0] / static_cast<float>(dim) + static_cast<float>(eps));
-    for (int64_t i = threadIdx.x; i < dim; i += blockDim.x) {
-        yr[i] = static_cast<scalar_type>(static_cast<float>(xr[i]) * inv_rms * static_cast<float>(weight[i]));
-    }
+    extern __shared__ float sums[];
+    const int64_t offset = static_cast<int64_t>(blockIdx.x) * dim;
+    normalize_row(x + offset, weight, y + offset, dim, static_cast<float>(eps), sums);
 }
 
 }  // namespace kernel
@@ -68,6 +47,7 @@ at::Tensor rmsnorm(const at::Tensor& x, const at::Tensor& weight, double eps) {
         weight.dim() == 1 && weight.size(0) == x.size(-1),
         "rmsnorm: weight must be [dim] matching the last axis of x"
     );
+    TORCH_CHECK(x.size(-1) <= INT_MAX, "rmsnorm: the last axis of x must have at most INT_MAX elements");
     if (x.numel() == 0) {
         return at::empty_like(x);
     }

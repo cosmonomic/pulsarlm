@@ -17,10 +17,6 @@ constexpr int cta_threads = 256;
 
 namespace kernel {
 
-template <typename scalar_type> __device__ __forceinline__ float rounded_sigmoid(scalar_type logit) {
-    return rounded<scalar_type>(1.0f / (1.0f + expf(-static_cast<float>(logit))));
-}
-
 // One thread per element of x: x plus sigmoid(the row's gate logit) times y, each operation rounded as ATen rounds it.
 template <typename scalar_type>
 __global__ void sigmoid_gated_add(
@@ -38,7 +34,7 @@ __global__ void sigmoid_gated_add(
     if (index >= elements) {
         return;
     }
-    const float gate = rounded_sigmoid(gate_logits[index / columns * gate_row_stride]);
+    const float gate = rounded_sigmoid<scalar_type>(static_cast<float>(gate_logits[index / columns * gate_row_stride]));
     const float gated = rounded<scalar_type>(__fmul_rn(gate, static_cast<float>(y[index])));
     out[index] = static_cast<scalar_type>(static_cast<float>(x[index]) + gated);
 }
@@ -65,9 +61,10 @@ __global__ void sigmoid_gated(
     const int64_t column = index % columns;
     const int64_t position = index / columns;
     const int64_t gate_index = position / middle * gate_row_stride + position % middle * gate_middle_stride + column;
-    out[index] = static_cast<scalar_type>(
-        __fmul_rn(static_cast<float>(y[index]), rounded_sigmoid(gate_logits[gate_index]))
-    );
+    out[index] = static_cast<scalar_type>(__fmul_rn(
+        static_cast<float>(y[index]),
+        rounded_sigmoid<scalar_type>(static_cast<float>(gate_logits[gate_index]))
+    ));
 }
 
 // One thread per output element: silu of the gate half, rounded, times the up half, rounded.
@@ -82,7 +79,7 @@ __global__ void silu_mul(const scalar_type* __restrict__ x, scalar_type* __restr
     const int64_t token = index / n;
     const int64_t i = index % n;
     const float gate = static_cast<float>(x[token * 2 * n + i]);
-    const float activated = rounded<scalar_type>(gate / (1.0f + expf(-gate)));
+    const float activated = rounded<scalar_type>(silu(gate));
     y[index] = static_cast<scalar_type>(__fmul_rn(activated, static_cast<float>(x[token * 2 * n + n + i])));
 }
 
