@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -80,7 +81,7 @@ struct index_key_block_descriptor {
 };
 
 /*!
- * @brief A layout of blocks of a draft head that contain the keys and values of one KV head, one page per block.
+ * @brief A layout of blocks of the draft model that contain the keys and values of one KV head, one page per block.
  *
  * A block of this layout stays as long as a block of one of followed_layout_ids for the same page stays.
  */
@@ -92,9 +93,9 @@ struct draft_kv_block_descriptor {
 
 /*!
  * @brief A layout of blocks that contain the final hidden state of the model at the last position of one page, which
- * the draft head reads.
+ * the draft model reads.
  *
- * The model reports this layout only when the model has a draft head and draft_slots is above 1. A block of this
+ * The model reports this layout only when make_model builds it with a draft model and draft_slots is above 1. A block of this
  * layout stays as long as a block of one of followed_layout_ids for the same page stays.
  */
 struct hidden_state_block_descriptor {
@@ -191,28 +192,21 @@ struct batch {
     at::Tensor sequence_rope_positions;  // int32 [sequence blocks]
     /*!
      * @brief The blocks of layout d and request r are [sequence_offsets[d, r], sequence_offsets[d, r + 1]). The
-     * layouts are in the order of model::block_descriptors(), followed by draft_head::block_descriptors() when the
-     * model has a draft head.
+     * layouts are in the order of model::block_descriptors().
      */
     at::Tensor sequence_offsets;  // int32 [layouts, max_running_requests + 1]
     /*!
-     * @brief Row d contains the start of the segment of layout d in batch_output::sequence_mass and the start of the
-     * segment of layout d in batch_output::sequence_mass_norm. A layout of another kind than kv has an empty segment
+     * @brief Row d contains the start of the segment of layout d in model_output::sequence_mass and the start of the
+     * segment of layout d in model_output::sequence_mass_norm. A layout of another kind than kv has an empty segment
      * at that place. The last row contains the end of the last segment.
      */
     at::Tensor sequence_mass_offsets;  // int64 [layouts + 1, 2]
 };
 
-struct batch_output {
+struct model_output {
     /*!
-     * @brief The logits of the last min(n_r, draft_slots) input tokens of each request, in request order, where n_r
-     * is the number of input tokens of request r. The tensor has padding at the end, up to min(input tokens,
-     * max_running_requests × draft_slots) rows.
-     */
-    at::Tensor logits;  // [min(input tokens, max_running_requests × draft_slots), vocab]
-    /*!
-     * @brief The hidden state of each input token, including the padding tokens. The draft passes of the step read
-     * this tensor.
+     * @brief The hidden state of each input token after the last layer and before the final norm, including the
+     * padding tokens. lm_head and the draft model read this tensor.
      */
     at::Tensor hidden;  // [input tokens, hidden dim]
     /*!
@@ -233,39 +227,16 @@ struct batch_output {
     at::Tensor sequence_mass_norm;  // fp32 [mass norm elements]
 };
 
-class draft_head {
-  public:
-    virtual ~draft_head() = default;
-
-    /*!
-     * @brief The layouts of the blocks of the draft head on this GPU.
-     */
-    virtual std::span<const block_descriptor> block_descriptors() const = 0;
-    virtual std::size_t hidden_dim() const = 0;
-    /*!
-     * @brief Queues one draft pass on stream.
-     *
-     * Each input token of b reads the hidden state of the target model at the position before the input token. When
-     * the forward of the same step computed that position, the draft pass reads the hidden state from hidden, the
-     * batch_output::hidden of that forward. Otherwise the draft pass reads the hidden state that an earlier forward
-     * wrote into the block of the hidden state layout for the page that ends at that position. The draft pass writes
-     * the keys and values of the pass into the blocks of the draft head, and returns the logits of the pass. The mass
-     * weights of b are empty, and the draft pass measures no mass, so the mass and the norm in the result are
-     * undefined.
-     */
-    virtual batch_output draft(const batch& b, const at::Tensor& hidden, c10::cuda::CUDAStream stream) = 0;
-};
-
 class model {
   public:
     virtual ~model() = default;
 
     /*!
-     * @brief The layouts of the blocks of the model on this GPU, without the blocks of the draft head.
+     * @brief The layouts of the blocks of the model on this GPU.
      *
-     * The followed_layout_ids of a descriptor can name a layout that itself follows other layouts, of the model or
-     * of the draft head. A chain of followed layouts has at most 2 links, for example from index keys of the draft
-     * head to its keys and values and from those to the keys and values of the model. The engine throws
+     * The followed_layout_ids of a descriptor can name a layout that itself follows other layouts, of the model or of
+     * the draft model. A chain of followed layouts has at most 2 links, for example from the index keys of the draft
+     * model to its keys and values, and from those to the keys and values of the model. The engine throws
      * std::invalid_argument at construction when a chain is longer or when a followed layout id names no layout on
      * this GPU. The engine also throws std::invalid_argument at construction when the bytes of a descriptor are not a
      * positive multiple of 16.
@@ -274,16 +245,54 @@ class model {
     /*!
      * @brief Queues the work of the batch on stream, and returns before the work runs.
      *
-     * forward reads nothing on the host, so the shard can capture the whole forward in one CUDA graph per size
-     * bucket. When the model reports a hidden_state_block_descriptor, forward also writes the final hidden state of
-     * each input token at the last position of a page into the block of that layout for the page. forward can queue
-     * work on streams of the model, and joins all of that work into stream before it returns.
+     * The call reads nothing on the host, so the shard can capture it in one CUDA graph per size bucket. When the
+     * model reports a hidden_state_block_descriptor, the call also writes the final hidden state of each input token
+     * at the last position of a page into the block of that layout for the page. The call can queue work on streams
+     * of the model, and joins all of that work into stream before it returns.
      */
-    virtual batch_output forward(const batch& b, c10::cuda::CUDAStream stream) = 0;
+    virtual model_output operator()(const batch& b, c10::cuda::CUDAStream stream) = 0;
+};
+
+class lm_head {
+  public:
+    virtual ~lm_head() = default;
+
     /*!
-     * @return The draft head of the model, or null for a model without a draft head.
+     * @brief Queues the logits of the rows of hidden on stream: the final norm, the head matrix and the
+     * transformations of the architecture after it.
+     *
+     * @param hidden [input tokens, hidden dim], a model_output::hidden of the model or of the draft model.
+     * @param rows int64 [logit rows], the indices in hidden of the rows that the call computes logits for.
+     * @return [logit rows, vocabulary rows of this GPU], the logits of the token ids that vocab_rows() returns in the
+     * columns 0 to last - first, and padding columns with undefined contents after those.
      */
-    virtual pulsarlm::draft_head* draft_head() const = 0;
+    virtual at::Tensor operator()(const at::Tensor& hidden, const at::Tensor& rows, c10::cuda::CUDAStream stream) = 0;
+    /*!
+     * @return [first, last), the token ids of the columns 0 to last - first of the logits on this GPU.
+     */
+    virtual std::pair<std::int64_t, std::int64_t> vocab_rows() const = 0;
+};
+
+class draft_model {
+  public:
+    virtual ~draft_model() = default;
+
+    /*!
+     * @brief The layouts of the blocks of the draft model on this GPU, which follow the layouts of the model in the
+     * order of the batch.
+     */
+    virtual std::span<const block_descriptor> block_descriptors() const = 0;
+    /*!
+     * @brief Queues one draft pass on stream, and returns before the work runs.
+     *
+     * The pass writes its keys and values into the blocks of the draft model, and reads nothing on the host. The mass
+     * weights of pass are empty and the pass measures no mass, so the mass and the norm in the result are undefined.
+     *
+     * @param pass One input token per request with a draft, with the block tensors of the step.
+     * @param hidden [input tokens of pass, hidden dim], the hidden state at the position before each input token of
+     * pass.
+     */
+    virtual model_output operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) = 0;
 };
 
 /*!
@@ -304,6 +313,15 @@ using any_model_config = std::variant<
 std::size_t vocab_size(const any_model_config& config);
 
 /*!
+ * @brief The modules of one architecture, which share the tensors of the weights that they have in common.
+ */
+struct model_modules {
+    std::unique_ptr<pulsarlm::model> model;
+    std::unique_ptr<pulsarlm::lm_head> lm_head;
+    std::unique_ptr<pulsarlm::draft_model> draft_model;  // null for an architecture without draft layers
+};
+
+/*!
  * @param weights The weights with the names of Hugging Face, on the device of the model. When comm has more than one
  * rank, the weights are the slices of the rank of comm.
  * @param draft_slots The largest number of input tokens of one decode request, which is the pending token plus the
@@ -313,7 +331,7 @@ std::size_t vocab_size(const any_model_config& config);
  * lists a position at or past max_context_window, so a request has at most ceil(max_context_window / page_size)
  * blocks of a page layout in one step.
  */
-std::unique_ptr<model> make_model(
+model_modules make_model(
     const any_model_config& config,
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,

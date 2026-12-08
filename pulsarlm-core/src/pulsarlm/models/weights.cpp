@@ -6,14 +6,15 @@
 namespace pulsarlm::models {
 
 at::Tensor required_weight(
-    const c10::Dict<std::string, at::Tensor>& weights,
+    const std::unordered_map<std::string, at::Tensor>& weights,
     std::string_view model_name,
     const std::string& name
 ) {
-    if (!weights.contains(name)) {
+    const auto weight = weights.find(name);
+    if (weight == weights.end()) {
         throw std::invalid_argument(std::format("{}: missing weight {:?}", model_name, name));
     }
-    return weights.at(name);
+    return weight->second;
 }
 
 }  // namespace pulsarlm::models
