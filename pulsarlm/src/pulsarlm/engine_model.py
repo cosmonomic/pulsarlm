@@ -247,6 +247,7 @@ def dense_config(architecture: str, text: dict) -> ModelConfig:
         vocab_size=text["vocab_size"],
         rope=rope(text),
         rms_norm_eps=float(text["rms_norm_eps"]),
+        tie_word_embeddings=bool(text.get("tie_word_embeddings", False)),
     )
 
 

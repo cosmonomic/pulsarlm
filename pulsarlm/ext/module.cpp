@@ -345,7 +345,8 @@ PYBIND11_MODULE(pulsarlm_core, m) {
                         std::int64_t n_kv_heads,
                         std::int64_t head_dim,
                         const ops::rope_parameters& rope,
-                        double rms_norm_eps) {
+                        double rms_norm_eps,
+                        bool tie_word_embeddings) {
                 return model_config{
                     .architecture = std::move(architecture),
                     .dense_model = dense_config{
@@ -356,6 +357,7 @@ PYBIND11_MODULE(pulsarlm_core, m) {
                         .head_dim = head_dim,
                         .rope = rope,
                         .rms_norm_eps = rms_norm_eps,
+                        .tie_word_embeddings = tie_word_embeddings,
                     },
                 };
             }),
@@ -367,7 +369,8 @@ PYBIND11_MODULE(pulsarlm_core, m) {
             "n_kv_heads"_a,
             "head_dim"_a,
             "rope"_a,
-            "rms_norm_eps"_a
+            "rms_norm_eps"_a,
+            "tie_word_embeddings"_a
         )
         .def_property_readonly("rope", [](const model_config& c) { return c.dense_model.rope; });
 

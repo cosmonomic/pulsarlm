@@ -15,6 +15,7 @@ struct dense_config {
     std::int64_t head_dim;
     ops::rope_parameters rope;
     double rms_norm_eps;
+    bool tie_word_embeddings;
 };
 
 }  // namespace pulsarlm::models

@@ -285,6 +285,7 @@ class ModelConfig:
         head_dim: int,
         rope: RopeParameters,
         rms_norm_eps: float,
+        tie_word_embeddings: bool,
     ) -> None: ...
 
 class Llama3RopeScaling:

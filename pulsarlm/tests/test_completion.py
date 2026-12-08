@@ -38,6 +38,7 @@ MODEL = ModelConfig(
     vocab_size=VOCAB_SIZE,
     rope=RopeParameters(theta=1e6),
     rms_norm_eps=1e-6,
+    tie_word_embeddings=True,
 )
 
 
