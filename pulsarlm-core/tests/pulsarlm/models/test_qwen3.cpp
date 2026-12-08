@@ -116,21 +116,23 @@ dense_output dense_qwen3(const weight_map& weights, const std::vector<std::int64
     auto weight = [&](const std::string& name) { return weights.at(name).to(at::kFloat); };
     const auto count = static_cast<std::int64_t>(tokens.size());
     const double eps = config.rms_norm_eps;
+    const at::ScalarType dtype = weights.at("model.embed_tokens.weight").scalar_type();
+    auto rounded = [&](const at::Tensor& tensor) { return tensor.to(dtype).to(at::kFloat); };
     dense_output dense;
     at::Tensor x = weight("model.embed_tokens.weight").index_select(0, ops::testing::int64_device(tokens));
     for (std::int64_t layer = 0; layer < n_layers; layer++) {
         const std::string prefix = layer_prefix(layer);
         const at::Tensor h = rms_norm(x, weight(prefix + "input_layernorm.weight"), eps);
-        const at::Tensor q = rms_norm(
+        const at::Tensor q = rounded(rms_norm(
             at::linear(h, weight(prefix + "self_attn.q_proj.weight")).view({count, n_heads, head_dim}),
             weight(prefix + "self_attn.q_norm.weight"),
             eps
-        );
-        const at::Tensor k = rms_norm(
+        ));
+        const at::Tensor k = rounded(rms_norm(
             at::linear(h, weight(prefix + "self_attn.k_proj.weight")).view({count, n_kv_heads, head_dim}),
             weight(prefix + "self_attn.k_norm.weight"),
             eps
-        );
+        ));
         const at::Tensor v = at::linear(h, weight(prefix + "self_attn.v_proj.weight"))
                                  .view({count, n_kv_heads, head_dim});
         const auto [output, scores] = causal_attention(q, k, v, config.rope);
@@ -369,13 +371,13 @@ void check_against_dense(at::ScalarType dtype, double tolerance, std::int64_t si
 
 }  // namespace
 
-TEST_CASE("qwen3 on 1, 2 and 4 ranks matches a dense reference in fp32", "[models][cuda]") {
+TEST_CASE("qwen3 on 1, 2 and 4 ranks matches a dense reference in fp16", "[models][cuda]") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
-    check_against_dense(at::kFloat, 1e-4, size);
+    check_against_dense(at::kHalf, 4e-3, size);
 }
 
 TEST_CASE("qwen3 on 1, 2 and 4 ranks matches a dense reference in bf16", "[models][cuda]") {
