@@ -2,7 +2,11 @@
 
 #include "pulsarlm/communicator.hpp"
 #include "pulsarlm/model.hpp"
+#include "pulsarlm/models/attention_heads.hpp"
 #include "pulsarlm/models/dense_config.hpp"
+#include "pulsarlm/models/gqa_attention.hpp"
+#include "pulsarlm/models/swiglu_mlp.hpp"
+#include "pulsarlm/models/vocab_parallel_embedding.hpp"
 
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAStream.h>
@@ -50,29 +54,21 @@ class qwen3 final : public model {
     struct layer {
         at::Tensor input_layernorm;  // [hidden dim]
         at::Tensor post_attention_layernorm;  // [hidden dim]
-        at::Tensor q_proj;  // [local query heads × head_dim, hidden dim]
-        at::Tensor k_proj;  // [local KV heads × head_dim, hidden dim]
-        at::Tensor v_proj;  // [local KV heads × head_dim, hidden dim]
-        at::Tensor o_proj;  // [hidden dim, local query heads × head_dim]
+        at::Tensor qkv_proj;  // [(local query heads + 2 × local KV heads) × head_dim, hidden dim], q, then k, then v
         at::Tensor q_norm;  // [head_dim]
         at::Tensor k_norm;  // [head_dim]
-        at::Tensor gate_up_proj;  // [2 × local intermediate rows, hidden dim], the gate rows, then the up rows
-        at::Tensor down_proj;  // [hidden dim, local intermediate rows]
+        gqa_attention attention;
+        swiglu_mlp mlp;
     };
 
     dense_config config;
     communicator comm;
-    std::int64_t page_size;
+    attention_heads heads;
     std::int64_t draft_slots;
-    std::int64_t max_context_window;
-    std::int64_t local_query_heads;
-    std::int64_t local_kv_heads;
-    std::int64_t first_kv_head;
-    std::int64_t first_vocab_row;
     std::vector<block_descriptor> descriptors;
-    at::Tensor embed_tokens;  // [local vocabulary rows, hidden dim]
+    vocab_parallel_embedding embed_tokens;
     std::vector<layer> layers;
-    at::Tensor counters;  // int32 [gqa_counters], zero between the calls of gqa
+    at::Tensor counters;  // int32 [gqa_counters], zero between the calls of gqa_attention
 };
 
 }  // namespace pulsarlm::models
