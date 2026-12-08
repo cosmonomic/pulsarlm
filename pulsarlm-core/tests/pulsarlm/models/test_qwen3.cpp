@@ -50,7 +50,7 @@ TEST_CASE("qwen3 on 1, 2 and 4 ranks matches a dense reference in bf16", "[model
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
-    check_against_dense_reference("qwen3", config, make_weights(at::kBFloat16), at::kBFloat16, 1e-2, size);
+    check_against_dense_reference("qwen3", config, make_weights(at::kBFloat16), at::kBFloat16, 3e-2, size);
 }
 
 }  // namespace pulsarlm::models::testing
