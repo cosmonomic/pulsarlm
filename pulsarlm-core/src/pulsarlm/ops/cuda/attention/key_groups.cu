@@ -5,6 +5,7 @@
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/launch.cuh"
 #include "pulsarlm/ops/cuda/reductions.cuh"
+#include "pulsarlm/ops/cuda/rope_rotation.cuh"
 #include "pulsarlm/ops/cuda/search.cuh"
 #include "pulsarlm/ops/rope_tables.hpp"
 
@@ -20,22 +21,6 @@ namespace pulsarlm::ops::cuda::attention {
 namespace kernel {
 
 constexpr int select_threads = 1024;
-
-/*!
- * @brief Sets out_lo and out_hi to the pair (lo, hi) rotated to position as the indexer of Hugging Face rotates it,
- * with cos, sin, each product and the sum rounded to scalar_type.
- */
-template <typename scalar_type>
-__device__ __forceinline__ void
-index_rotate(float lo, float hi, std::int64_t position, std::uint64_t turns, float& out_lo, float& out_hi) {
-    float cos_a, sin_a;
-    cuda::kernel::rope_sincos_turns(static_cast<int>(position), turns, cos_a, sin_a);
-    const float c = static_cast<float>(static_cast<scalar_type>(cos_a));
-    const float s = static_cast<float>(static_cast<scalar_type>(sin_a));
-    auto rounded = [](float x) { return static_cast<float>(static_cast<scalar_type>(x)); };
-    out_lo = rounded(rounded(lo * c) + rounded(-hi * s));
-    out_hi = rounded(rounded(hi * c) + rounded(lo * s));
-}
 
 constexpr int score_warps = 8;
 
@@ -160,7 +145,7 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(const score
                 (static_cast<std::int64_t>(tile_first + token) * p.index_heads + row % p.index_heads) * index_head_dim;
             float rotated_lo;
             float rotated_hi;
-            index_rotate<scalar_type>(
+            cuda::kernel::index_rotate<scalar_type>(
                 static_cast<float>(query[pair]),
                 static_cast<float>(query[pair + pairs]),
                 tile_position + token,
@@ -210,7 +195,7 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(const score
                 for (int j = 0; j < 8; ++j) {
                     float rotated_lo;
                     float rotated_hi;
-                    index_rotate<scalar_type>(
+                    cuda::kernel::index_rotate<scalar_type>(
                         static_cast<float>(lo[j]),
                         static_cast<float>(hi[j]),
                         position,

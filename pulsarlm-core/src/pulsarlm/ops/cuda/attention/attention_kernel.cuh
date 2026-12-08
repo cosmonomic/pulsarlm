@@ -452,6 +452,9 @@ __device__ __forceinline__ int claim_cta(std::int32_t* counters) {
 
 /*!
  * @brief Counts this CTA as finished in counters[1]. The last CTA to finish sets counters[0] and counters[1] to 0.
+ *
+ * The counters pass no data between CTAs, so this function omits the fences of last_to_arrive, which cost the
+ * attention kernels about 1 us per decode launch.
  */
 __device__ __forceinline__ void release_cta(std::int32_t* counters) {
     __syncthreads();

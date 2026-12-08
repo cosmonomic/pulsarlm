@@ -127,8 +127,9 @@ constexpr int linear_rows = 2;
 
 namespace kernel {
 
-// The 8 streams' values of token t at column k: x's, or with INJECTED, x plus the block output at the column's hidden
-// index times the stream's injection weight, as hyper_connection_inject rounds them.
+// The 8 consecutive values of token t from column k to column k + 7. Without INJECTED they are the values of x. With
+// INJECTED they are x plus the block output at the hidden index of the column times the injection weight of the stream,
+// as hyper_connection_inject rounds them.
 template <typename scalar_type, bool has_injection, int streams>
 __device__ __forceinline__ void stream_values(
     const scalar_type* __restrict__ x,
@@ -160,8 +161,9 @@ __device__ __forceinline__ void stream_values(
 
 // Each CTA takes linear_rows rows of weight. One pass over the columns sums, per (token, stream), the squares of the
 // streams' values (stream_values) and their products with norm_weight and each row, so the stream's inverse RMS scales
-// the products once at the end; the CTA then writes its share of normed as stream_rmsnorm computes it and, with
-// INJECTED, of the values into summed.
+// the products once at the end. The CTA then writes its share of normed and, with INJECTED, its share of the values
+// into summed. The sum of squares runs in a different order than in kernel::stream_rmsnorm, so normed can differ from
+// the result of kernel::stream_rmsnorm in the last bit.
 template <typename scalar_type, int tokens, int streams, bool has_injection>
 __global__ void __launch_bounds__(cta_threads) stream_rmsnorm_linear(
     const scalar_type* __restrict__ x,

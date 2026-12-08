@@ -13,7 +13,6 @@
 #include "pulsarlm/ops/cuda/marlin.hpp"
 #include "pulsarlm/ops/cuda/p2p_collectives.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
-#include "pulsarlm/ops/cuda/rope.hpp"
 #include "pulsarlm/ops/cuda/routed_experts.hpp"
 #include "pulsarlm/ops/cuda/small_batch_linear.hpp"
 #include "pulsarlm/ops/gate_activation.hpp"

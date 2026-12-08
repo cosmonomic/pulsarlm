@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pulsarlm/ops/cuda/device_math.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -44,6 +46,22 @@ __device__ __forceinline__ rotated_pair<scalar_type> rope_rotate(float lo, float
         static_cast<scalar_type>(__fsub_rn(__fmul_rn(lo, cos_a), __fmul_rn(hi, sin_a))),
         static_cast<scalar_type>(__fadd_rn(__fmul_rn(hi, cos_a), __fmul_rn(lo, sin_a))),
     };
+}
+
+/*!
+ * @brief Sets out_lo and out_hi to the pair (lo, hi) rotated to position, as rope_rotate rotates it, except that cos,
+ * sin, each product and the sum round to scalar_type, as in the eager path of Hugging Face. qsa rotates the index keys
+ * and the index queries with this function.
+ */
+template <typename scalar_type>
+__device__ __forceinline__ void
+index_rotate(float lo, float hi, int64_t position, uint64_t turns, float& out_lo, float& out_hi) {
+    float cos_a, sin_a;
+    rope_sincos_turns(static_cast<int>(position), turns, cos_a, sin_a);
+    const float c = rounded<scalar_type>(cos_a);
+    const float s = rounded<scalar_type>(sin_a);
+    out_lo = rounded<scalar_type>(rounded<scalar_type>(lo * c) + rounded<scalar_type>(-hi * s));
+    out_hi = rounded<scalar_type>(rounded<scalar_type>(hi * c) + rounded<scalar_type>(lo * s));
 }
 
 }  // namespace pulsarlm::ops::cuda::kernel

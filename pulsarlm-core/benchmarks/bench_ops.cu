@@ -234,16 +234,6 @@ void bench_sigmoid_gated_add() {
     }
 }
 
-void bench_rope() {
-    for (const token_shape& s : token_shapes) {
-        const at::Tensor x = at::randn({query_heads, s.tokens, head_dim}, on_gpu(at::kBFloat16));
-        const at::Tensor positions = at::arange(decode_history, decode_history + s.tokens, on_gpu(at::kLong));
-        time_op("rope", s.phase, s.name, [&] {
-            cuda_ops::rope(x, positions, rope_theta, partial_rotary_factor, std::nullopt);
-        });
-    }
-}
-
 void bench_gumbel_race() {
     for (const token_shape& s : token_shapes) {
         if (s.phase != "decode") {
@@ -779,7 +769,6 @@ const std::vector<std::pair<std::string_view, void (*)()>> benchmarks = {
     {"hyper_connection_mix", bench_hyper_connection_mix},
     {"silu_mul", bench_silu_mul},
     {"sigmoid_gated_add", bench_sigmoid_gated_add},
-    {"rope", bench_rope},
     {"gumbel_race", bench_gumbel_race},
     {"small_batch_linear", bench_small_batch_linear},
     {"gemm_fp8_marlin", bench_gemm_fp8_marlin},
