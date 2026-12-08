@@ -27,7 +27,10 @@ class p2p_group {
 
   public:
     // One rank per entry of devices, reducing tensors of at most max_bytes; null when two of the devices cannot reach
-    // each other's memory. A device may repeat, its ranks then sharing it.
+    // each other's memory. A device may repeat, and then its ranks share it. Ranks that share a device spin on each
+    // other within one CUDA context, and a kernel that the context loads while they spin can wait for them forever. The
+    // caller therefore loads every kernel that such ranks launch before they run, for example with
+    // CUDA_MODULE_LOADING=EAGER or with one earlier launch of each kernel.
     static std::unique_ptr<p2p_group> make(std::span<const at::Device> devices, std::size_t max_bytes);
 
     p2p_group(const p2p_group&) = delete;
