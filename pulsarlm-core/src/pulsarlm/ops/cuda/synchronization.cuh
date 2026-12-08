@@ -52,4 +52,30 @@ __device__ __forceinline__ void store_release(std::uint64_t* address, std::uint6
     asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(address), "l"(value) : "memory");
 }
 
+/*!
+ * @return The index of this CTA in the order in which the CTAs start, taken from counters[0].
+ */
+__device__ __forceinline__ int claim_cta(std::int32_t* counters) {
+    __shared__ int place;
+    if (threadIdx.x == 0) {
+        place = atomicAdd(counters, 1);
+    }
+    __syncthreads();
+    return place;
+}
+
+/*!
+ * @brief Counts this CTA as finished in counters[1]. The last CTA to finish sets counters[0] and counters[1] to 0.
+ *
+ * The counters pass no data between CTAs, so this function omits the fences of last_to_arrive, which cost the
+ * attention kernels about 1 us per decode launch.
+ */
+__device__ __forceinline__ void release_cta(std::int32_t* counters) {
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(counters + 1, 1) == static_cast<int>(gridDim.x) - 1) {
+        counters[0] = 0;
+        counters[1] = 0;
+    }
+}
+
 }  // namespace pulsarlm::ops::cuda

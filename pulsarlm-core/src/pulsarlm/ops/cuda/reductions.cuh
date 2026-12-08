@@ -66,4 +66,29 @@ __device__ __forceinline__ int warp_inclusive_scan(int value) {
     return value;
 }
 
+/*!
+ * @return The sum of value over the threads [0, threadIdx.x) of the CTA, where sums holds threads / 32 entries.
+ * @pre blockDim.x is threads, and every thread of the CTA calls cta_exclusive_sum.
+ */
+template <int threads> __device__ int cta_exclusive_sum(int value, int* sums) {
+    static_assert(threads % 32 == 0 && threads / 32 <= 32, "one warp scans the warp sums");
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    const int inclusive = warp_inclusive_scan(value);
+    if (lane == 31) {
+        sums[warp] = inclusive;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int warp_total = warp_inclusive_scan(lane < threads / 32 ? sums[lane] : 0);
+        if (lane < threads / 32) {
+            sums[lane] = warp_total;
+        }
+    }
+    __syncthreads();
+    const int result = inclusive - value + (warp > 0 ? sums[warp - 1] : 0);
+    __syncthreads();
+    return result;
+}
+
 }  // namespace pulsarlm::ops::cuda::kernel

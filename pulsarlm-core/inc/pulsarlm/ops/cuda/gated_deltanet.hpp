@@ -62,7 +62,8 @@ namespace pulsarlm::ops::cuda {
  * @return [input tokens, value heads × value dim], the gated outputs in the dtype of x. The rows of the padding tokens
  * have undefined contents.
  * @throws c10::Error When a tensor has another dtype, shape or device, or is not contiguous where required, or when
- * the key dim or the value dim is not supported.
+ * the key dim or the value dim is not supported, or when max_running_requests is too large for the shared memory of
+ * a CTA.
  */
 at::Tensor gated_delta_rule(
     const at::Tensor& x,

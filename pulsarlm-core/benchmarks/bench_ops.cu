@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -311,20 +312,21 @@ struct recurrent_batch {
     std::int64_t tokens;
 };
 
-recurrent_batch make_recurrent_batch(const request_shape& s, std::int64_t block_bytes) {
+recurrent_batch
+make_recurrent_batch(std::span<const std::int64_t> token_counts, std::int64_t history, std::int64_t block_bytes) {
     std::vector<std::int64_t> request_offsets{0};
     std::vector<std::int64_t> sequence_offsets{0};
     std::vector<std::int64_t> history_positions;
     std::int64_t blocks = 0;
-    for (std::int64_t r = 0; r < s.requests; r++) {
+    for (const std::int64_t token_count : token_counts) {
         bool crosses = false;
-        for (std::int64_t position = s.history; position < s.history + s.tokens_per_request; position++) {
+        for (std::int64_t position = history; position < history + token_count; position++) {
             crosses = crosses || (position + 1) % page_size == 0;
         }
         blocks += draft_slots + 1 + (crosses ? 1 : 0);
         sequence_offsets.push_back(blocks);
-        request_offsets.push_back(request_offsets.back() + s.tokens_per_request);
-        history_positions.push_back(s.history);
+        request_offsets.push_back(request_offsets.back() + token_count);
+        history_positions.push_back(history);
     }
     recurrent_batch batch;
     batch.memory = at::zeros({blocks * block_bytes}, on_gpu(at::kByte));
@@ -342,51 +344,70 @@ recurrent_batch make_recurrent_batch(const request_shape& s, std::int64_t block_
 
 constexpr std::int64_t linear_channels = 2 * linear_key_heads * linear_key_dim + linear_value_heads * linear_value_dim;
 
-void bench_gated_delta_rule() {
+void time_gated_delta_rule(
+    const std::string& phase,
+    const std::string& name,
+    std::span<const std::int64_t> token_counts,
+    std::int64_t history
+) {
     const std::int64_t state_bytes = linear_value_heads * linear_key_dim * linear_value_dim * 4;
-    for (const request_shape& s : request_shapes) {
-        recurrent_batch batch = make_recurrent_batch(s, state_bytes);
-        const at::Tensor x = at::randn({batch.tokens, linear_channels}, on_gpu(at::kBFloat16));
-        const at::Tensor ab = at::randn({batch.tokens, 2 * linear_value_heads}, on_gpu(at::kBFloat16));
-        const at::Tensor a = ab.narrow(1, 0, linear_value_heads);
-        const at::Tensor b = ab.narrow(1, linear_value_heads, linear_value_heads);
-        const at::Tensor dt_bias = at::randn({linear_value_heads}, on_gpu(at::kFloat));
-        const at::Tensor neg_a = -at::rand({linear_value_heads}, on_gpu(at::kFloat));
-        const at::Tensor z = at::randn({batch.tokens, linear_value_heads * linear_value_dim}, on_gpu(at::kBFloat16));
-        const at::Tensor norm_weight = at::ones({linear_value_dim}, on_gpu(at::kBFloat16));
-        at::Tensor counters = at::zeros(
-            {cuda_ops::gated_delta_rule_counters(s.requests, linear_value_heads)},
-            on_gpu(at::kInt)
+    recurrent_batch batch = make_recurrent_batch(token_counts, history, state_bytes);
+    const at::Tensor x = at::randn({batch.tokens, linear_channels}, on_gpu(at::kBFloat16));
+    const at::Tensor ab = at::randn({batch.tokens, 2 * linear_value_heads}, on_gpu(at::kBFloat16));
+    const at::Tensor a = ab.narrow(1, 0, linear_value_heads);
+    const at::Tensor b = ab.narrow(1, linear_value_heads, linear_value_heads);
+    const at::Tensor dt_bias = at::randn({linear_value_heads}, on_gpu(at::kFloat));
+    const at::Tensor neg_a = -at::rand({linear_value_heads}, on_gpu(at::kFloat));
+    const at::Tensor z = at::randn({batch.tokens, linear_value_heads * linear_value_dim}, on_gpu(at::kBFloat16));
+    const at::Tensor norm_weight = at::ones({linear_value_dim}, on_gpu(at::kBFloat16));
+    at::Tensor counters = at::zeros(
+        {cuda_ops::gated_delta_rule_counters(static_cast<std::int64_t>(token_counts.size()), linear_value_heads)},
+        on_gpu(at::kInt)
+    );
+    time_op("gated_delta_rule", phase, name, [&] {
+        cuda_ops::gated_delta_rule(
+            x,
+            a,
+            b,
+            dt_bias,
+            neg_a,
+            batch.request_offsets,
+            batch.history_positions,
+            batch.block_ptrs,
+            batch.sequence_offsets,
+            page_size,
+            draft_slots,
+            0,
+            linear_key_heads,
+            z,
+            norm_weight,
+            rms_norm_eps,
+            pulsarlm::ops::gate_activation::silu,
+            counters
         );
-        time_op("gated_delta_rule", s.phase, s.name, [&] {
-            cuda_ops::gated_delta_rule(
-                x,
-                a,
-                b,
-                dt_bias,
-                neg_a,
-                batch.request_offsets,
-                batch.history_positions,
-                batch.block_ptrs,
-                batch.sequence_offsets,
-                page_size,
-                draft_slots,
-                0,
-                linear_key_heads,
-                z,
-                norm_weight,
-                rms_norm_eps,
-                pulsarlm::ops::gate_activation::silu,
-                counters
-            );
-        });
+    });
+}
+
+void bench_gated_delta_rule() {
+    for (const request_shape& s : request_shapes) {
+        time_gated_delta_rule(s.phase, s.name, std::vector<std::int64_t>(s.requests, s.tokens_per_request), s.history);
     }
+    // Requests of very different lengths, so that an unbalanced assignment of requests to CTAs shows.
+    time_gated_delta_rule("prefill", "R=4 uneven", std::vector<std::int64_t>{1792, 128, 96, 32}, 0);
+    // 32 one-token requests in a batch that the engine pads with empty requests to its default max_running_requests.
+    std::vector<std::int64_t> padded_token_counts(64, 0);
+    std::fill_n(padded_token_counts.begin(), 32, 1);
+    time_gated_delta_rule("decode", "R=32 padded", padded_token_counts, decode_history);
 }
 
 void bench_causal_conv() {
     const std::int64_t window_bytes = (linear_channels * (conv_kernel - 1) * 2 + 255) / 256 * 256;
     for (const request_shape& s : request_shapes) {
-        recurrent_batch batch = make_recurrent_batch(s, window_bytes);
+        recurrent_batch batch = make_recurrent_batch(
+            std::vector<std::int64_t>(s.requests, s.tokens_per_request),
+            s.history,
+            window_bytes
+        );
         const at::Tensor x = at::randn({batch.tokens, linear_channels}, on_gpu(at::kBFloat16));
         const at::Tensor weight = at::randn({linear_channels, 1, conv_kernel}, on_gpu(at::kBFloat16));
         time_op("causal_conv", s.phase, s.name, [&] {

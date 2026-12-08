@@ -246,30 +246,6 @@ __device__ __forceinline__ std::uint32_t score_key(float score) {
 }
 
 /*!
- * @return The sum of value over the threads [0, threadIdx.x) of the CTA, where sums holds select_threads / 32 entries.
- */
-__device__ int cta_exclusive_sum(int value, int* sums) {
-    static_assert(select_threads % 32 == 0 && select_threads / 32 <= 32, "one warp scans the warp sums");
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    const int inclusive = cuda::kernel::warp_inclusive_scan(value);
-    if (lane == 31) {
-        sums[warp] = inclusive;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        const int warp_total = cuda::kernel::warp_inclusive_scan(lane < select_threads / 32 ? sums[lane] : 0);
-        if (lane < select_threads / 32) {
-            sums[lane] = warp_total;
-        }
-    }
-    __syncthreads();
-    const int result = inclusive - value + (warp > 0 ? sums[warp - 1] : 0);
-    __syncthreads();
-    return result;
-}
-
-/*!
  * @brief The inputs of one launch of select_key_groups, where the single row of index_blocks is the index key row and
  * row k of kv_blocks belongs to KV head k.
  */
@@ -322,7 +298,7 @@ __device__ void mark_kept_blocks(
     for (int w = first; w < end; ++w) {
         count += __popc(kept[w]);
     }
-    int before = cta_exclusive_sum(count, warp_sums);
+    int before = cuda::kernel::cta_exclusive_sum<select_threads>(count, warp_sums);
     for (int w = first; w < end; ++w) {
         kept_before[w] = before;
         before += __popc(kept[w]);
@@ -415,7 +391,7 @@ __global__ void __launch_bounds__(select_threads) select_key_groups(const select
         const int digit = 255 - tid;
         const int count = tid < 256 ? static_cast<int>(histogram[digit]) : 0;
         const int wanted = remaining;
-        const int above = cta_exclusive_sum(count, warp_sums);
+        const int above = cuda::kernel::cta_exclusive_sum<select_threads>(count, warp_sums);
         if (tid < 256 && (above + count >= wanted || digit == 0) && above < wanted) {
             remaining = wanted - above;
             prefix |= static_cast<std::uint32_t>(digit) << shift;
@@ -430,7 +406,7 @@ __global__ void __launch_bounds__(select_threads) select_key_groups(const select
     for (int group = first; group < end; ++group) {
         ties += candidate(group) && score_key(row_scores[group]) == threshold;
     }
-    int tie_rank = cta_exclusive_sum(ties, warp_sums);
+    int tie_rank = cuda::kernel::cta_exclusive_sum<select_threads>(ties, warp_sums);
     for (int group = first; group < end; ++group) {
         if (!candidate(group)) {
             continue;
@@ -459,7 +435,7 @@ __global__ void __launch_bounds__(select_threads) select_key_groups(const select
     for (int w = first_word; w < end_word; ++w) {
         selected += __popc(bits[w]);
     }
-    int at = cta_exclusive_sum(selected, warp_sums);
+    int at = cuda::kernel::cta_exclusive_sum<select_threads>(selected, warp_sums);
     const std::int64_t list = static_cast<std::int64_t>(token) * p.kv_blocks.rows + k;
     std::int32_t* list_groups = p.groups + list * (p.top + 1);
     for (int w = first_word; w < end_word; ++w) {

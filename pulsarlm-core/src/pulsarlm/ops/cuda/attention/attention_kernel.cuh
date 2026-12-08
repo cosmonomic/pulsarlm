@@ -439,32 +439,6 @@ template <int head_dim> constexpr int value_accums() {
 }
 
 /*!
- * @return The index of this CTA in the order in which the CTAs start, taken from counters[0].
- */
-__device__ __forceinline__ int claim_cta(std::int32_t* counters) {
-    __shared__ int place;
-    if (threadIdx.x == 0) {
-        place = atomicAdd(counters, 1);
-    }
-    __syncthreads();
-    return place;
-}
-
-/*!
- * @brief Counts this CTA as finished in counters[1]. The last CTA to finish sets counters[0] and counters[1] to 0.
- *
- * The counters pass no data between CTAs, so this function omits the fences of last_to_arrive, which cost the
- * attention kernels about 1 us per decode launch.
- */
-__device__ __forceinline__ void release_cta(std::int32_t* counters) {
-    __syncthreads();
-    if (threadIdx.x == 0 && atomicAdd(counters + 1, 1) == static_cast<int>(gridDim.x) - 1) {
-        counters[0] = 0;
-        counters[1] = 0;
-    }
-}
-
-/*!
  * @brief The input tokens [first, first + tokens) of a request that form one query tile, where row m of the tile is
  * input token m / group of the tile and query head m % group of its KV head.
  *

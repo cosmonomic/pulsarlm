@@ -604,15 +604,42 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
     store_state(block.state(p, p.requests.last_slot(block.r)));
 }
 
-// One CTA per (request, value head, run of value columns), for the requests with more than draft_slots input tokens.
+// The CTAs claim the work items (request, value head, run of value columns) of the requests with more than draft_slots
+// input tokens from counters[0] in turn. The list of those requests follows the tile in dynamic shared memory.
 template <typename scalar_type, int key_dim>
-__global__ void __launch_bounds__(chunk_threads) delta_rule_chunk(const delta_rule_chunk_params<scalar_type> chunked) {
+__global__ void __launch_bounds__(
+    chunk_threads
+) delta_rule_chunk(const delta_rule_chunk_params<scalar_type> chunked, int32_t* counters) {
     wait_for_prior_kernels();
     allow_next_kernel();
-    const delta_rule_block block(chunked.rule, key_dim, static_cast<int>(blockIdx.x));
-    if (chunked.rule.requests.chunked(block.r)) {
-        run_chunked_item<scalar_type, key_dim>(chunked, block);
+    const delta_rule_inputs& p = chunked.rule;
+    extern __shared__ float4 shared_vectors[];
+    int* chunked_requests = reinterpret_cast<int*>(shared_vectors) +
+        delta_rule_chunk_tile<key_dim>::bytes / sizeof(int);
+    __shared__ int warp_sums[chunk_threads / 32];
+    int chunked_count = 0;
+    for (int first = 0; first < p.requests.requests; first += chunk_threads) {
+        const int r = first + static_cast<int>(threadIdx.x);
+        const int listed = r < p.requests.requests && p.requests.chunked(r) ? 1 : 0;
+        const int before = cta_exclusive_sum<chunk_threads>(listed, warp_sums);
+        if (listed == 1) {
+            chunked_requests[chunked_count + before] = r;
+        }
+        chunked_count += __syncthreads_count(listed);
     }
+    const int request_items = p.value_heads * (p.value_dim / columns);
+    const int items = chunked_count * request_items;
+    for (int k = claim_cta(counters); k < items; k = claim_cta(counters)) {
+        const delta_rule_block block(
+            p,
+            key_dim,
+            chunked_requests[k / request_items] * request_items + k % request_items
+        );
+        run_chunked_item<scalar_type, key_dim>(chunked, block);
+        // The next item writes the shared state tile, which the last stores of this item read.
+        __syncthreads();
+    }
+    release_cta(counters);
 }
 
 template <typename scalar_type> struct gate_outputs_params {
@@ -801,6 +828,16 @@ at::Tensor gated_delta_rule(
             .eps = static_cast<float>(eps),
             .activation = activation,
         };
+        constexpr auto chunk_kernel = &kernel::delta_rule_chunk<scalar_type, key_dim>;
+        const cta_shape chunk_shape{
+            .threads = chunk_threads,
+            .smem = kernel::delta_rule_chunk_tile<key_dim>::bytes + requests_count * sizeof(int),
+        };
+        TORCH_CHECK(
+            fits_shared_memory(chunk_shape.smem),
+            op,
+            ": too many requests for the shared memory of the device"
+        );
         launch<&kernel::delta_rule_step<scalar_type, key_dim>>(
             dependent,
             ctas,
@@ -815,18 +852,21 @@ at::Tensor gated_delta_rule(
                 .out = out_data,
             }
         );
-        constexpr std::size_t chunk_smem = kernel::delta_rule_chunk_tile<key_dim>::bytes;
-        launch<&kernel::delta_rule_chunk<scalar_type, key_dim>>(
+        // At most tokens / (draft_slots + 1) requests have more than draft_slots input tokens.
+        const int64_t max_chunked_items = std::min(requests_count, tokens / (draft_slots + 1)) * value_heads *
+            (value_dim / columns);
+        launch<chunk_kernel>(
             dependent,
-            ctas,
-            cta_shape{.threads = chunk_threads, .smem = chunk_smem},
+            std::max<int64_t>(1, std::min(max_chunked_items, resident_ctas<chunk_kernel>(chunk_shape))),
+            chunk_shape,
             kernel::delta_rule_chunk_params<scalar_type>{
                 .x = x_data,
                 .a = a_data,
                 .b = b_data,
                 .rule = rule,
                 .out = out_data,
-            }
+            },
+            counters.mutable_data_ptr<int32_t>() + requests_count * value_heads
         );
         if (tokens > 0) {
             launch<&kernel::gate_outputs<scalar_type>>(
@@ -847,7 +887,7 @@ at::Tensor gated_delta_rule(
 }
 
 std::int64_t gated_delta_rule_counters(std::int64_t max_running_requests, std::int64_t value_heads) {
-    return max_running_requests * value_heads;
+    return max_running_requests * value_heads + 2;
 }
 
 }  // namespace pulsarlm::ops::cuda
