@@ -53,6 +53,9 @@ make_sampling_inputs(std::span<const sampling_params> params, std::span<const sa
 // the host, so a CUDA graph can capture it.
 at::Tensor sample(const at::Tensor& logits, const sampling_inputs& inputs);
 
+// sample with the noise of stream.
+at::Tensor sample(const at::Tensor& logits, const sampling_inputs& inputs, noise_stream stream);
+
 // sample by the inputs of params and draws. Queues its work on the current stream and does not wait for it.
 at::Tensor
 sample(const at::Tensor& logits, std::span<const sampling_params> params, std::span<const sampling_draw> draws);
