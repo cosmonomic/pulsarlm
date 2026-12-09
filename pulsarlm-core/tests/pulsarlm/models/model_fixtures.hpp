@@ -209,30 +209,64 @@ struct model_schedule {
 };
 
 /*!
- * @brief The place of every block of every layout and request, for all pages of max_context_window. The blocks have
- * block_bytes each and lie in a shuffled order in memory of layouts × requests × pages blocks.
+ * @brief The number of blocks that a request holds in a recurrent state layout: its draft_slots slots, the block of the
+ * head page end and the block of a page end that a step crosses.
  */
-inline ops::testing::block_lists
-place_blocks(std::size_t layouts, const model_schedule& schedule, std::int64_t block_bytes, std::uint32_t seed) {
+inline std::int64_t recurrent_blocks(const model_schedule& schedule) {
+    return schedule.draft_slots + 2;
+}
+
+/*!
+ * @brief The place of every block of every layout and request: one block per page of max_context_window for a page
+ * layout, and recurrent_blocks for a recurrent state layout, whose blocks have the RoPE position 0. The blocks have
+ * block_bytes each and lie in a shuffled order in memory.
+ */
+inline ops::testing::block_lists place_blocks(
+    std::span<const block_descriptor> descriptors,
+    const model_schedule& schedule,
+    std::int64_t block_bytes,
+    std::uint32_t seed
+) {
     const std::size_t requests = schedule.tokens.size();
-    const auto pages = static_cast<std::size_t>(schedule.pages());
-    std::vector<std::int64_t> slots(layouts * requests * pages);
+    auto layout_blocks = [&](const block_descriptor& descriptor) {
+        return std::holds_alternative<recurrent_state_block_descriptor>(descriptor) ? recurrent_blocks(schedule)
+                                                                                    : schedule.pages();
+    };
+    std::int64_t total = 0;
+    for (const block_descriptor& descriptor : descriptors) {
+        total += layout_blocks(descriptor) * static_cast<std::int64_t>(requests);
+    }
+    std::vector<std::int64_t> slots(static_cast<std::size_t>(total));
     std::iota(slots.begin(), slots.end(), std::int64_t{0});
     std::shuffle(slots.begin(), slots.end(), std::mt19937(seed));
-    ops::testing::block_lists lists(layouts, std::vector<std::vector<ops::testing::block_place>>(requests));
+    ops::testing::block_lists lists(descriptors.size(), std::vector<std::vector<ops::testing::block_place>>(requests));
     std::size_t next_slot = 0;
-    for (std::size_t layout = 0; layout < layouts; layout++) {
+    for (std::size_t layout = 0; layout < descriptors.size(); layout++) {
+        const bool recurrent = std::holds_alternative<recurrent_state_block_descriptor>(descriptors[layout]);
         for (std::size_t request = 0; request < requests; request++) {
-            for (std::size_t page = 0; page < pages; page++) {
+            for (std::int64_t block = 0; block < layout_blocks(descriptors[layout]); block++) {
                 lists[layout][request].emplace_back(
                     slots[next_slot] * block_bytes,
-                    static_cast<std::int64_t>(page) * schedule.page_size
+                    recurrent ? 0 : block * schedule.page_size
                 );
                 next_slot++;
             }
         }
     }
     return lists;
+}
+
+/*!
+ * @brief The number of blocks of every layout in lists.
+ */
+inline std::int64_t total_blocks(const ops::testing::block_lists& lists) {
+    std::int64_t total = 0;
+    for (const auto& layout : lists) {
+        for (const auto& request : layout) {
+            total += static_cast<std::int64_t>(request.size());
+        }
+    }
+    return total;
 }
 
 inline std::int64_t block_bytes(const block_descriptor& descriptor) {
@@ -296,6 +330,39 @@ struct model_batch {
 };
 
 /*!
+ * @brief batch::request_block_offsets of a step: for each page layout the block of the first input token of each
+ * request, and 0 for a recurrent state layout, whose blocks the step finds by the slots.
+ */
+inline at::Tensor make_request_block_offsets(
+    std::span<const block_descriptor> descriptors,
+    const ops::testing::sequence_tensors& sequence,
+    const ops::testing::block_lists& step_lists,
+    const std::vector<std::int64_t>& token_counts,
+    const std::vector<std::int64_t>& first_positions,
+    const model_schedule& schedule
+) {
+    std::vector<at::Tensor> rows;
+    for (std::size_t layout = 0; layout < descriptors.size(); layout++) {
+        if (std::holds_alternative<recurrent_state_block_descriptor>(descriptors[layout])) {
+            rows.push_back(at::zeros({1, schedule.max_running_requests}, at::device(device).dtype(at::kInt)));
+            continue;
+        }
+        rows.push_back(
+            ops::testing::make_request_block_offsets(
+                sequence,
+                step_lists,
+                layout,
+                1,
+                token_counts,
+                first_positions,
+                schedule.page_size
+            )
+        );
+    }
+    return at::cat(rows).contiguous();
+}
+
+/*!
  * @brief The batch of one step of schedule over the blocks that lists places in memory.
  *
  * A request with input tokens in the step lists all its blocks of every layout, the last ones past the end of the
@@ -334,10 +401,23 @@ inline model_batch make_model_batch(
 
     ops::testing::block_lists step_lists(layouts, std::vector<std::vector<ops::testing::block_place>>(step.size()));
     for (std::size_t layout = 0; layout < layouts; layout++) {
+        const bool recurrent = std::holds_alternative<recurrent_state_block_descriptor>(descriptors[layout]);
         for (std::size_t request = 0; request < step.size(); request++) {
-            if (token_counts[request] > 0) {
-                step_lists[layout][request] = lists[layout][request];
+            if (token_counts[request] == 0) {
+                continue;
             }
+            if (!recurrent) {
+                step_lists[layout][request] = lists[layout][request];
+                continue;
+            }
+            const auto [first, last] = step[request];
+            // An input token at position p ends a page when p + 1 is a multiple of page_size.
+            const bool crosses_page_end = last / schedule.page_size > first / schedule.page_size;
+            const auto listed = static_cast<std::size_t>(schedule.draft_slots + (crosses_page_end ? 2 : 1));
+            step_lists[layout][request].assign(
+                lists[layout][request].begin(),
+                lists[layout][request].begin() + static_cast<std::ptrdiff_t>(listed)
+            );
         }
     }
     ops::testing::sequence_tensors
@@ -373,14 +453,13 @@ inline model_batch make_model_batch(
                 ),
                 .request_history_positions = ops::testing::int64_device(history_positions),
                 .request_rope_positions = ops::testing::int64_device(history_positions),
-                .request_block_offsets = ops::testing::make_request_block_offsets(
+                .request_block_offsets = make_request_block_offsets(
+                    descriptors,
                     sequence,
                     step_lists,
-                    0,
-                    layouts,
                     token_counts,
                     first_positions,
-                    schedule.page_size
+                    schedule
                 ),
                 .sequence_block_ptrs = at::cat({sequence.block_ptrs, padding_ptrs}),
                 .sequence_rope_positions = at::cat({sequence.rope_positions, padding_positions}),
@@ -424,13 +503,22 @@ struct step_result {
     at::Tensor sequence_mass;  // [mass elements]
     at::Tensor sequence_mass_norm;  // [mass norm elements]
     at::Tensor logits;  // [logit rows, vocabulary rows of this GPU]
+    /*!
+     * @brief The draft model's hidden state of each input token of the step, paired with the model's hidden state of
+     * the token before it, or zeros at position 0. Undefined without a draft model.
+     */
+    at::Tensor draft_hidden;  // [input tokens, hidden dim]
+    /*!
+     * @brief The logits of draft_hidden at the logit rows. Undefined without a draft model.
+     */
+    at::Tensor draft_logits;  // [logit rows, vocabulary rows of this GPU]
 };
 
 /*!
  * @brief What one rank reports and computes over a schedule.
  */
 struct rank_result {
-    std::vector<block_descriptor> descriptors;
+    std::vector<block_descriptor> descriptors;  // of the model, then of the draft model
     bool has_draft_model;
     std::pair<std::int64_t, std::int64_t> vocab_rows;
     ops::testing::block_lists lists;  // [layouts][requests][pages]
@@ -469,7 +557,9 @@ template <typename body_type> void on_every_rank(std::size_t ranks, body_type bo
 
 /*!
  * @brief Builds the model of every rank with make_model from weights[rank] and runs every step of schedule on it,
- * with the ranks on threads of one GPU. One set of weights runs on one GPU without a communicator group.
+ * with the ranks on threads of one GPU. One set of weights runs on one GPU without a communicator group. With a draft
+ * model, each step also runs one draft pass over the input tokens of the step, each with the model's hidden state of
+ * the token before it, and the batch lists the draft layouts after those of the model.
  */
 inline std::vector<rank_result>
 run_schedule(const any_model_config& config, const std::vector<weight_map>& weights, const model_schedule& schedule) {
@@ -488,20 +578,45 @@ run_schedule(const any_model_config& config, const std::vector<weight_map>& weig
             static_cast<std::size_t>(schedule.max_context_window)
         );
         rank_result& result = results[rank];
-        const std::span<const block_descriptor> descriptors = modules.model->block_descriptors();
-        result.descriptors.assign(descriptors.begin(), descriptors.end());
+        const std::span<const block_descriptor> model_descriptors = modules.model->block_descriptors();
+        result.descriptors.assign(model_descriptors.begin(), model_descriptors.end());
+        if (modules.draft_model) {
+            const std::span<const block_descriptor> draft_descriptors = modules.draft_model->block_descriptors();
+            result.descriptors.insert(result.descriptors.end(), draft_descriptors.begin(), draft_descriptors.end());
+        }
+        const std::span<const block_descriptor> descriptors = result.descriptors;
         result.has_draft_model = modules.draft_model != nullptr;
         result.vocab_rows = modules.lm_head->vocab_rows();
         const std::int64_t bytes = largest_block_bytes(descriptors);
-        result.lists = place_blocks(descriptors.size(), schedule, bytes, static_cast<std::uint32_t>(rank) + 1);
-        const ops::testing::block_memory memory(
-            static_cast<std::int64_t>(descriptors.size() * schedule.tokens.size()) * schedule.pages() * bytes
-        );
+        result.lists = place_blocks(descriptors, schedule, bytes, static_cast<std::uint32_t>(rank) + 1);
+        const ops::testing::block_memory memory(total_blocks(result.lists) * bytes);
+        // The model's hidden state of the last input token of each request so far.
+        std::vector<at::Tensor> previous_hidden(schedule.tokens.size());
         for (const std::vector<request_chunk>& step : schedule.steps) {
             model_batch batch = make_model_batch(descriptors, memory, result.lists, schedule, step);
             const model_output output = (*modules.model)(batch.b, stream);
             const at::Tensor rows = ops::testing::int64_device(logit_rows(batch.request_offsets, schedule.draft_slots));
             const at::Tensor logits = (*modules.lm_head)(output.hidden, rows, stream);
+            at::Tensor draft_hidden;
+            at::Tensor draft_logits;
+            if (modules.draft_model) {
+                at::Tensor before = at::zeros_like(output.hidden);
+                for (std::size_t request = 0; request < step.size(); request++) {
+                    const std::int64_t first_row = batch.request_offsets[request];
+                    const std::int64_t count = batch.request_offsets[request + 1] - first_row;
+                    if (count == 0) {
+                        continue;
+                    }
+                    if (previous_hidden[request].defined()) {
+                        before[first_row].copy_(previous_hidden[request]);
+                    }
+                    before.narrow(0, first_row + 1, count - 1).copy_(output.hidden.narrow(0, first_row, count - 1));
+                    previous_hidden[request] = output.hidden[first_row + count - 1].clone();
+                }
+                const model_output drafted = (*modules.draft_model)(batch.b, before, stream);
+                draft_hidden = drafted.hidden.cpu().to(at::kFloat);
+                draft_logits = (*modules.lm_head)(drafted.hidden, rows, stream).cpu().to(at::kFloat);
+            }
             result.steps.push_back(
                 step_result{
                     .batch = std::move(batch),
@@ -509,6 +624,8 @@ run_schedule(const any_model_config& config, const std::vector<weight_map>& weig
                     .sequence_mass = output.sequence_mass.cpu(),
                     .sequence_mass_norm = output.sequence_mass_norm.cpu(),
                     .logits = logits.cpu().to(at::kFloat),
+                    .draft_hidden = draft_hidden,
+                    .draft_logits = draft_logits,
                 }
             );
         }
