@@ -21,9 +21,15 @@ struct sampling_draw {
 // seed, or a nondeterministic one without it.
 std::uint64_t sampling_seed(std::optional<std::uint64_t> seed);
 
+/*!
+ * @brief The independent random streams of sampling.
+ */
+enum class noise_stream { target, draft, acceptance };
+
 // The device tensors a sample draws by: per row its temperature (fp32, 0 for argmax), top_k (int64, the largest int64
-// keeps every token) and top_p (fp32, 2 keeps every token), its seed then its draw count (int64 [2, rows]), and whether any drawing
-// row keeps fewer tokens than the vocabulary.
+// keeps every token) and top_p (fp32, 2 keeps every token), its seed then its draw count (int64 [2, rows]), and whether
+// any drawing row keeps fewer tokens than the vocabulary. In a step, the rows are the requests, and a draw count is the
+// index of the first token that the request generates in the step.
 struct sampling_inputs {
     at::Tensor temperatures;
     at::Tensor top_k;

@@ -3,6 +3,7 @@
 #include <ATen/core/Tensor.h>
 
 #include <cstdint>
+#include <optional>
 #include <variant>
 
 #include "pulsarlm/models/fp8_block.hpp"
@@ -30,6 +31,14 @@ class linear {
     // weight float8_e4m3fn [N, K]; W[n, k] = weight[n, k] * scale[n / block_n, k / group_size], scale
     // [ceil(N / block_n), K / group_size]. x is bf16 or fp16.
     static linear fp8(const at::Tensor& weight, const at::Tensor& scale, std::int64_t block_n, std::int64_t group_size);
+
+    /*!
+     * @brief A dense linear of weight without scale, or an fp8 linear of weight and scale in blocks of block.
+     *
+     * @throws std::invalid_argument When scale is given without block.
+     */
+    static linear
+    make(const at::Tensor& weight, const std::optional<at::Tensor>& scale, const std::optional<fp8_block>& block);
 
     at::Tensor apply(const at::Tensor& x) const;
 };

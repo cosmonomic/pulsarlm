@@ -12,9 +12,51 @@
 namespace pulsarlm::core {
 
 /*!
- * @brief Verifies the drafts of each request against the logits of the model by rejection sampling, and draws the
- * token after the accepted drafts. The logits and the draft logits are split by vocabulary rows over the GPUs of a
- * communicator.
+ * @brief The tensors of one step that the verification reads.
+ */
+struct verification_inputs {
+    /*!
+     * @brief The logits of the last min(n_r, draft_slots) input tokens of each request in request order, where n_r is
+     * the number of input tokens of request r.
+     */
+    at::Tensor logits;  // [rows, vocabulary rows of this GPU]
+    /*!
+     * @brief The draft tokens that draft_sampler returned in the previous step.
+     */
+    at::Tensor draft_tokens;  // int64 [max_running_requests, drafts]
+    /*!
+     * @brief The draft logits of those draft tokens.
+     */
+    at::Tensor draft_logits;  // [max_running_requests, drafts, vocabulary rows of this GPU]
+    /*!
+     * @brief The number of draft tokens of each request in this step, which is 0 for a request without draft tokens.
+     */
+    at::Tensor draft_counts;  // int32 [max_running_requests]
+    /*!
+     * @brief The tokens after which a request accepts no more tokens, possibly none.
+     */
+    at::Tensor stop_tokens;  // int64 [stop tokens]
+    /*!
+     * @brief The largest number of tokens that each request accepts.
+     */
+    at::Tensor max_accepted;  // int32 [max_running_requests]
+};
+
+struct verification_output {
+    /*!
+     * @brief The number of accepted draft tokens of each request.
+     */
+    at::Tensor accepted_count;  // int32 [max_running_requests]
+    /*!
+     * @brief The token after the accepted draft tokens of each request.
+     */
+    at::Tensor next_tokens;  // int64 [max_running_requests]
+};
+
+/*!
+ * @brief Verifies the draft tokens of each request against the logits of the model by rejection sampling, and draws
+ * the token after the accepted draft tokens. The logits and the draft logits are split by vocabulary rows over the GPUs
+ * of a communicator.
  */
 class rejection_sampler {
   public:
@@ -27,32 +69,17 @@ class rejection_sampler {
     /*!
      * @brief Queues the verification on stream, and reads nothing on the host.
      *
-     * A draft d is accepted with the probability min(1, p(d) / q(d)), where p and q are the distributions that inputs
-     * gives for the logits and for the draft logits. After the first rejected draft, the next token is drawn from
-     * max(0, p - q), normalized. After the last accepted draft, the next token is drawn from p of the row after it.
-     * Accepting stops after the first stop token and at max_accepted tokens.
+     * A draft token d is accepted with the probability min(1, p(d) / q(d)), where p and q are the distributions that
+     * sampling gives for the logits and for the draft logits. After the first rejected draft token, the next token is
+     * drawn from max(0, p - q), normalized. After the last accepted draft token, the next token is drawn from p of the
+     * input token after it. Accepting stops after the first stop token and at max_accepted tokens.
      *
-     * @param logits [rows, vocabulary rows of this GPU], the logits of the last min(n_r, draft_slots) input tokens of
-     * each request in request order, where n_r is the number of input tokens of request r.
-     * @param drafts int64 [max_running_requests, drafts], the drafts that draft_sampler returned in the previous step.
-     * @param draft_logits [max_running_requests, drafts, vocabulary rows of this GPU], their draft logits.
-     * @param draft_counts int32 [max_running_requests], the number of drafts of each request in this step, which is 0
-     * for a request without drafts.
-     * @param stop_tokens int64 [stop tokens], possibly empty.
-     * @param max_accepted int32 [max_running_requests], the largest number of tokens that each request accepts.
-     * @return int32 [max_running_requests], the number of accepted drafts of each request, and int64
-     * [max_running_requests], the next token of each request.
+     * With the draw count c of a request in sampling, draft token j and its acceptance test use the draw count c + j,
+     * a draw from max(0, p - q) at draft token j uses c + j, and the draw after all draft tokens uses c + the number of
+     * draft tokens. The acceptance tests use noise_stream::acceptance, and the draws noise_stream::target.
      */
-    std::pair<at::Tensor, at::Tensor> operator()(
-        const at::Tensor& logits,
-        const at::Tensor& drafts,
-        const at::Tensor& draft_logits,
-        const at::Tensor& draft_counts,
-        const at::Tensor& stop_tokens,
-        const at::Tensor& max_accepted,
-        const sampling_inputs& inputs,
-        c10::cuda::CUDAStream stream
-    );
+    verification_output
+    operator()(const verification_inputs& inputs, const sampling_inputs& sampling, c10::cuda::CUDAStream stream);
 
   private:
     communicator comm;

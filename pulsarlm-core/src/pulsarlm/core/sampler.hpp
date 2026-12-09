@@ -20,8 +20,9 @@ class sampler {
     /*!
      * @param vocab_rows [first, last), the token ids of the columns of the logits on this GPU, as lm_head::vocab_rows()
      * returns them.
+     * @param stream The random stream of the draws.
      */
-    sampler(communicator&& comm, std::pair<std::int64_t, std::int64_t> vocab_rows);
+    sampler(communicator&& comm, std::pair<std::int64_t, std::int64_t> vocab_rows, noise_stream stream);
 
     /*!
      * @brief Queues the draws on stream, and reads nothing on the host.
@@ -34,6 +35,7 @@ class sampler {
   private:
     communicator comm;
     std::pair<std::int64_t, std::int64_t> vocab_rows;
+    noise_stream stream;
 };
 
 }  // namespace pulsarlm::core

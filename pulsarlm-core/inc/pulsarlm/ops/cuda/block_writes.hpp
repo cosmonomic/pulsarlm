@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/core/Tensor.h>
+#include <c10/core/ScalarType.h>
 
 #include <cstdint>
 
@@ -126,6 +127,35 @@ void write_hidden_states(
     const at::Tensor& sequence_block_ptrs,
     std::int64_t page_size,
     std::int64_t offset
+);
+
+/*!
+ * @brief Queues on the current stream one kernel that reads, for each request r with reads[r] set, the hidden state
+ * at the position before its first input token from the block of the hidden state layout for that page.
+ *
+ * The block is sequence_block_ptrs[request_block_offsets[r] - 1], and the hidden state lies at offset bytes in it. A
+ * request whose first input token is at RoPE position 0 reads zeros, and a request without reads[r] has undefined
+ * contents.
+ *
+ * @param reads bool [max_running_requests].
+ * @param request_rope_positions int64 [max_running_requests].
+ * @param request_block_offsets int32 [max_running_requests], the row of the hidden state layout.
+ * @param sequence_block_ptrs int64 [sequence blocks].
+ * @param offset The byte offset of the hidden state in a block.
+ * @pre For each request r with reads[r] set and a first input token past position 0, that token starts a page, and
+ * the block of the page before it lies right before request_block_offsets[r] in sequence_block_ptrs.
+ * @pre Every block pointer plus offset is a multiple of 16 bytes.
+ * @return [max_running_requests, hidden_dim] in dtype.
+ * @throws c10::Error When a tensor has another dtype, shape or device.
+ */
+at::Tensor read_hidden_states(
+    const at::Tensor& reads,
+    const at::Tensor& request_rope_positions,
+    const at::Tensor& request_block_offsets,
+    const at::Tensor& sequence_block_ptrs,
+    std::int64_t offset,
+    std::int64_t hidden_dim,
+    at::ScalarType dtype
 );
 
 /*!
