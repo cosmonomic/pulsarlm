@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -88,10 +89,12 @@ gated_mlp<ops::activation::silu> swiglu_mlp(
  * @brief The MoE MLP named with prefix: the router gate, the routed experts experts.gate_up_proj and experts.down_proj,
  * the shared expert shared_expert.* and its gate shared_expert_gate, with dense weights.
  *
+ * @param model_name The name of the model in the messages of the exceptions.
  * @throws std::invalid_argument When a weight is missing or has other sizes than hidden_dim and the router give, or when
  * the held experts are neither all experts nor their share over the GPUs of comm.
  */
 qwen3_5_moe_mlp moe_mlp(
+    std::string_view model_name,
     const std::unordered_map<std::string, at::Tensor>& weights,
     const std::string& prefix,
     std::int64_t top_k,

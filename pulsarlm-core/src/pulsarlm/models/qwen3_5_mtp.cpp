@@ -72,7 +72,7 @@ qwen3_5_moe_mlp layer_mlp(
     at::Device,
     const communicator& comm
 ) {
-    return moe_mlp(weights, layer_prefix + "mlp.", config.num_experts_per_tok, config.hidden_size, comm);
+    return moe_mlp(model_name, weights, layer_prefix + "mlp.", config.num_experts_per_tok, config.hidden_size, comm);
 }
 
 }  // namespace

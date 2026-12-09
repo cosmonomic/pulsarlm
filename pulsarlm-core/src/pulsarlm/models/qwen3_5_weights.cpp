@@ -249,6 +249,7 @@ gated_mlp<ops::activation::silu> swiglu_mlp(
 }
 
 qwen3_5_moe_mlp moe_mlp(
+    std::string_view model_name,
     const std::unordered_map<std::string, at::Tensor>& weights,
     const std::string& prefix,
     std::int64_t top_k,

@@ -5,6 +5,8 @@
 #include "pulsarlm/models/qwen2.hpp"
 #include "pulsarlm/models/qwen3_5.hpp"
 #include "pulsarlm/models/qwen3_5_mtp.hpp"
+#include "pulsarlm/models/qwen4_exp.hpp"
+#include "pulsarlm/models/qwen4_exp_mtp.hpp"
 #include "pulsarlm/models/qwen3.hpp"
 #include "pulsarlm/models/vocab_parallel_lm_head.hpp"
 #include "pulsarlm/models/weights.hpp"
@@ -21,10 +23,6 @@
 namespace pulsarlm {
 
 namespace {
-
-std::invalid_argument not_ported(const std::string& architecture) {
-    return std::invalid_argument(architecture + " is not ported yet");
-}
 
 template <typename model_type>
 std::unique_ptr<model> make_dense(
@@ -74,6 +72,47 @@ model_modules make_qwen3_5(
         drafts && draft_slots > 1
     );
     std::unique_ptr<pulsarlm::draft_model> draft = drafts ? std::make_unique<models::qwen3_5_mtp_model<config_type>>(
+                                                                config,
+                                                                weights,
+                                                                model->block_descriptors(),
+                                                                std::move(draft_comm),
+                                                                static_cast<std::int64_t>(page_size),
+                                                                static_cast<std::int64_t>(max_context_window)
+                                                            )
+                                                          : nullptr;
+    return model_modules{
+        .model = std::move(model),
+        .lm_head = std::move(lm_head),
+        .draft_model = std::move(draft),
+    };
+}
+
+model_modules make_qwen4_exp(
+    const models::qwen4_exp_config& config,
+    const std::unordered_map<std::string, at::Tensor>& weights,
+    communicator&& comm,
+    std::size_t page_size,
+    std::size_t draft_slots,
+    std::size_t max_running_requests,
+    std::size_t max_context_window
+) {
+    const bool drafts = weights.contains("mtp.fc_embedding.weight");
+    const at::Tensor head = weights.contains("lm_head.weight")
+        ? weights.at("lm_head.weight")
+        : models::required_weight(weights, "qwen4_exp", "model.language_model.embed_tokens.weight");
+    auto lm_head = std::make_unique<models::vocab_parallel_lm_head>(head, std::nullopt, config.vocab_size, comm);
+    communicator draft_comm = comm;
+    auto model = std::make_unique<models::qwen4_exp>(
+        config,
+        weights,
+        std::move(comm),
+        static_cast<std::int64_t>(page_size),
+        static_cast<std::int64_t>(draft_slots),
+        static_cast<std::int64_t>(max_running_requests),
+        static_cast<std::int64_t>(max_context_window),
+        drafts && draft_slots > 1
+    );
+    std::unique_ptr<pulsarlm::draft_model> draft = drafts ? std::make_unique<models::qwen4_exp_mtp>(
                                                                 config,
                                                                 weights,
                                                                 model->block_descriptors(),
@@ -222,7 +261,15 @@ model_modules make_model(
             max_context_window
         );
     }
-    throw not_ported("qwen4_exp");
+    return make_qwen4_exp(
+        std::get<models::qwen4_exp_config>(config),
+        weights,
+        std::move(comm),
+        page_size,
+        draft_slots,
+        max_running_requests,
+        max_context_window
+    );
 }
 
 }  // namespace pulsarlm
