@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pulsarlm/ops/gate_activation.hpp"
+#include "pulsarlm/ops/activation.hpp"
 
 #include <ATen/core/Tensor.h>
 
@@ -18,8 +18,9 @@ namespace pulsarlm::ops::cuda {
  * head h reads key head h / (value heads / key_heads). The op normalizes the queries and the keys by their L2 norm,
  * with 1e-6 added to the sum of squares, and scales the queries by 1 / sqrt(key dim). The state of value head h decays
  * by exp(neg_a[h] × softplus(a + dt_bias[h])) and learns at the rate sigmoid(b) rounded to the dtype of x. The output o
- * of each value head, rounded to the dtype of x, leaves as norm_weight × RMSNorm(o) × activation(z), where the
- * normalized o and its product with norm_weight are each rounded to the dtype of x.
+ * of each value head, rounded to the dtype of x, leaves as norm_weight × RMSNorm(o) × gate_activation(z), where
+ * gate_activation(z) is the activation gate_activation of z, and where the normalized o and its product with
+ * norm_weight are each rounded to the dtype of x.
  *
  * The blocks of request r are sequence_block_ptrs[e .. sequence_offsets[r + 1]) with e = sequence_offsets[r]: the
  * draft_slots slots e .. e + draft_slots - 1, then the block of the head page end at e + draft_slots, and then, when
@@ -53,7 +54,6 @@ namespace pulsarlm::ops::cuda {
  * @param z [input tokens, value heads × value dim] in the dtype of x. Each row is contiguous.
  * @param norm_weight [value dim], contiguous, in the dtype of x.
  * @param eps The epsilon of the RMSNorm.
- * @param activation The activation of z.
  * @param counters int32 [at least gated_delta_rule_counters(max_running_requests, value heads)] zeros. The op leaves
  * the counters zero.
  * @pre Every block pointer plus state_offset is a multiple of 16 bytes.
@@ -65,6 +65,7 @@ namespace pulsarlm::ops::cuda {
  * the key dim or the value dim is not supported, or when max_running_requests is too large for the shared memory of
  * a CTA.
  */
+template <activation gate_activation>
 at::Tensor gated_delta_rule(
     const at::Tensor& x,
     const at::Tensor& a,
@@ -82,7 +83,46 @@ at::Tensor gated_delta_rule(
     const at::Tensor& z,
     const at::Tensor& norm_weight,
     double eps,
-    gate_activation activation,
+    at::Tensor& counters
+);
+template <>
+at::Tensor gated_delta_rule<activation::silu>(
+    const at::Tensor& x,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& dt_bias,
+    const at::Tensor& neg_a,
+    const at::Tensor& request_offsets,
+    const at::Tensor& request_history_positions,
+    const at::Tensor& sequence_block_ptrs,
+    const at::Tensor& sequence_offsets,
+    std::int64_t page_size,
+    std::int64_t draft_slots,
+    std::int64_t state_offset,
+    std::int64_t key_heads,
+    const at::Tensor& z,
+    const at::Tensor& norm_weight,
+    double eps,
+    at::Tensor& counters
+);
+template <>
+at::Tensor gated_delta_rule<activation::sigmoid>(
+    const at::Tensor& x,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& dt_bias,
+    const at::Tensor& neg_a,
+    const at::Tensor& request_offsets,
+    const at::Tensor& request_history_positions,
+    const at::Tensor& sequence_block_ptrs,
+    const at::Tensor& sequence_offsets,
+    std::int64_t page_size,
+    std::int64_t draft_slots,
+    std::int64_t state_offset,
+    std::int64_t key_heads,
+    const at::Tensor& z,
+    const at::Tensor& norm_weight,
+    double eps,
     at::Tensor& counters
 );
 

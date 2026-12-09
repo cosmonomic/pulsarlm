@@ -71,19 +71,19 @@ delta_reference reference_delta_rule(
 }
 
 /*!
- * @brief norm_weight × RMSNorm(o) × activation(z) of each value head output o [input tokens, value heads, value dim],
- * as [input tokens, value heads × value dim].
+ * @brief norm_weight × RMSNorm(o) × gate_activation(z) of each value head output o [input tokens, value heads,
+ * value dim], as [input tokens, value heads × value dim].
  */
 at::Tensor reference_output_gate(
     const at::Tensor& o,
     const at::Tensor& z,
     const at::Tensor& norm_weight,
-    gate_activation activation
+    activation gate_activation
 ) {
     at::Tensor normed = o.to(at::kFloat);
     normed = normed * at::rsqrt(normed.pow(2).mean(-1, true) + eps);
     const at::Tensor gate_input = z.to(at::kFloat).view(o.sizes());
-    const at::Tensor gate = activation == gate_activation::silu ? at::silu(gate_input) : at::sigmoid(gate_input);
+    const at::Tensor gate = gate_activation == activation::silu ? at::silu(gate_input) : at::sigmoid(gate_input);
     return ((norm_weight * normed.to(o.scalar_type())).to(at::kFloat) * gate).to(o.scalar_type()).flatten(1);
 }
 
@@ -102,11 +102,11 @@ struct delta_inputs {
     at::Tensor neg_a;
     at::Tensor z;
     at::Tensor norm_weight;
-    gate_activation activation;
+    activation gate_activation;
 };
 
 delta_inputs
-random_inputs(const recurrent_case& c, at::ScalarType dtype, std::int64_t key_dim, gate_activation activation) {
+random_inputs(const recurrent_case& c, at::ScalarType dtype, std::int64_t key_dim, activation gate_activation) {
     const auto options = at::device(device).dtype(dtype);
     const auto fp32 = at::device(device).dtype(at::kFloat);
     const std::int64_t tokens = c.total_tokens();
@@ -118,7 +118,7 @@ random_inputs(const recurrent_case& c, at::ScalarType dtype, std::int64_t key_di
         -(at::randn({value_heads}, fp32) * 0.5).exp(),
         at::randn({tokens, value_heads * value_dim}, options),
         at::randn({value_dim}, options),
-        activation,
+        gate_activation,
     };
 }
 
@@ -141,7 +141,14 @@ struct delta_batch {
     }
 
     at::Tensor run(const delta_inputs& in) {
-        return cuda::gated_delta_rule(
+        if (in.gate_activation == activation::silu) {
+            return this->run_with_activation<activation::silu>(in);
+        }
+        return this->run_with_activation<activation::sigmoid>(in);
+    }
+
+    template <activation gate_activation> at::Tensor run_with_activation(const delta_inputs& in) {
+        return cuda::gated_delta_rule<gate_activation>(
             in.x,
             in.a,
             in.b,
@@ -158,7 +165,6 @@ struct delta_batch {
             in.z,
             in.norm_weight,
             eps,
-            in.activation,
             this->counters
         );
     }
@@ -183,9 +189,9 @@ struct delta_batch {
  * @brief Runs gated_delta_rule on a random batch and requires the gated outputs of the input tokens, the states of the
  * blocks that the op defines, every other byte of the memory unchanged, and the counters zero.
  */
-void check_delta_rule(const recurrent_case& c, at::ScalarType dtype, std::int64_t key_dim, gate_activation activation) {
+void check_delta_rule(const recurrent_case& c, at::ScalarType dtype, std::int64_t key_dim, activation gate_activation) {
     delta_batch b(c, key_dim);
-    const delta_inputs in = random_inputs(c, dtype, key_dim, activation);
+    const delta_inputs in = random_inputs(c, dtype, key_dim, gate_activation);
     const at::Tensor out = b.run(in);
     REQUIRE(out.scalar_type() == dtype);
     REQUIRE((out.sizes() == at::IntArrayRef{c.total_tokens(), value_heads * value_dim}));
@@ -210,7 +216,7 @@ void check_delta_rule(const recurrent_case& c, at::ScalarType dtype, std::int64_
             start
         );
         const at::Tensor
-            gated = reference_output_gate(reference.out, in.z.narrow(0, first, n), in.norm_weight, activation);
+            gated = reference_output_gate(reference.out, in.z.narrow(0, first, n), in.norm_weight, gate_activation);
         CAPTURE(request);
         REQUIRE(at::allclose(out.narrow(0, first, n), gated, tolerance, tolerance));
         if (n <= c.draft_slots) {
@@ -250,10 +256,10 @@ TEST_CASE(
     const at::ScalarType dtype = GENERATE(at::kFloat, at::kBFloat16);
     const std::int64_t key_dim = GENERATE(32, 128, 256);
     const recurrent_case c = GENERATE(decode_case(1), decode_case(3), mixed_case(), prefill_case());
-    const gate_activation activation = GENERATE(gate_activation::silu, gate_activation::sigmoid);
+    const activation gate_activation = GENERATE(activation::silu, activation::sigmoid);
     CAPTURE(dtype, key_dim, c.draft_slots, c.token_counts);
     at::manual_seed(3);
-    check_delta_rule(c, dtype, key_dim, activation);
+    check_delta_rule(c, dtype, key_dim, gate_activation);
 }
 
 TEST_CASE("gated_delta_rule reads the rows of a, b and z wherever they lie") {
@@ -264,7 +270,7 @@ TEST_CASE("gated_delta_rule reads the rows of a, b and z wherever they lie") {
     const recurrent_case c = mixed_case();
     const std::int64_t key_dim = 64;
     const auto options = at::device(device).dtype(at::kBFloat16);
-    const delta_inputs packed_inputs = random_inputs(c, at::kBFloat16, key_dim, gate_activation::sigmoid);
+    const delta_inputs packed_inputs = random_inputs(c, at::kBFloat16, key_dim, activation::sigmoid);
     const at::Tensor gates = at::randn({c.total_tokens(), 2 * value_heads + value_heads * value_dim + 3}, options);
     gates.narrow(1, 0, value_heads).copy_(packed_inputs.a);
     gates.narrow(1, value_heads, value_heads).copy_(packed_inputs.b);

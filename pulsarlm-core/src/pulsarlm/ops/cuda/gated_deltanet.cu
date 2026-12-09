@@ -34,13 +34,12 @@ template <typename scalar_type> struct output_gate {
     int64_t z_row_stride;
     const scalar_type* weight;
     float eps;
-    gate_activation activation;
 };
 
-// y = weight * RMSNorm(x) * activation(z) over dim elements, the normalized x and its product with weight each rounded
-// to scalar_type, the CTA's threads striding them. blockDim.x is a power of two and sums holds blockDim.x floats. y may
-// be x.
-template <typename scalar_type>
+// y = weight * RMSNorm(x) * activation_function(z) over dim elements, the normalized x and its product with weight
+// each rounded to scalar_type, the CTA's threads striding them. blockDim.x is a power of two and sums holds blockDim.x
+// floats. y may be x.
+template <typename scalar_type, float (*activation_function)(float)>
 __device__ void gate_row(
     const scalar_type* x,
     const scalar_type* __restrict__ z,
@@ -59,7 +58,7 @@ __device__ void gate_row(
         const float normed = rounded<scalar_type>(static_cast<float>(x[i]) * inv_rms);
         const float scaled = rounded<scalar_type>(static_cast<float>(ldg(gate.weight + i)) * normed);
         const float g = static_cast<float>(ldg(z + i));
-        y[i] = static_cast<scalar_type>(scaled * (gate.activation == gate_activation::silu ? silu(g) : sigmoid(g)));
+        y[i] = static_cast<scalar_type>(scaled * activation_function(g));
     }
 }
 
@@ -147,7 +146,7 @@ template <typename scalar_type> struct delta_rule_step_params {
 // each input token t written into slot draft_slots - n + t. One CTA per (request, value head, run of value columns);
 // step_lanes lanes keep a column, lane l of them its rows 32 i + 4 l + e, e < 4. The last CTA of a (request, value
 // head) to finish gates the head's outputs.
-template <typename scalar_type, int key_dim>
+template <typename scalar_type, int key_dim, float (*activation_function)(float)>
 __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule_step_params<scalar_type> step) {
     wait_for_prior_kernels();
     allow_next_kernel();
@@ -253,7 +252,7 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
         __shared__ float sums[step_threads];
         for (int t = 0; t < count; t++) {
             const scalar_type* z = step.gate.z + (first + t) * step.gate.z_row_stride + block.head * p.value_dim;
-            gate_row(head_out(t), z, step.gate, head_out(t), p.value_dim, sums);
+            gate_row<scalar_type, activation_function>(head_out(t), z, step.gate, head_out(t), p.value_dim, sums);
             __syncthreads();
         }
     }
@@ -652,7 +651,8 @@ template <typename scalar_type> struct gate_outputs_params {
 
 // One CTA per (input token, value head) of out, gated in place for the input tokens of the requests with more than
 // draft_slots input tokens. blockDim.x is a power of two.
-template <typename scalar_type> __global__ void gate_outputs(const gate_outputs_params<scalar_type> p) {
+template <typename scalar_type, float (*activation_function)(float)>
+__global__ void gate_outputs(const gate_outputs_params<scalar_type> p) {
     wait_for_prior_kernels();
     allow_next_kernel();
     extern __shared__ float sums[];
@@ -662,7 +662,14 @@ template <typename scalar_type> __global__ void gate_outputs(const gate_outputs_
         return;
     }
     scalar_type* row = p.out + static_cast<int64_t>(blockIdx.x) * p.value_dim;
-    gate_row(row, p.gate.z + token * p.gate.z_row_stride + head * p.value_dim, p.gate, row, p.value_dim, sums);
+    gate_row<scalar_type, activation_function>(
+        row,
+        p.gate.z + token * p.gate.z_row_stride + head * p.value_dim,
+        p.gate,
+        row,
+        p.value_dim,
+        sums
+    );
 }
 
 }  // namespace kernel
@@ -728,9 +735,8 @@ void check_delta_rule_inputs(
     );
 }
 
-}  // namespace
-
-at::Tensor gated_delta_rule(
+template <float (*activation_function)(float)>
+at::Tensor launch_gated_delta_rule(
     const at::Tensor& x,
     const at::Tensor& a,
     const at::Tensor& b,
@@ -747,7 +753,6 @@ at::Tensor gated_delta_rule(
     const at::Tensor& z,
     const at::Tensor& norm_weight,
     double eps,
-    gate_activation activation,
     at::Tensor& counters
 ) {
     const char* op = "gated_delta_rule";
@@ -826,7 +831,6 @@ at::Tensor gated_delta_rule(
             .z_row_stride = z.stride(0),
             .weight = norm_weight.const_data_ptr<scalar_type>(),
             .eps = static_cast<float>(eps),
-            .activation = activation,
         };
         constexpr auto chunk_kernel = &kernel::delta_rule_chunk<scalar_type, key_dim>;
         const cta_shape chunk_shape{
@@ -838,7 +842,7 @@ at::Tensor gated_delta_rule(
             op,
             ": too many requests for the shared memory of the device"
         );
-        launch<&kernel::delta_rule_step<scalar_type, key_dim>>(
+        launch<&kernel::delta_rule_step<scalar_type, key_dim, activation_function>>(
             dependent,
             ctas,
             step_threads,
@@ -869,7 +873,7 @@ at::Tensor gated_delta_rule(
             counters.mutable_data_ptr<int32_t>() + requests_count * value_heads
         );
         if (tokens > 0) {
-            launch<&kernel::gate_outputs<scalar_type>>(
+            launch<&kernel::gate_outputs<scalar_type, activation_function>>(
                 dependent,
                 tokens * value_heads,
                 cta_shape{.threads = static_cast<unsigned>(gate_threads), .smem = gate_threads * sizeof(float)},
@@ -884,6 +888,90 @@ at::Tensor gated_delta_rule(
         }
     });
     return gated;
+}
+
+}  // namespace
+
+template <>
+at::Tensor gated_delta_rule<activation::silu>(
+    const at::Tensor& x,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& dt_bias,
+    const at::Tensor& neg_a,
+    const at::Tensor& request_offsets,
+    const at::Tensor& request_history_positions,
+    const at::Tensor& sequence_block_ptrs,
+    const at::Tensor& sequence_offsets,
+    std::int64_t page_size,
+    std::int64_t draft_slots,
+    std::int64_t state_offset,
+    std::int64_t key_heads,
+    const at::Tensor& z,
+    const at::Tensor& norm_weight,
+    double eps,
+    at::Tensor& counters
+) {
+    return launch_gated_delta_rule<kernel::silu>(
+        x,
+        a,
+        b,
+        dt_bias,
+        neg_a,
+        request_offsets,
+        request_history_positions,
+        sequence_block_ptrs,
+        sequence_offsets,
+        page_size,
+        draft_slots,
+        state_offset,
+        key_heads,
+        z,
+        norm_weight,
+        eps,
+        counters
+    );
+}
+
+template <>
+at::Tensor gated_delta_rule<activation::sigmoid>(
+    const at::Tensor& x,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& dt_bias,
+    const at::Tensor& neg_a,
+    const at::Tensor& request_offsets,
+    const at::Tensor& request_history_positions,
+    const at::Tensor& sequence_block_ptrs,
+    const at::Tensor& sequence_offsets,
+    std::int64_t page_size,
+    std::int64_t draft_slots,
+    std::int64_t state_offset,
+    std::int64_t key_heads,
+    const at::Tensor& z,
+    const at::Tensor& norm_weight,
+    double eps,
+    at::Tensor& counters
+) {
+    return launch_gated_delta_rule<kernel::sigmoid>(
+        x,
+        a,
+        b,
+        dt_bias,
+        neg_a,
+        request_offsets,
+        request_history_positions,
+        sequence_block_ptrs,
+        sequence_offsets,
+        page_size,
+        draft_slots,
+        state_offset,
+        key_heads,
+        z,
+        norm_weight,
+        eps,
+        counters
+    );
 }
 
 std::int64_t gated_delta_rule_counters(std::int64_t max_running_requests, std::int64_t value_heads) {

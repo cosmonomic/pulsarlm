@@ -364,7 +364,7 @@ void time_gated_delta_rule(
         on_gpu(at::kInt)
     );
     time_op("gated_delta_rule", phase, name, [&] {
-        cuda_ops::gated_delta_rule(
+        cuda_ops::gated_delta_rule<pulsarlm::ops::activation::silu>(
             x,
             a,
             b,
@@ -381,7 +381,6 @@ void time_gated_delta_rule(
             z,
             norm_weight,
             rms_norm_eps,
-            pulsarlm::ops::gate_activation::silu,
             counters
         );
     });

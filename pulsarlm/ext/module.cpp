@@ -70,12 +70,12 @@ qwen4_exp_layer_type qwen4_exp_layer(const std::string& name) {
     throw std::invalid_argument("unknown Qwen4-Exp layer type " + name);
 }
 
-ops::gate_activation activation(const std::string& name) {
+ops::activation activation(const std::string& name) {
     if (name == "silu") {
-        return ops::gate_activation::silu;
+        return ops::activation::silu;
     }
     if (name == "sigmoid") {
-        return ops::gate_activation::sigmoid;
+        return ops::activation::sigmoid;
     }
     throw std::invalid_argument("unknown gate activation " + name);
 }
