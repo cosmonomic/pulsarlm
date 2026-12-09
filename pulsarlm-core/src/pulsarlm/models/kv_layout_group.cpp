@@ -140,11 +140,16 @@ void kv_layout_group::write(const at::Tensor& k, const at::Tensor& v, const batc
     ops::cuda::write_kvs(
         k,
         v,
-        b.request_offsets,
-        b.request_rope_positions,
-        b.request_block_offsets.narrow(0, this->group_first_row, this->group_heads.local_kv_heads),
-        b.sequence_block_ptrs,
-        this->group_page_size,
+        ops::cuda::token_list{
+            .request_offsets = b.request_offsets,
+            .request_rope_positions = b.request_rope_positions,
+        },
+        ops::cuda::written_block_list{
+            .request_block_offsets = b.request_block_offsets
+                                         .narrow(0, this->group_first_row, this->group_heads.local_kv_heads),
+            .sequence_block_ptrs = b.sequence_block_ptrs,
+            .page_size = this->group_page_size,
+        },
         this->group_key_offset,
         this->group_value_offset
     );
@@ -154,11 +159,16 @@ void kv_layout_group::write(const at::Tensor& values, const batch& b) const {
     assert(this->group_key_offset == this->group_value_offset);
     ops::cuda::write_keys(
         values,
-        b.request_offsets,
-        b.request_rope_positions,
-        b.request_block_offsets.narrow(0, this->group_first_row, this->group_heads.local_kv_heads),
-        b.sequence_block_ptrs,
-        this->group_page_size,
+        ops::cuda::token_list{
+            .request_offsets = b.request_offsets,
+            .request_rope_positions = b.request_rope_positions,
+        },
+        ops::cuda::written_block_list{
+            .request_block_offsets = b.request_block_offsets
+                                         .narrow(0, this->group_first_row, this->group_heads.local_kv_heads),
+            .sequence_block_ptrs = b.sequence_block_ptrs,
+            .page_size = this->group_page_size,
+        },
         this->group_key_offset
     );
 }

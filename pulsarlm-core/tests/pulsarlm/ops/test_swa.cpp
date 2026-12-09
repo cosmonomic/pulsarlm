@@ -45,19 +45,18 @@ at::Tensor run_swa(const attention_batch& b) {
     const attention_case& c = b.c;
     return cuda::attention::swa(
         b.q,
-        b.request_offsets,
-        b.rope_positions(),
-        b.sequence.block_ptrs,
-        b.sequence.rope_positions,
-        b.offset_rows().select(0, 0),
-        c.page_size,
+        b.tokens(),
+        cuda::block_list{
+            .sequence_block_ptrs = b.sequence.block_ptrs,
+            .sequence_rope_positions = b.sequence.rope_positions,
+            .sequence_offsets = b.offset_rows().select(0, 0),
+            .page_size = c.page_size,
+        },
         c.kv_heads,
         b.key_offset(),
         b.value_offset(),
         context_window_of(b),
-        c.rope.theta,
-        c.rope.partial_rotary_factor,
-        c.rope.llama3_scaling,
+        c.rope,
         scale_of(c),
         c.window
     );

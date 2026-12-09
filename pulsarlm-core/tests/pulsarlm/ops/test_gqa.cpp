@@ -16,30 +16,19 @@ namespace {
 measured_attention run_gqa(const attention_batch& b, const expected_mass& layout) {
     const attention_case& c = b.c;
     measured_attention measured = make_measured(layout, cuda::attention::gqa_counters(b.row_blocks()));
+    cuda::mass_output mass = make_mass_output(b, layout, measured);
     measured.output = cuda::attention::gqa(
         b.q,
-        b.request_offsets,
-        b.rope_positions(),
-        b.weights,
-        b.sequence.block_ptrs,
-        b.sequence.rope_positions,
-        b.offset_rows(),
-        layout.offsets().narrow(0, 1, c.rows()),
-        c.page_size,
+        b.tokens(),
+        b.blocks(),
         b.key_offset(),
         b.value_offset(),
         context_window_of(b),
-        c.rope.theta,
-        c.rope.partial_rotary_factor,
-        c.rope.llama3_scaling,
+        c.rope,
         scale_of(c),
         b.k_norm_weight,
-        c.draft_slots,
-        c.mass_head_offset,
-        c.mass_column_stride,
-        measured.counters,
-        measured.mass,
-        measured.norm
+        mass,
+        measured.counters
     );
     return measured;
 }
@@ -246,18 +235,12 @@ TEST_CASE("draft_gqa returns the output of gqa") {
         const measured_attention measured = run_gqa(b, expected);
         const at::Tensor output = cuda::attention::draft_gqa(
             b.q,
-            b.request_offsets,
-            b.rope_positions(),
-            b.sequence.block_ptrs,
-            b.sequence.rope_positions,
-            b.offset_rows(),
-            c.page_size,
+            b.tokens(),
+            b.blocks(),
             b.key_offset(),
             b.value_offset(),
             context_window_of(b),
-            c.rope.theta,
-            c.rope.partial_rotary_factor,
-            c.rope.llama3_scaling,
+            c.rope,
             scale_of(c)
         );
         require_real_rows_close(b, output, expected_output);

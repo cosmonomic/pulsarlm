@@ -317,11 +317,15 @@ model_output qwen3_5_model<config_type>::operator()(const batch& b, c10::cuda::C
     if (this->hidden_state_row) {
         ops::cuda::write_hidden_states(
             hidden,
-            b.request_offsets,
-            b.request_rope_positions,
-            b.request_block_offsets.select(0, *this->hidden_state_row),
-            b.sequence_block_ptrs,
-            this->page_size,
+            ops::cuda::token_list{
+                .request_offsets = b.request_offsets,
+                .request_rope_positions = b.request_rope_positions,
+            },
+            ops::cuda::written_block_list{
+                .request_block_offsets = b.request_block_offsets.select(0, *this->hidden_state_row),
+                .sequence_block_ptrs = b.sequence_block_ptrs,
+                .page_size = this->page_size,
+            },
             0
         );
     }

@@ -6,7 +6,7 @@
 #include "pulsarlm/ops/cuda/dispatch.hpp"
 #include "pulsarlm/ops/cuda/global_loads.cuh"
 #include "pulsarlm/ops/cuda/launch.cuh"
-#include "pulsarlm/ops/cuda/recurrent_requests.cuh"
+#include "pulsarlm/ops/cuda/recurrent_state_block_list.cuh"
 #include "pulsarlm/ops/cuda/reductions.cuh"
 
 #include <ATen/ATen.h>
@@ -67,7 +67,7 @@ __device__ void gate_row(
 struct delta_rule_inputs {
     const float* dt_bias;
     const float* neg_a;
-    recurrent_requests requests;
+    recurrent_state_block_list blocks;
     int64_t state_offset;
     int key_heads;
     int value_heads;
@@ -157,15 +157,15 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
     const scalar_type* __restrict__ b = step.b;
     scalar_type* out = step.out;
     const delta_rule_block block(p, key_dim, static_cast<int>(blockIdx.x));
-    if (!p.requests.stepped(block.r)) {
+    if (!p.blocks.stepped(block.r)) {
         return;
     }
     const int block_column = threadIdx.x / step_lanes;
     const int row_lane = threadIdx.x % step_lanes;
     const int column = block.first_column + block_column;
-    const int first = p.requests.first_token(block.r);
-    const int count = p.requests.token_count(block.r);
-    const int page_end = p.requests.page_end_tokens(block.r);
+    const int first = p.blocks.first_token(block.r);
+    const int count = p.blocks.token_count(block.r);
+    const int page_end = p.blocks.page_end_tokens(block.r);
     auto compute_row = [&](int quad, int e) { return 32 * quad + 4 * row_lane + e; };
     auto head_out = [&](int t) {
         return out + (static_cast<int64_t>(first + t) * p.value_heads + block.head) * p.value_dim;
@@ -181,8 +181,8 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
     };
 
     float state[quads][4];
-    const bool zero = p.requests.starts_from_zero(block.r);
-    const float* start = block.state(p, p.requests.last_slot(block.r)) + block_column;
+    const bool zero = p.blocks.starts_from_zero(block.r);
+    const float* start = block.state(p, p.blocks.last_slot(block.r)) + block_column;
 #pragma unroll
     for (int quad = 0; quad < quads; quad++) {
 #pragma unroll
@@ -239,9 +239,9 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
                 state[quad][e] = state[quad][e] * gain + k[quad][e] * delta;
             }
         }
-        store(block.state(p, p.requests.token_slot(block.r, t)) + block_column, state);
+        store(block.state(p, p.blocks.token_slot(block.r, t)) + block_column, state);
         if (t + 1 == page_end) {
-            store(block.state(p, p.requests.page_end_block(block.r)) + block_column, state);
+            store(block.state(p, p.blocks.page_end_block(block.r)) + block_column, state);
         }
         if (row_lane == 0) {
             head_out(t)[column] = static_cast<scalar_type>(gain * q_state + qk * delta);
@@ -338,9 +338,9 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
 
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
-    const int first = p.requests.first_token(block.r);
-    const int n = p.requests.token_count(block.r);
-    const int page_end = p.requests.page_end_tokens(block.r);
+    const int first = p.blocks.first_token(block.r);
+    const int n = p.blocks.token_count(block.r);
+    const int page_end = p.blocks.page_end_tokens(block.r);
     auto line_index = [&](int i) {
         return static_cast<int64_t>(i / (columns / 4)) * p.value_dim + i % (columns / 4) * 4;
     };
@@ -395,8 +395,8 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
         }
     };
 
-    const bool zero = p.requests.starts_from_zero(block.r);
-    const float* start = block.state(p, p.requests.last_slot(block.r));
+    const bool zero = p.blocks.starts_from_zero(block.r);
+    const float* start = block.state(p, p.blocks.last_slot(block.r));
     for_each_index<key_dim * columns / 4, chunk_threads>([&](int i) {
         vector_at(state, 4 * i) = zero ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
                                        : *reinterpret_cast<const float4*>(start + line_index(i));
@@ -596,11 +596,11 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
                 i % columns] = static_cast<scalar_type>(outputs[i]);
         }
         if (chunk_end == page_end) {
-            store_state(block.state(p, p.requests.page_end_block(block.r)));
+            store_state(block.state(p, p.blocks.page_end_block(block.r)));
         }
         chunk_first = chunk_end;
     }
-    store_state(block.state(p, p.requests.last_slot(block.r)));
+    store_state(block.state(p, p.blocks.last_slot(block.r)));
 }
 
 // The CTAs claim the work items (request, value head, run of value columns) of the requests with more than draft_slots
@@ -617,9 +617,9 @@ __global__ void __launch_bounds__(
         delta_rule_chunk_tile<key_dim>::bytes / sizeof(int);
     __shared__ int warp_sums[chunk_threads / 32];
     int chunked_count = 0;
-    for (int first = 0; first < p.requests.requests; first += chunk_threads) {
+    for (int first = 0; first < p.blocks.requests; first += chunk_threads) {
         const int r = first + static_cast<int>(threadIdx.x);
-        const int listed = r < p.requests.requests && p.requests.chunked(r) ? 1 : 0;
+        const int listed = r < p.blocks.requests && p.blocks.chunked(r) ? 1 : 0;
         const int before = cta_exclusive_sum<chunk_threads>(listed, warp_sums);
         if (listed == 1) {
             chunked_requests[chunked_count + before] = r;
@@ -644,7 +644,7 @@ __global__ void __launch_bounds__(
 template <typename scalar_type> struct gate_outputs_params {
     scalar_type* out;  // [input tokens, value_heads, value_dim]
     output_gate<scalar_type> gate;
-    recurrent_requests requests;
+    recurrent_state_block_list blocks;
     int value_heads;
     int value_dim;
 };
@@ -658,7 +658,7 @@ __global__ void gate_outputs(const gate_outputs_params<scalar_type> p) {
     extern __shared__ float sums[];
     const int token = static_cast<int>(blockIdx.x / p.value_heads);
     const int head = static_cast<int>(blockIdx.x % p.value_heads);
-    if (!p.requests.real_token(token) || !p.requests.chunked(p.requests.find_request(token))) {
+    if (!p.blocks.real_token(token) || !p.blocks.chunked(p.blocks.find_request(token))) {
         return;
     }
     scalar_type* row = p.out + static_cast<int64_t>(blockIdx.x) * p.value_dim;
@@ -742,12 +742,7 @@ at::Tensor launch_gated_delta_rule(
     const at::Tensor& b,
     const at::Tensor& dt_bias,
     const at::Tensor& neg_a,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_history_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_offsets,
-    std::int64_t page_size,
-    std::int64_t draft_slots,
+    const recurrent_state_block_list& blocks,
     std::int64_t state_offset,
     std::int64_t key_heads,
     const at::Tensor& z,
@@ -757,16 +752,7 @@ at::Tensor launch_gated_delta_rule(
 ) {
     const char* op = "gated_delta_rule";
     check_delta_rule_inputs(op, x, a, b, dt_bias, neg_a, z, norm_weight);
-    const kernel::recurrent_requests requests = check_recurrent_requests(
-        op,
-        request_offsets,
-        request_history_positions,
-        sequence_block_ptrs,
-        sequence_offsets,
-        page_size,
-        draft_slots,
-        state_offset
-    );
+    const kernel::recurrent_state_block_list device_blocks = check_recurrent_state_block_list(op, blocks, state_offset);
     const int64_t tokens = x.size(0);
     const int64_t value_heads = a.size(1);
     const int64_t value_dim = norm_weight.size(0);
@@ -788,7 +774,7 @@ at::Tensor launch_gated_delta_rule(
         columns,
         ")"
     );
-    const int64_t requests_count = requests.requests;
+    const int64_t requests_count = device_blocks.requests;
     TORCH_CHECK(
         tokens * value_heads <= int32_max && requests_count * value_heads * (value_dim / columns) <= int32_max,
         op,
@@ -807,7 +793,7 @@ at::Tensor launch_gated_delta_rule(
     const kernel::delta_rule_inputs rule{
         .dt_bias = dt_bias.const_data_ptr<float>(),
         .neg_a = neg_a.const_data_ptr<float>(),
-        .requests = requests,
+        .blocks = device_blocks,
         .state_offset = state_offset,
         .key_heads = static_cast<int>(key_heads),
         .value_heads = static_cast<int>(value_heads),
@@ -857,7 +843,7 @@ at::Tensor launch_gated_delta_rule(
             }
         );
         // At most tokens / (draft_slots + 1) requests have more than draft_slots input tokens.
-        const int64_t max_chunked_items = std::min(requests_count, tokens / (draft_slots + 1)) * value_heads *
+        const int64_t max_chunked_items = std::min(requests_count, tokens / (blocks.draft_slots + 1)) * value_heads *
             (value_dim / columns);
         launch<chunk_kernel>(
             dependent,
@@ -880,7 +866,7 @@ at::Tensor launch_gated_delta_rule(
                 kernel::gate_outputs_params<scalar_type>{
                     .out = out_data,
                     .gate = gate,
-                    .requests = requests,
+                    .blocks = device_blocks,
                     .value_heads = static_cast<int>(value_heads),
                     .value_dim = static_cast<int>(value_dim),
                 }
@@ -899,12 +885,7 @@ at::Tensor gated_delta_rule<activation::silu>(
     const at::Tensor& b,
     const at::Tensor& dt_bias,
     const at::Tensor& neg_a,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_history_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_offsets,
-    std::int64_t page_size,
-    std::int64_t draft_slots,
+    const recurrent_state_block_list& blocks,
     std::int64_t state_offset,
     std::int64_t key_heads,
     const at::Tensor& z,
@@ -912,25 +893,8 @@ at::Tensor gated_delta_rule<activation::silu>(
     double eps,
     at::Tensor& counters
 ) {
-    return launch_gated_delta_rule<kernel::silu>(
-        x,
-        a,
-        b,
-        dt_bias,
-        neg_a,
-        request_offsets,
-        request_history_positions,
-        sequence_block_ptrs,
-        sequence_offsets,
-        page_size,
-        draft_slots,
-        state_offset,
-        key_heads,
-        z,
-        norm_weight,
-        eps,
-        counters
-    );
+    return launch_gated_delta_rule<
+        kernel::silu>(x, a, b, dt_bias, neg_a, blocks, state_offset, key_heads, z, norm_weight, eps, counters);
 }
 
 template <>
@@ -940,12 +904,7 @@ at::Tensor gated_delta_rule<activation::sigmoid>(
     const at::Tensor& b,
     const at::Tensor& dt_bias,
     const at::Tensor& neg_a,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_history_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_offsets,
-    std::int64_t page_size,
-    std::int64_t draft_slots,
+    const recurrent_state_block_list& blocks,
     std::int64_t state_offset,
     std::int64_t key_heads,
     const at::Tensor& z,
@@ -953,25 +912,8 @@ at::Tensor gated_delta_rule<activation::sigmoid>(
     double eps,
     at::Tensor& counters
 ) {
-    return launch_gated_delta_rule<kernel::sigmoid>(
-        x,
-        a,
-        b,
-        dt_bias,
-        neg_a,
-        request_offsets,
-        request_history_positions,
-        sequence_block_ptrs,
-        sequence_offsets,
-        page_size,
-        draft_slots,
-        state_offset,
-        key_heads,
-        z,
-        norm_weight,
-        eps,
-        counters
-    );
+    return launch_gated_delta_rule<
+        kernel::sigmoid>(x, a, b, dt_bias, neg_a, blocks, state_offset, key_heads, z, norm_weight, eps, counters);
 }
 
 std::int64_t gated_delta_rule_counters(std::int64_t max_running_requests, std::int64_t value_heads) {

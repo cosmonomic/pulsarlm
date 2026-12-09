@@ -86,12 +86,14 @@ struct conv_batch {
         return cuda::causal_conv(
             x,
             weight,
-            this->blocks.request_offsets,
-            this->blocks.history_positions,
-            this->blocks.sequence.block_ptrs,
-            this->blocks.sequence_offsets(),
-            this->c.page_size,
-            this->c.draft_slots,
+            cuda::recurrent_state_block_list{
+                .request_offsets = this->blocks.request_offsets,
+                .request_history_positions = this->blocks.history_positions,
+                .sequence_block_ptrs = this->blocks.sequence.block_ptrs,
+                .sequence_offsets = this->blocks.sequence_offsets(),
+                .page_size = this->c.page_size,
+                .draft_slots = this->c.draft_slots,
+            },
             window_offset,
             this->dilation
         );

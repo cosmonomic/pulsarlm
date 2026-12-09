@@ -40,7 +40,7 @@ struct mass_output {
  */
 template <typename scalar_type, int page_size>
 __device__ __forceinline__ const scalar_type* key_element(
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     std::int64_t offset,
     int token_stride,
     int head_stride,
@@ -53,14 +53,14 @@ __device__ __forceinline__ const scalar_type* key_element(
 }
 
 __device__ __forceinline__ float*
-mass_entries(const mass_output& output, const cuda::kernel::request_blocks& request, int block, int column) {
+mass_entries(const mass_output& output, const cuda::kernel::request_block_list& request, int block, int column) {
     const std::int64_t segment_block = request.segment_block + block;
     return output.values + output.offsets[request.row * 2] +
         (segment_block * output.draft_slots + column) * output.column_stride + output.head_offset;
 }
 
 __device__ __forceinline__ float*
-norm_entry(const mass_output& output, const cuda::kernel::request_blocks& request, int block, int column) {
+norm_entry(const mass_output& output, const cuda::kernel::request_block_list& request, int block, int column) {
     const std::int64_t segment_block = request.segment_block + block;
     return output.norm + output.offsets[request.row * 2 + 1] + segment_block * output.draft_slots + column;
 }
@@ -394,7 +394,7 @@ template <int page_size>
 __device__ __noinline__ void settle_mass(
     const mass_output& output,
     int group,
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     const float* block_maxima,
     int rows,
     const int* blocks,
@@ -519,7 +519,7 @@ struct query_tile {
  * @return Query tile tile_in_request of request, where a query tile holds tokens_per_tile input tokens.
  */
 __device__ __forceinline__ query_tile
-find_query_tile(const cuda::kernel::request_blocks& request, int tokens_per_tile, int group, int tile_in_request) {
+find_query_tile(const cuda::kernel::request_block_list& request, int tokens_per_tile, int group, int tile_in_request) {
     query_tile tile;
     tile.in_request = tile_in_request;
     tile.first = tile_in_request * tokens_per_tile;
@@ -571,7 +571,7 @@ template <typename scalar_type, int head_dim, int row_blocks>
 __device__ __forceinline__ void load_token_weights(
     const attention_tiles<scalar_type, head_dim, row_blocks>& tiles,
     const float* weights,
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     const query_tile& tile
 ) {
     for (int row = threadIdx.x; row < tiles.rows; row += attention_threads) {
@@ -583,7 +583,8 @@ __device__ __forceinline__ void load_token_weights(
  * @return Whether an input token of the request has a positive mass weight. Every thread of the CTA calls it and
  * receives the same result.
  */
-__device__ __forceinline__ bool has_weighted_token(const float* weights, const cuda::kernel::request_blocks& request) {
+__device__ __forceinline__ bool
+has_weighted_token(const float* weights, const cuda::kernel::request_block_list& request) {
     bool weighted = false;
     for (int i = threadIdx.x; i < request.tokens && !weighted; i += attention_threads) {
         weighted = weights[request.first_token + i] > 0.0f;
@@ -602,7 +603,7 @@ __device__ __forceinline__ void load_queries(
     int n_q_heads,
     const std::uint64_t* rope_turns,
     int group,
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     const query_tile& tile,
     int g
 ) {
@@ -680,7 +681,7 @@ __device__ __forceinline__ key_rotation load_key_rotation(const std::uint64_t* r
 template <typename scalar_type, int page_size, int head_dim, int key_tile, typename key_map_type>
 __device__ __forceinline__ void stage_key_tile(
     scalar_type* tile,
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     const key_map_type& key_map,
     int lo,
     int hi,
@@ -719,7 +720,7 @@ __device__ __forceinline__ void stage_key_tile(
 template <typename scalar_type, int page_size, int head_dim, int key_tile, typename key_map_type>
 __device__ __forceinline__ void rotate_key_tile(
     scalar_type* sK,
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     const key_map_type& key_map,
     int lo,
     int hi,
@@ -935,7 +936,7 @@ template <
     typename settle_score_maxima_type>
 __device__ __forceinline__ void attend_key_tiles(
     const attention_tiles<scalar_type, head_dim, row_blocks>& tiles,
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     const key_map_type& key_map,
     int lo,
     int hi,
@@ -1015,7 +1016,7 @@ __device__ __forceinline__ int first_owned_block(const key_map_type& key_map, in
 __device__ __forceinline__ int block_counter_offset(
     const cuda::kernel::block_list& blocks,
     int requests,
-    const cuda::kernel::request_blocks& request
+    const cuda::kernel::request_block_list& request
 ) {
     int offset = request.segment_block;
     for (int k = 0; k < request.row; ++k) {
@@ -1034,7 +1035,7 @@ __device__ __forceinline__ void settle_tile_mass(
     const mass_output& output,
     int group,
     const attention_tiles<scalar_type, head_dim, row_blocks>& tiles,
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     const query_tile& tile,
     int tokens_per_tile,
     std::int32_t* block_counters,
@@ -1073,7 +1074,7 @@ template <int page_size>
 __device__ __forceinline__ void clear_unread_mass(
     const mass_output& output,
     int group,
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     const query_tile& tile,
     int last_block
 ) {
@@ -1100,7 +1101,7 @@ __device__ __forceinline__ void store_output(
     int n_q_heads,
     int group,
     const attention_tiles<scalar_type, head_dim, row_blocks>& tiles,
-    const cuda::kernel::request_blocks& request,
+    const cuda::kernel::request_block_list& request,
     const query_tile& tile,
     int g,
     const float (&out)[row_blocks][accums]
@@ -1162,3 +1163,24 @@ __device__ __forceinline__ void store_partials(
 }
 
 }  // namespace pulsarlm::ops::cuda::attention::kernel
+
+namespace pulsarlm::ops::cuda::attention {
+
+/*!
+ * @return The device form of mass, with the counters that order the CTAs and the contributions of the query tiles.
+ * @pre The tensors of mass and counters passed check_mass.
+ */
+inline kernel::mass_output make_mass_output(const mass_output& mass, at::Tensor& counters) {
+    return kernel::mass_output{
+        .weights = mass.request_mass_weights.data_ptr<float>(),
+        .values = mass.sequence_mass.data_ptr<float>(),
+        .norm = mass.sequence_mass_norm.data_ptr<float>(),
+        .offsets = mass.sequence_mass_offsets.data_ptr<std::int64_t>(),
+        .counters = counters.data_ptr<std::int32_t>(),
+        .draft_slots = static_cast<int>(mass.draft_slots),
+        .head_offset = static_cast<int>(mass.mass_head_offset),
+        .column_stride = static_cast<int>(mass.mass_column_stride),
+    };
+}
+
+}  // namespace pulsarlm::ops::cuda::attention

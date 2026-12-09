@@ -1,5 +1,8 @@
 #pragma once
 
+#include "pulsarlm/ops/cuda/block_list.hpp"
+#include "pulsarlm/ops/rope_parameters.hpp"
+
 #include <ATen/core/Tensor.h>
 
 #include <cstdint>
@@ -9,7 +12,7 @@ namespace pulsarlm::ops::cuda::attention {
 
 /*!
  * @brief Queues the scores of the key groups of the index key row for every input token, and the selection of the key
- * groups of every input token for each row of sequence_offsets.
+ * groups of every input token for each row of blocks.sequence_offsets.
  * @pre The inputs passed check_attention_inputs and check_index_inputs, and the batch has at least one request and one
  * input token.
  * @return The selected key groups, int32 [input tokens, rows, top_key_groups + 1], and their counts, int32
@@ -18,19 +21,14 @@ namespace pulsarlm::ops::cuda::attention {
 std::pair<at::Tensor, at::Tensor> select_key_groups(
     const char* op,
     const at::Tensor& index_queries,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_rope_positions,
-    const at::Tensor& sequence_offsets,
+    const token_list& tokens,
+    const block_list& blocks,
     const at::Tensor& index_sequence_offsets,
-    std::int64_t page_size,
     std::int64_t key_group_offset,
     std::int64_t ratio,
     std::int64_t top_key_groups,
     std::int64_t max_context_window,
-    double index_theta,
-    double index_partial_rotary_factor,
+    const rope_parameters& index_rope,
     double index_scale
 );
 

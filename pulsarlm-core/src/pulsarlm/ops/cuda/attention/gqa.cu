@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scala
         extern __shared__ __align__(16) unsigned char shared_memory[];
         const auto tiles = tiles_type::carve(shared_memory);
         const all_keys key_map;
-        const cuda::kernel::request_blocks
+        const cuda::kernel::request_block_list
             request = cuda::kernel::find_request_blocks<page_size>(p.tokens, p.blocks, r, g);
         const query_tile tile = find_query_tile(request, p.output.tokens_per_tile, p.group, tile_in_request);
         const int end_key = tile.first_key + tile.first + tile.tokens;
@@ -230,7 +230,8 @@ __global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scala
     extern __shared__ __align__(16) unsigned char shared_memory[];
     const auto tiles = tiles_type::carve(shared_memory);
     const all_keys key_map;
-    const cuda::kernel::request_blocks request = cuda::kernel::find_request_blocks<page_size>(p.tokens, p.blocks, r, g);
+    const cuda::kernel::request_block_list
+        request = cuda::kernel::find_request_blocks<page_size>(p.tokens, p.blocks, r, g);
     const query_tile tile = find_query_tile(request, p.output.tokens_per_tile, p.group, tile_in_request);
     const int end_key = tile.first_key + tile.first + tile.tokens;
     start_rows(
@@ -280,76 +281,35 @@ __global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scala
 
 at::Tensor
 gqa(const at::Tensor& q,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& request_mass_weights,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_rope_positions,
-    const at::Tensor& sequence_offsets,
-    const at::Tensor& sequence_mass_offsets,
-    std::int64_t page_size,
+    const token_list& tokens,
+    const block_list& blocks,
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window,
-    double theta,
-    double partial_rotary_factor,
-    const std::optional<llama3_rope_scaling>& llama3_scaling,
+    const rope_parameters& rope,
     double scale,
     const std::optional<at::Tensor>& k_norm_weight,
-    std::int64_t draft_slots,
-    std::int64_t mass_head_offset,
-    std::int64_t mass_column_stride,
-    at::Tensor& counters,
-    at::Tensor& sequence_mass,
-    at::Tensor& sequence_mass_norm) {
-    const std::int64_t n_kv_heads = sequence_offsets.dim() == 2 ? sequence_offsets.size(0) : 0;
-    check_attention_inputs(
-        "gqa",
-        q,
-        request_offsets,
-        request_rope_positions,
-        sequence_block_ptrs,
-        sequence_rope_positions,
-        sequence_offsets,
-        page_size,
-        n_kv_heads,
-        key_offset,
-        value_offset,
-        max_context_window
-    );
+    mass_output& mass,
+    at::Tensor& counters) {
+    const std::int64_t n_kv_heads = blocks.sequence_offsets.dim() == 2 ? blocks.sequence_offsets.size(0) : 0;
+    check_attention_inputs("gqa", q, tokens, blocks, n_kv_heads, key_offset, value_offset, max_context_window);
     TORCH_CHECK(
         !k_norm_weight.has_value() ||
             (on_cuda(*k_norm_weight) && contiguous_of(*k_norm_weight, at::kFloat, 1) &&
              k_norm_weight->size(0) == q.size(2)),
         "gqa: k_norm_weight must be contiguous fp32 [head_dim] on CUDA"
     );
-    check_mass(
-        "gqa",
-        q,
-        n_kv_heads,
-        request_mass_weights,
-        sequence_mass_offsets,
-        draft_slots,
-        mass_head_offset,
-        mass_column_stride,
-        counters,
-        sequence_mass,
-        sequence_mass_norm
-    );
+    check_mass("gqa", q, n_kv_heads, mass, counters);
     at::Tensor o = at::empty_like(q);
-    const at::Tensor rope_turns = rope_turns_per_position(
-        rope_parameters{theta, partial_rotary_factor, llama3_scaling},
-        q.size(2),
-        q.device()
-    );
-    if (request_offsets.size(0) == 1 || q.size(0) == 0) {
+    const at::Tensor rope_turns = rope_turns_per_position(rope, q.size(2), q.device());
+    if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
         return o;
     }
-    const std::int64_t requests = request_offsets.size(0) - 1;
+    const std::int64_t requests = tokens.request_offsets.size(0) - 1;
     const std::int64_t group = q.size(1) / n_kv_heads;
     dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
         "gqa",
-        {q.scalar_type(), page_size, q.size(2)},
+        {q.scalar_type(), blocks.page_size, q.size(2)},
         [&](auto dtype, auto page_size, auto head_dim) {
             using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
@@ -372,11 +332,7 @@ gqa(const at::Tensor& q,
                 base_ctas * splits * tiles_type::rows,
                 head_dim
             );
-            const cuda::kernel::token_list request_tokens{
-                .offsets = request_offsets.data_ptr<std::int32_t>(),
-                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                .requests = static_cast<int>(requests),
-            };
+            const cuda::kernel::token_list request_tokens = make_token_list(tokens);
             const kernel::split_output<scalar_type> output{
                 .o = o.data_ptr<scalar_type>(),
                 .o_partial = float_data(o_partial),
@@ -393,13 +349,7 @@ gqa(const at::Tensor& q,
                     .q = q.data_ptr<scalar_type>(),
                     .output = output,
                     .tokens = request_tokens,
-                    .blocks =
-                        {
-                            .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
-                            .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
-                            .offsets = sequence_offsets.data_ptr<std::int32_t>(),
-                            .rows = static_cast<int>(sequence_offsets.size(0)),
-                        },
+                    .blocks = make_block_list(blocks),
                     .rope_turns = static_cast<const std::uint64_t*>(rope_turns.data_ptr()),
                     .k_norm_weight = k_norm_weight.has_value() ? k_norm_weight->data_ptr<float>() : nullptr,
                     .key_offset = key_offset,
@@ -408,16 +358,7 @@ gqa(const at::Tensor& q,
                     .n_kv_heads = static_cast<int>(n_kv_heads),
                     .group = static_cast<int>(group),
                     .scale = static_cast<float>(scale),
-                    .mass = {
-                        .weights = request_mass_weights.data_ptr<float>(),
-                        .values = sequence_mass.data_ptr<float>(),
-                        .norm = sequence_mass_norm.data_ptr<float>(),
-                        .offsets = sequence_mass_offsets.data_ptr<std::int64_t>(),
-                        .counters = counters.data_ptr<std::int32_t>(),
-                        .draft_slots = static_cast<int>(draft_slots),
-                        .head_offset = static_cast<int>(mass_head_offset),
-                        .column_stride = static_cast<int>(mass_column_stride),
-                    },
+                    .mass = make_mass_output(mass, counters),
                 }
             );
             if (splits > 1) {
@@ -447,49 +388,26 @@ std::int64_t gqa_counters(std::int64_t max_sequence_blocks) {
 
 at::Tensor draft_gqa(
     const at::Tensor& q,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_rope_positions,
-    const at::Tensor& sequence_offsets,
-    std::int64_t page_size,
+    const token_list& tokens,
+    const block_list& blocks,
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window,
-    double theta,
-    double partial_rotary_factor,
-    const std::optional<llama3_rope_scaling>& llama3_scaling,
+    const rope_parameters& rope,
     double scale
 ) {
-    const std::int64_t n_kv_heads = sequence_offsets.dim() == 2 ? sequence_offsets.size(0) : 0;
-    check_attention_inputs(
-        "draft_gqa",
-        q,
-        request_offsets,
-        request_rope_positions,
-        sequence_block_ptrs,
-        sequence_rope_positions,
-        sequence_offsets,
-        page_size,
-        n_kv_heads,
-        key_offset,
-        value_offset,
-        max_context_window
-    );
+    const std::int64_t n_kv_heads = blocks.sequence_offsets.dim() == 2 ? blocks.sequence_offsets.size(0) : 0;
+    check_attention_inputs("draft_gqa", q, tokens, blocks, n_kv_heads, key_offset, value_offset, max_context_window);
     at::Tensor o = at::empty_like(q);
-    const at::Tensor rope_turns = rope_turns_per_position(
-        rope_parameters{theta, partial_rotary_factor, llama3_scaling},
-        q.size(2),
-        q.device()
-    );
-    if (request_offsets.size(0) == 1 || q.size(0) == 0) {
+    const at::Tensor rope_turns = rope_turns_per_position(rope, q.size(2), q.device());
+    if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
         return o;
     }
-    const std::int64_t requests = request_offsets.size(0) - 1;
+    const std::int64_t requests = tokens.request_offsets.size(0) - 1;
     const std::int64_t group = q.size(1) / n_kv_heads;
     dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
         "draft_gqa",
-        {q.scalar_type(), page_size, q.size(2)},
+        {q.scalar_type(), blocks.page_size, q.size(2)},
         [&](auto dtype, auto page_size, auto head_dim) {
             using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
@@ -512,11 +430,7 @@ at::Tensor draft_gqa(
                 base_ctas * splits * tiles_type::rows,
                 head_dim
             );
-            const cuda::kernel::token_list request_tokens{
-                .offsets = request_offsets.data_ptr<std::int32_t>(),
-                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                .requests = static_cast<int>(requests),
-            };
+            const cuda::kernel::token_list request_tokens = make_token_list(tokens);
             const kernel::split_output<scalar_type> output{
                 .o = o.data_ptr<scalar_type>(),
                 .o_partial = float_data(o_partial),
@@ -533,13 +447,7 @@ at::Tensor draft_gqa(
                     .q = q.data_ptr<scalar_type>(),
                     .output = output,
                     .tokens = request_tokens,
-                    .blocks =
-                        {
-                            .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
-                            .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
-                            .offsets = sequence_offsets.data_ptr<std::int32_t>(),
-                            .rows = static_cast<int>(sequence_offsets.size(0)),
-                        },
+                    .blocks = make_block_list(blocks),
                     .rope_turns = static_cast<const std::uint64_t*>(rope_turns.data_ptr()),
                     .key_offset = key_offset,
                     .value_offset = value_offset,

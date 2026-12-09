@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pulsarlm/ops/cuda/block_list.hpp"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/dispatch.hpp"
 #include "pulsarlm/ops/cuda/search.cuh"
@@ -27,7 +28,7 @@ namespace pulsarlm::ops::cuda::kernel {
  * position history_positions[r]. The blocks of request r start at block_ptrs[sequence_offsets[r]]: the draft_slots
  * slots, then the block of the head page end, and then the block of the page end that the input tokens cross.
  */
-struct recurrent_requests {
+struct recurrent_state_block_list {
     const std::int32_t* request_offsets;  // [requests + 1]
     const std::int64_t* history_positions;  // [requests]
     const std::int64_t* block_ptrs;  // [sequence blocks]
@@ -126,19 +127,19 @@ struct recurrent_requests {
 namespace pulsarlm::ops::cuda {
 
 /*!
- * @brief Checks the request and block tensors and the block parameters of the recurrent op op.
- * @return The requests of the call.
+ * @brief Checks the tensors and the parameters of blocks for the recurrent op op, whose content lies at content_offset
+ * bytes in a block.
+ * @return The device form of blocks.
  */
-inline kernel::recurrent_requests check_recurrent_requests(
+inline kernel::recurrent_state_block_list check_recurrent_state_block_list(
     const char* op,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_history_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_offsets,
-    std::int64_t page_size,
-    std::int64_t draft_slots,
+    const recurrent_state_block_list& blocks,
     std::int64_t content_offset
 ) {
+    const at::Tensor& request_offsets = blocks.request_offsets;
+    const at::Tensor& request_history_positions = blocks.request_history_positions;
+    const at::Tensor& sequence_block_ptrs = blocks.sequence_block_ptrs;
+    const at::Tensor& sequence_offsets = blocks.sequence_offsets;
     TORCH_CHECK(
         request_offsets.is_cuda() && request_history_positions.is_cuda() && sequence_block_ptrs.is_cuda() &&
             sequence_offsets.is_cuda(),
@@ -172,18 +173,19 @@ inline kernel::recurrent_requests check_recurrent_requests(
         ": sequence_offsets must be contiguous int32 [max_running_requests + 1]"
     );
     TORCH_CHECK(
-        page_size >= 1 && page_size <= int32_max && draft_slots >= 1 && draft_slots <= int32_max && content_offset >= 0,
+        blocks.page_size >= 1 && blocks.page_size <= int32_max && blocks.draft_slots >= 1 &&
+            blocks.draft_slots <= int32_max && content_offset >= 0,
         op,
         ": page_size and draft_slots must be positive and fit 32 bits, and the offset in a block must not be negative"
     );
-    return kernel::recurrent_requests{
+    return kernel::recurrent_state_block_list{
         .request_offsets = request_offsets.data_ptr<std::int32_t>(),
         .history_positions = request_history_positions.data_ptr<std::int64_t>(),
         .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
         .sequence_offsets = sequence_offsets.data_ptr<std::int32_t>(),
         .requests = static_cast<int>(requests),
-        .page_size = static_cast<int>(page_size),
-        .draft_slots = static_cast<int>(draft_slots),
+        .page_size = static_cast<int>(blocks.page_size),
+        .draft_slots = static_cast<int>(blocks.draft_slots),
     };
 }
 

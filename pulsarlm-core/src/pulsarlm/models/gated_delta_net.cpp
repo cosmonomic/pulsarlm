@@ -41,31 +41,22 @@ gated_delta_net::gated_delta_net(
 
 at::Tensor gated_delta_net::operator()(const at::Tensor& h, const batch& b, at::Tensor& counters) const {
     const weights& w = this->layer_weights;
-    const at::Tensor sequence_offsets = b.sequence_offsets.select(0, this->row);
-    const at::Tensor convolved = ops::cuda::causal_conv(
-        w.in_proj_qkv.apply(h),
-        w.conv,
-        b.request_offsets,
-        b.request_history_positions,
-        b.sequence_block_ptrs,
-        sequence_offsets,
-        this->page_size,
-        this->draft_slots,
-        this->window_offset,
-        1
-    );
+    const ops::cuda::recurrent_state_block_list blocks{
+        .request_offsets = b.request_offsets,
+        .request_history_positions = b.request_history_positions,
+        .sequence_block_ptrs = b.sequence_block_ptrs,
+        .sequence_offsets = b.sequence_offsets.select(0, this->row),
+        .page_size = this->page_size,
+        .draft_slots = this->draft_slots,
+    };
+    const at::Tensor convolved = ops::cuda::causal_conv(w.in_proj_qkv.apply(h), w.conv, blocks, this->window_offset, 1);
     return ops::cuda::gated_delta_rule<ops::activation::silu>(
         convolved,
         w.in_proj_a.apply(h),
         w.in_proj_b.apply(h),
         w.dt_bias,
         w.neg_a,
-        b.request_offsets,
-        b.request_history_positions,
-        b.sequence_block_ptrs,
-        sequence_offsets,
-        this->page_size,
-        this->draft_slots,
+        blocks,
         this->state_offset,
         this->local_key_heads,
         w.in_proj_z.apply(h),

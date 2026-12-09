@@ -15,19 +15,21 @@ at::Tensor swa_attention::operator()(const at::Tensor& q, const sliding_window_l
     const attention_heads& heads = layout.heads();
     return ops::cuda::attention::swa(
         q,
-        b.request_offsets,
-        b.request_rope_positions,
-        b.sequence_block_ptrs,
-        b.sequence_rope_positions,
-        b.sequence_offsets.select(0, layout.row()),
-        layout.page_size(),
+        ops::cuda::token_list{
+            .request_offsets = b.request_offsets,
+            .request_rope_positions = b.request_rope_positions,
+        },
+        ops::cuda::block_list{
+            .sequence_block_ptrs = b.sequence_block_ptrs,
+            .sequence_rope_positions = b.sequence_rope_positions,
+            .sequence_offsets = b.sequence_offsets.select(0, layout.row()),
+            .page_size = layout.page_size(),
+        },
         heads.local_kv_heads,
         layout.key_offset(),
         layout.value_offset(),
         this->max_context_window,
-        this->rope.theta,
-        this->rope.partial_rotary_factor,
-        this->rope.llama3_scaling,
+        this->rope,
         this->scale,
         layout.window()
     );

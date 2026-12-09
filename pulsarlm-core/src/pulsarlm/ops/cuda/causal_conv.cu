@@ -4,7 +4,7 @@
 #include "pulsarlm/ops/cuda/device_math.cuh"
 #include "pulsarlm/ops/cuda/dispatch.hpp"
 #include "pulsarlm/ops/cuda/launch.cuh"
-#include "pulsarlm/ops/cuda/recurrent_requests.cuh"
+#include "pulsarlm/ops/cuda/recurrent_state_block_list.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -26,7 +26,7 @@ template <typename scalar_type> struct conv_params {
     const scalar_type* x;
     std::int64_t x_row_stride;
     const scalar_type* weight;  // [channels, kernel_size]
-    recurrent_requests requests;
+    recurrent_state_block_list blocks;
     std::int64_t window_offset;
     int channels;
     int kernel_size;
@@ -59,8 +59,8 @@ window_entries(const conv_params<scalar_type>& p, std::int64_t block, int channe
 template <typename scalar_type>
 __device__ __forceinline__ void
 load_window(const conv_params<scalar_type>& p, int r, int channel, scalar_type (&old)[max_conv_window]) {
-    const bool zero = p.requests.starts_from_zero(r);
-    const scalar_type* start = window_entries(p, p.requests.last_slot(r), channel);
+    const bool zero = p.blocks.starts_from_zero(r);
+    const scalar_type* start = window_entries(p, p.blocks.last_slot(r), channel);
     for (int j = 0; j < p.window; ++j) {
         old[j] = zero ? scalar_type(0) : start[j];
     }
@@ -129,13 +129,13 @@ template <typename scalar_type>
 __global__ void __launch_bounds__(conv_threads) conv_step(const conv_params<scalar_type> p) {
     wait_for_prior_kernels();
     allow_next_kernel();
-    const std::int64_t thread = channel_thread(p.requests.requests, p.channels);
+    const std::int64_t thread = channel_thread(p.blocks.requests, p.channels);
     if (thread < 0) {
         return;
     }
     const int r = static_cast<int>(thread / p.channels);
     const int channel = static_cast<int>(thread % p.channels);
-    if (!p.requests.stepped(r)) {
+    if (!p.blocks.stepped(r)) {
         return;
     }
     scalar_type old[max_conv_window];
@@ -145,18 +145,18 @@ __global__ void __launch_bounds__(conv_threads) conv_step(const conv_params<scal
         .zero_window = false,
         .x = p.x,
         .x_row_stride = p.x_row_stride,
-        .first_token = p.requests.first_token(r),
+        .first_token = p.blocks.first_token(r),
         .channel = channel,
         .window = p.window,
     };
-    const int n = p.requests.token_count(r);
+    const int n = p.blocks.token_count(r);
     for (int t = 0; t < n; ++t) {
         p.out[static_cast<std::int64_t>(inputs.first_token + t) * p.channels + channel] = convolve(p, inputs, t);
-        store_window(p, inputs, t + 1, p.requests.token_slot(r, t));
+        store_window(p, inputs, t + 1, p.blocks.token_slot(r, t));
     }
-    const int page_end = p.requests.page_end_tokens(r);
+    const int page_end = p.blocks.page_end_tokens(r);
     if (page_end > 0) {
-        store_window(p, inputs, page_end, p.requests.page_end_block(r));
+        store_window(p, inputs, page_end, p.blocks.page_end_block(r));
     }
 }
 
@@ -174,19 +174,19 @@ __global__ void __launch_bounds__(conv_threads) conv_chunk(const conv_params<sca
     }
     const int token = static_cast<int>(thread / p.channels);
     const int channel = static_cast<int>(thread % p.channels);
-    if (!p.requests.real_token(token)) {
+    if (!p.blocks.real_token(token)) {
         return;
     }
-    const int r = p.requests.find_request(token);
-    if (!p.requests.chunked(r)) {
+    const int r = p.blocks.find_request(token);
+    if (!p.blocks.chunked(r)) {
         return;
     }
     const conv_inputs<scalar_type> inputs{
-        .old = window_entries(p, p.requests.last_slot(r), channel),
-        .zero_window = p.requests.starts_from_zero(r),
+        .old = window_entries(p, p.blocks.last_slot(r), channel),
+        .zero_window = p.blocks.starts_from_zero(r),
         .x = p.x,
         .x_row_stride = p.x_row_stride,
-        .first_token = p.requests.first_token(r),
+        .first_token = p.blocks.first_token(r),
         .channel = channel,
         .window = p.window,
     };
@@ -201,13 +201,13 @@ template <typename scalar_type>
 __global__ void __launch_bounds__(conv_threads) conv_chunk_windows(const conv_params<scalar_type> p) {
     wait_for_prior_kernels();
     allow_next_kernel();
-    const std::int64_t thread = channel_thread(p.requests.requests, p.channels);
+    const std::int64_t thread = channel_thread(p.blocks.requests, p.channels);
     if (thread < 0) {
         return;
     }
     const int r = static_cast<int>(thread / p.channels);
     const int channel = static_cast<int>(thread % p.channels);
-    if (!p.requests.chunked(r)) {
+    if (!p.blocks.chunked(r)) {
         return;
     }
     scalar_type old[max_conv_window];
@@ -217,15 +217,15 @@ __global__ void __launch_bounds__(conv_threads) conv_chunk_windows(const conv_pa
         .zero_window = false,
         .x = p.x,
         .x_row_stride = p.x_row_stride,
-        .first_token = p.requests.first_token(r),
+        .first_token = p.blocks.first_token(r),
         .channel = channel,
         .window = p.window,
     };
-    const int page_end = p.requests.page_end_tokens(r);
+    const int page_end = p.blocks.page_end_tokens(r);
     if (page_end > 0) {
-        store_window(p, inputs, page_end, p.requests.page_end_block(r));
+        store_window(p, inputs, page_end, p.blocks.page_end_block(r));
     }
-    store_window(p, inputs, p.requests.token_count(r), p.requests.last_slot(r));
+    store_window(p, inputs, p.blocks.token_count(r), p.blocks.last_slot(r));
 }
 
 }  // namespace kernel
@@ -253,25 +253,15 @@ void check_conv_inputs(const char* op, const at::Tensor& x, const at::Tensor& we
 at::Tensor causal_conv(
     const at::Tensor& x,
     const at::Tensor& weight,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_history_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_offsets,
-    std::int64_t page_size,
-    std::int64_t draft_slots,
+    const recurrent_state_block_list& blocks,
     std::int64_t window_offset,
     std::int64_t dilation
 ) {
     const char* op = "causal_conv";
     check_conv_inputs(op, x, weight);
-    const kernel::recurrent_requests requests = check_recurrent_requests(
+    const kernel::recurrent_state_block_list device_blocks = check_recurrent_state_block_list(
         op,
-        request_offsets,
-        request_history_positions,
-        sequence_block_ptrs,
-        sequence_offsets,
-        page_size,
-        draft_slots,
+        blocks,
         window_offset
     );
     TORCH_CHECK(dilation >= 1 && dilation <= int32_max, op, ": dilation must be positive and fit 32 bits");
@@ -281,7 +271,7 @@ at::Tensor causal_conv(
     const std::int64_t window = (kernel_size - 1) * dilation;
     assert(window <= kernel::max_conv_window);
     at::Tensor out = at::empty({tokens, channels}, x.options());
-    if (requests.requests == 0 || channels == 0) {
+    if (device_blocks.requests == 0 || channels == 0) {
         return out;
     }
     dispatch<recurrent_dtypes>(op, {x.scalar_type()}, [&](auto dtype) {
@@ -290,7 +280,7 @@ at::Tensor causal_conv(
             .x = x.const_data_ptr<scalar_type>(),
             .x_row_stride = x.stride(0),
             .weight = weight.const_data_ptr<scalar_type>(),
-            .requests = requests,
+            .blocks = device_blocks,
             .window_offset = window_offset,
             .channels = static_cast<int>(channels),
             .kernel_size = static_cast<int>(kernel_size),
@@ -298,7 +288,7 @@ at::Tensor causal_conv(
             .window = static_cast<int>(window),
             .out = out.mutable_data_ptr<scalar_type>(),
         };
-        const unsigned request_ctas = cta_count(requests.requests * channels, kernel::conv_threads);
+        const unsigned request_ctas = cta_count(device_blocks.requests * channels, kernel::conv_threads);
         launch<&kernel::conv_step<scalar_type>>(dependent, request_ctas, kernel::conv_threads, p);
         if (tokens > 0) {
             launch<&kernel::conv_chunk<scalar_type>>(

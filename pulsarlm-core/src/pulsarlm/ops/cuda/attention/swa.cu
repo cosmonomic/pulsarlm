@@ -75,7 +75,8 @@ __global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scala
     extern __shared__ __align__(16) unsigned char shared_memory[];
     const auto tiles = tiles_type::carve(shared_memory);
     const all_keys key_map;
-    const cuda::kernel::request_blocks request = cuda::kernel::find_request_blocks<page_size>(p.tokens, p.blocks, r, g);
+    const cuda::kernel::request_block_list
+        request = cuda::kernel::find_request_blocks<page_size>(p.tokens, p.blocks, r, g);
     const query_tile tile = find_query_tile(request, p.output.tokens_per_tile, p.group, tile_in_request);
     const int end_key = tile.first_key + tile.first + tile.tokens;
     start_rows(
@@ -127,52 +128,34 @@ __global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scala
 
 at::Tensor
 swa(const at::Tensor& q,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_rope_positions,
-    const at::Tensor& sequence_offsets,
-    std::int64_t page_size,
+    const token_list& tokens,
+    const block_list& blocks,
     std::int64_t local_kv_heads,
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window,
-    double theta,
-    double partial_rotary_factor,
-    const std::optional<llama3_rope_scaling>& llama3_scaling,
+    const rope_parameters& rope,
     double scale,
     std::int64_t window) {
     TORCH_CHECK(window >= 1 && window <= int32_max, "swa: window must be at least 1 and fit a 32-bit index");
-    TORCH_CHECK(sequence_offsets.dim() == 1, "swa: sequence_offsets must be the 1-D row of the layout");
-    const at::Tensor sequence_offset_rows = sequence_offsets.unsqueeze(0);
-    check_attention_inputs(
-        "swa",
-        q,
-        request_offsets,
-        request_rope_positions,
-        sequence_block_ptrs,
-        sequence_rope_positions,
-        sequence_offset_rows,
-        page_size,
-        local_kv_heads,
-        key_offset,
-        value_offset,
-        max_context_window
-    );
+    TORCH_CHECK(blocks.sequence_offsets.dim() == 1, "swa: sequence_offsets must be the 1-D row of the layout");
+    const block_list block_rows{
+        .sequence_block_ptrs = blocks.sequence_block_ptrs,
+        .sequence_rope_positions = blocks.sequence_rope_positions,
+        .sequence_offsets = blocks.sequence_offsets.unsqueeze(0),
+        .page_size = blocks.page_size,
+    };
+    check_attention_inputs("swa", q, tokens, block_rows, local_kv_heads, key_offset, value_offset, max_context_window);
     at::Tensor o = at::empty_like(q);
-    const at::Tensor rope_turns = rope_turns_per_position(
-        rope_parameters{theta, partial_rotary_factor, llama3_scaling},
-        q.size(2),
-        q.device()
-    );
-    if (request_offsets.size(0) == 1 || q.size(0) == 0) {
+    const at::Tensor rope_turns = rope_turns_per_position(rope, q.size(2), q.device());
+    if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
         return o;
     }
-    const std::int64_t requests = request_offsets.size(0) - 1;
+    const std::int64_t requests = tokens.request_offsets.size(0) - 1;
     const std::int64_t group = q.size(1) / local_kv_heads;
     dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
         "swa",
-        {q.scalar_type(), page_size, q.size(2)},
+        {q.scalar_type(), blocks.page_size, q.size(2)},
         [&](auto dtype, auto page_size, auto head_dim) {
             using scalar_type = typename decltype(dtype)::type;
             constexpr int row_blocks = kernel::attention_row_blocks(head_dim);
@@ -195,11 +178,7 @@ swa(const at::Tensor& q,
                 base_ctas * splits * tiles_type::rows,
                 head_dim
             );
-            const cuda::kernel::token_list request_tokens{
-                .offsets = request_offsets.data_ptr<std::int32_t>(),
-                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                .requests = static_cast<int>(requests),
-            };
+            const cuda::kernel::token_list request_tokens = make_token_list(tokens);
             const kernel::split_output<scalar_type> output{
                 .o = o.data_ptr<scalar_type>(),
                 .o_partial = float_data(o_partial),
@@ -216,13 +195,7 @@ swa(const at::Tensor& q,
                     .q = q.data_ptr<scalar_type>(),
                     .output = output,
                     .tokens = request_tokens,
-                    .blocks =
-                        {
-                            .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
-                            .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
-                            .offsets = sequence_offset_rows.data_ptr<std::int32_t>(),
-                            .rows = static_cast<int>(sequence_offset_rows.size(0)),
-                        },
+                    .blocks = make_block_list(block_rows),
                     .rope_turns = static_cast<const std::uint64_t*>(rope_turns.data_ptr()),
                     .key_offset = key_offset,
                     .value_offset = value_offset,

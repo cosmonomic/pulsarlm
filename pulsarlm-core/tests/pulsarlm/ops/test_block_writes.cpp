@@ -66,6 +66,35 @@ struct write_batch {
         this->expected.bytes().fill_(7);
     }
 
+    cuda::token_list tokens() const {
+        return cuda::token_list{
+            .request_offsets = this->request_offsets,
+            .request_rope_positions = this->rope_positions,
+        };
+    }
+
+    /*!
+     * @brief The blocks of every row.
+     */
+    cuda::written_block_list blocks() const {
+        return cuda::written_block_list{
+            .request_block_offsets = this->block_offsets,
+            .sequence_block_ptrs = this->sequence.block_ptrs,
+            .page_size = this->c.page_size,
+        };
+    }
+
+    /*!
+     * @brief The blocks of row 0, for the ops that write a single row.
+     */
+    cuda::written_block_list first_row_blocks() const {
+        return cuda::written_block_list{
+            .request_block_offsets = this->block_offsets.select(0, 0),
+            .sequence_block_ptrs = this->sequence.block_ptrs,
+            .page_size = this->c.page_size,
+        };
+    }
+
     /*!
      * @brief Copies the entry of each input token of each row in source into expected at the block of the row that
      * contains the RoPE position of the input token, at offset bytes plus the index of the position in the block times
@@ -230,13 +259,25 @@ struct key_group_batch {
      * @brief Runs write_key_groups for requests with token_counts input tokens from rope_positions [requests] on.
      */
     void write(const std::vector<std::int64_t>& token_counts, const std::vector<std::int64_t>& rope_positions) const {
+        const at::Tensor request_block_offsets = make_request_block_offsets(
+            this->sequence,
+            this->lists,
+            0,
+            1,
+            token_counts,
+            rope_positions,
+            page_size
+        );
         cuda::write_key_groups(
-            int32_device(make_request_offsets(token_counts, max_running_requests)),
-            int64_device(rope_positions),
-            make_request_block_offsets(this->sequence, this->lists, 0, 1, token_counts, rope_positions, page_size)
-                .select(0, 0),
-            this->sequence.block_ptrs,
-            page_size,
+            cuda::token_list{
+                .request_offsets = int32_device(make_request_offsets(token_counts, max_running_requests)),
+                .request_rope_positions = int64_device(rope_positions),
+            },
+            cuda::written_block_list{
+                .request_block_offsets = request_block_offsets.select(0, 0),
+                .sequence_block_ptrs = this->sequence.block_ptrs,
+                .page_size = page_size,
+            },
             ratio,
             0,
             static_cast<std::int64_t>(this->layout[1]),
@@ -345,17 +386,7 @@ TEST_CASE("write_kvs writes the keys and the values at their offsets into the bl
     write_batch b(c);
     const at::Tensor keys = at::randn({c.total_tokens(), c.rows(), 2, 8}, at::device(device).dtype(at::kBFloat16));
     const at::Tensor values = at::randn({c.total_tokens(), c.rows(), 2, 8}, at::device(device).dtype(at::kBFloat16));
-    cuda::write_kvs(
-        keys,
-        values,
-        b.request_offsets,
-        b.rope_positions,
-        b.block_offsets,
-        b.sequence.block_ptrs,
-        c.page_size,
-        key_offset,
-        value_offset
-    );
+    cuda::write_kvs(keys, values, b.tokens(), b.blocks(), key_offset, value_offset);
     b.write_expected(keys, key_offset, false);
     b.write_expected(values, value_offset, false);
     b.require_expected();
@@ -370,15 +401,7 @@ TEST_CASE("write_keys writes only the keys into the block of each row of each in
     const write_case c = two_row_case(key_offset + 4 * entry_bytes + 32);
     write_batch b(c);
     const at::Tensor keys = at::randn({c.total_tokens(), c.rows(), 16}, at::device(device).dtype(at::kFloat));
-    cuda::write_keys(
-        keys,
-        b.request_offsets,
-        b.rope_positions,
-        b.block_offsets,
-        b.sequence.block_ptrs,
-        c.page_size,
-        key_offset
-    );
+    cuda::write_keys(keys, b.tokens(), b.blocks(), key_offset);
     b.write_expected(keys, key_offset, false);
     b.require_expected();
 }
@@ -392,15 +415,7 @@ TEST_CASE("write_index_keys writes the index key of each input token into its bl
     const write_case c = one_row_case(index_key_offset + 4 * entry_bytes + 16);
     write_batch b(c);
     const at::Tensor index_keys = at::randn({c.total_tokens(), 32}, at::device(device).dtype(at::kHalf));
-    cuda::write_index_keys(
-        index_keys,
-        b.request_offsets,
-        b.rope_positions,
-        b.block_offsets.select(0, 0),
-        b.sequence.block_ptrs,
-        c.page_size,
-        index_key_offset
-    );
+    cuda::write_index_keys(index_keys, b.tokens(), b.first_row_blocks(), index_key_offset);
     b.write_expected(index_keys.unsqueeze(1), index_key_offset, false);
     b.require_expected();
 }
@@ -414,15 +429,7 @@ TEST_CASE("write_hidden_states writes only the hidden states of the input tokens
     const write_case c = one_row_case(offset + entry_bytes + 16);
     write_batch b(c);
     const at::Tensor hidden_states = at::randn({c.total_tokens(), 64}, at::device(device).dtype(at::kBFloat16));
-    cuda::write_hidden_states(
-        hidden_states,
-        b.request_offsets,
-        b.rope_positions,
-        b.block_offsets.select(0, 0),
-        b.sequence.block_ptrs,
-        c.page_size,
-        offset
-    );
+    cuda::write_hidden_states(hidden_states, b.tokens(), b.first_row_blocks(), offset);
     b.write_expected(hidden_states.unsqueeze(1), offset, true);
     b.require_expected();
 }
@@ -436,15 +443,7 @@ TEST_CASE("read_hidden_states reads the hidden states that write_hidden_states w
     const write_case c = one_row_case(offset + hidden_dim * 2 + 16);
     write_batch b(c);
     const at::Tensor hidden_states = at::randn({c.total_tokens(), hidden_dim}, at::device(device).dtype(at::kBFloat16));
-    cuda::write_hidden_states(
-        hidden_states,
-        b.request_offsets,
-        b.rope_positions,
-        b.block_offsets.select(0, 0),
-        b.sequence.block_ptrs,
-        c.page_size,
-        offset
-    );
+    cuda::write_hidden_states(hidden_states, b.tokens(), b.first_row_blocks(), offset);
     const std::vector<std::int64_t> next_rope_positions{8, 12, 0};
     const at::Tensor next_block_offsets = make_request_block_offsets(
                                               b.sequence,
@@ -488,37 +487,11 @@ TEST_CASE("the block writes write nothing for padding tokens and for requests wi
     };
     write_batch b(c);
     const at::Tensor keys = at::randn({c.total_tokens(), c.rows(), 4}, at::device(device).dtype(at::kFloat));
-    cuda::write_kvs(
-        keys,
-        keys,
-        b.request_offsets,
-        b.rope_positions,
-        b.block_offsets,
-        b.sequence.block_ptrs,
-        c.page_size,
-        0,
-        64
-    );
-    cuda::write_keys(keys, b.request_offsets, b.rope_positions, b.block_offsets, b.sequence.block_ptrs, c.page_size, 0);
+    cuda::write_kvs(keys, keys, b.tokens(), b.blocks(), 0, 64);
+    cuda::write_keys(keys, b.tokens(), b.blocks(), 0);
     const at::Tensor rows = keys.select(1, 0).contiguous();
-    cuda::write_index_keys(
-        rows,
-        b.request_offsets,
-        b.rope_positions,
-        b.block_offsets.select(0, 0),
-        b.sequence.block_ptrs,
-        c.page_size,
-        0
-    );
-    cuda::write_hidden_states(
-        rows,
-        b.request_offsets,
-        b.rope_positions,
-        b.block_offsets.select(0, 0),
-        b.sequence.block_ptrs,
-        c.page_size,
-        0
-    );
+    cuda::write_index_keys(rows, b.tokens(), b.first_row_blocks(), 0);
+    cuda::write_hidden_states(rows, b.tokens(), b.first_row_blocks(), 0);
     b.require_expected();
 }
 

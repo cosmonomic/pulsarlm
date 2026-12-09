@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pulsarlm/ops/cuda/block_list.hpp"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/dispatch.hpp"
 
@@ -27,16 +28,14 @@ using supported_head_dims = cuda::dim_list<"head dim", 64, 128, 256, 512>;
 using supported_index_head_dims = cuda::dim_list<"index head dim", 64, 128, 256, 512>;
 
 /*!
- * @brief Checks the request and block tensors of op, with the rows of sequence_offsets given as a 2-D tensor.
+ * @brief Checks the tensors of tokens and blocks of op, with the rows of blocks.sequence_offsets given as a 2-D tensor.
  */
-inline void check_request_blocks(
-    const char* op,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_rope_positions,
-    const at::Tensor& sequence_offsets
-) {
+inline void check_request_blocks(const char* op, const token_list& tokens, const block_list& blocks) {
+    const at::Tensor& request_offsets = tokens.request_offsets;
+    const at::Tensor& request_rope_positions = tokens.request_rope_positions;
+    const at::Tensor& sequence_block_ptrs = blocks.sequence_block_ptrs;
+    const at::Tensor& sequence_rope_positions = blocks.sequence_rope_positions;
+    const at::Tensor& sequence_offsets = blocks.sequence_offsets;
     TORCH_CHECK(
         on_cuda(request_offsets) && on_cuda(request_rope_positions) && on_cuda(sequence_block_ptrs) &&
             on_cuda(sequence_rope_positions) && on_cuda(sequence_offsets),
@@ -99,35 +98,26 @@ inline void check_queries(const char* op, const at::Tensor& q, std::int64_t n_kv
 }
 
 /*!
- * @brief Checks the inputs that every attention op shares, with the rows of sequence_offsets given as a 2-D tensor.
+ * @brief Checks the inputs that every attention op shares, with the rows of blocks.sequence_offsets given as a 2-D
+ * tensor.
  */
 inline void check_attention_inputs(
     const char* op,
     const at::Tensor& q,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_rope_positions,
-    const at::Tensor& sequence_offsets,
-    std::int64_t page_size,
+    const token_list& tokens,
+    const block_list& blocks,
     std::int64_t n_kv_heads,
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window
 ) {
-    check_request_blocks(
-        op,
-        request_offsets,
-        request_rope_positions,
-        sequence_block_ptrs,
-        sequence_rope_positions,
-        sequence_offsets
-    );
+    check_request_blocks(op, tokens, blocks);
     check_queries(op, q, n_kv_heads);
-    TORCH_CHECK(page_size == 16 || page_size == 32, op, ": page_size must be 16 or 32");
+    TORCH_CHECK(blocks.page_size == 16 || blocks.page_size == 32, op, ": page_size must be 16 or 32");
     TORCH_CHECK(key_offset >= 0 && value_offset >= 0, op, ": the offsets in a block must not be negative");
     TORCH_CHECK(
-        q.size(0) <= int32_max && sequence_block_ptrs.size(0) <= int32_max && request_offsets.size(0) - 1 <= int32_max,
+        q.size(0) <= int32_max && blocks.sequence_block_ptrs.size(0) <= int32_max &&
+            tokens.request_offsets.size(0) - 1 <= int32_max,
         op,
         ": the input tokens, sequence blocks and requests must each fit a 32-bit index"
     );
@@ -139,22 +129,20 @@ inline void check_attention_inputs(
 }
 
 /*!
- * @brief Checks the mass inputs of op, whose queries q have n_kv_heads local KV heads and whose sequence_offsets has
- * one row per KV head.
+ * @brief Checks the mass inputs of op, whose queries q have n_kv_heads local KV heads and whose blocks have one row per
+ * KV head.
  */
 inline void check_mass(
     const char* op,
     const at::Tensor& q,
     std::int64_t n_kv_heads,
-    const at::Tensor& request_mass_weights,
-    const at::Tensor& sequence_mass_offsets,
-    std::int64_t draft_slots,
-    std::int64_t mass_head_offset,
-    std::int64_t mass_column_stride,
-    const at::Tensor& counters,
-    const at::Tensor& sequence_mass,
-    const at::Tensor& sequence_mass_norm
+    const mass_output& mass,
+    const at::Tensor& counters
 ) {
+    const at::Tensor& request_mass_weights = mass.request_mass_weights;
+    const at::Tensor& sequence_mass_offsets = mass.sequence_mass_offsets;
+    const at::Tensor& sequence_mass = mass.sequence_mass;
+    const at::Tensor& sequence_mass_norm = mass.sequence_mass_norm;
     TORCH_CHECK(
         on_cuda(request_mass_weights) && on_cuda(sequence_mass_offsets) && on_cuda(counters) &&
             on_cuda(sequence_mass) && on_cuda(sequence_mass_norm),
@@ -187,24 +175,23 @@ inline void check_mass(
         ": counters must be contiguous int32 [counters]"
     );
     const std::int64_t group = q.size(1) / n_kv_heads;
-    TORCH_CHECK(draft_slots >= 1, op, ": draft_slots must be at least 1");
+    TORCH_CHECK(mass.draft_slots >= 1, op, ": draft_slots must be at least 1");
     TORCH_CHECK(
-        mass_head_offset >= 0 && mass_head_offset + group <= mass_column_stride,
+        mass.mass_head_offset >= 0 && mass.mass_head_offset + group <= mass.mass_column_stride,
         op,
         ": the query heads of a KV head must lie in a mass column"
     );
 }
 
 /*!
- * @brief Checks the inputs of op that select key groups, for the queries q and the sequence_offsets of the attention.
+ * @brief Checks the inputs of op that select key groups, for the queries q and the blocks of the attention.
  */
 inline void check_index_inputs(
     const char* op,
     const at::Tensor& q,
-    const at::Tensor& sequence_offsets,
+    const block_list& blocks,
     const at::Tensor& index_queries,
     const at::Tensor& index_sequence_offsets,
-    std::int64_t page_size,
     std::int64_t key_group_offset,
     std::int64_t ratio,
     std::int64_t top_key_groups,
@@ -229,11 +216,11 @@ inline void check_index_inputs(
     );
     TORCH_CHECK(
         contiguous_of(index_sequence_offsets, at::kInt, 1) &&
-            index_sequence_offsets.size(0) == sequence_offsets.size(1),
+            index_sequence_offsets.size(0) == blocks.sequence_offsets.size(1),
         op,
         ": index_sequence_offsets must be contiguous int32 [max_running_requests + 1]"
     );
-    TORCH_CHECK(ratio >= 1 && page_size % ratio == 0, op, ": ratio must divide page_size");
+    TORCH_CHECK(ratio >= 1 && blocks.page_size % ratio == 0, op, ": ratio must divide page_size");
     TORCH_CHECK(top_key_groups >= 0 && top_key_groups < int32_max, op, ": top_key_groups must not be negative");
     TORCH_CHECK(key_group_offset >= 0, op, ": key_group_offset must not be negative");
     TORCH_CHECK(index_scale >= 0.0, op, ": index_scale must not be negative");

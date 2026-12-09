@@ -16,18 +16,20 @@ draft_gqa_attention::draft_gqa_attention(
 at::Tensor draft_gqa_attention::operator()(const at::Tensor& q, const kv_layout_group& layouts, const batch& b) const {
     return ops::cuda::attention::draft_gqa(
         q,
-        b.request_offsets,
-        b.request_rope_positions,
-        b.sequence_block_ptrs,
-        b.sequence_rope_positions,
-        b.sequence_offsets.narrow(0, layouts.first_row(), layouts.heads().local_kv_heads),
-        layouts.page_size(),
+        ops::cuda::token_list{
+            .request_offsets = b.request_offsets,
+            .request_rope_positions = b.request_rope_positions,
+        },
+        ops::cuda::block_list{
+            .sequence_block_ptrs = b.sequence_block_ptrs,
+            .sequence_rope_positions = b.sequence_rope_positions,
+            .sequence_offsets = b.sequence_offsets.narrow(0, layouts.first_row(), layouts.heads().local_kv_heads),
+            .page_size = layouts.page_size(),
+        },
         layouts.key_offset(),
         layouts.value_offset(),
         this->max_context_window,
-        this->rope.theta,
-        this->rope.partial_rotary_factor,
-        this->rope.llama3_scaling,
+        this->rope,
         this->scale
     );
 }

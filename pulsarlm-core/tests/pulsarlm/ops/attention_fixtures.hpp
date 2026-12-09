@@ -45,6 +45,14 @@ struct index_case {
     double index_scale;
     index_fill_type fill;
     std::int64_t max_context_window;
+
+    rope_parameters index_rope() const {
+        return rope_parameters{
+            .theta = this->index_theta,
+            .partial_rotary_factor = this->index_partial_rotary_factor,
+            .llama3_scaling = std::nullopt,
+        };
+    }
 };
 
 /*!
@@ -294,6 +302,25 @@ class attention_batch {
 
     at::Tensor offset_rows() const {
         return this->sequence.offsets.narrow(0, 1, this->c.rows());
+    }
+
+    cuda::token_list tokens() const {
+        return cuda::token_list{
+            .request_offsets = this->request_offsets,
+            .request_rope_positions = this->rope_positions(),
+        };
+    }
+
+    /*!
+     * @brief The blocks of the kv rows.
+     */
+    cuda::block_list blocks() const {
+        return cuda::block_list{
+            .sequence_block_ptrs = this->sequence.block_ptrs,
+            .sequence_rope_positions = this->sequence.rope_positions,
+            .sequence_offsets = this->offset_rows(),
+            .page_size = this->c.page_size,
+        };
     }
 
     at::Tensor index_offset_row() const {
@@ -840,6 +867,22 @@ inline measured_attention make_measured(const expected_mass& layout, std::int64_
 }
 
 /*!
+ * @brief The mass output of the kv rows of b into the mass and the norm of measured, at the offsets of layout.
+ */
+inline cuda::mass_output
+make_mass_output(const attention_batch& b, const expected_mass& layout, const measured_attention& measured) {
+    return cuda::mass_output{
+        .request_mass_weights = b.weights,
+        .sequence_mass_offsets = layout.offsets().narrow(0, 1, b.c.rows()),
+        .draft_slots = b.c.draft_slots,
+        .mass_head_offset = b.c.mass_head_offset,
+        .mass_column_stride = b.c.mass_column_stride,
+        .sequence_mass = measured.mass,
+        .sequence_mass_norm = measured.norm,
+    };
+}
+
+/*!
  * @brief A max_context_window above every position of the blocks of b.
  */
 inline std::int64_t context_window_of(const attention_batch& b) {
@@ -907,37 +950,25 @@ inline measured_attention run_qsa(const attention_batch& b, const expected_mass&
     const attention_case& c = b.c;
     const index_case& index = *c.index;
     measured_attention measured = make_measured(layout, cuda::attention::qsa_counters(b.row_blocks()));
+    cuda::mass_output mass = make_mass_output(b, layout, measured);
     measured.output = cuda::attention::qsa(
         b.q,
         b.index_queries,
-        b.request_offsets,
-        b.rope_positions(),
-        b.weights,
-        b.sequence.block_ptrs,
-        b.sequence.rope_positions,
-        b.offset_rows(),
+        b.tokens(),
+        b.blocks(),
         b.index_offset_row(),
-        layout.offsets().narrow(0, 1, c.rows()),
-        c.page_size,
         b.key_offset(),
         b.value_offset(),
         b.key_group_offset(),
         index.ratio,
         index.top_key_groups,
         index.max_context_window,
-        c.rope.theta,
-        c.rope.partial_rotary_factor,
-        c.rope.llama3_scaling,
+        c.rope,
         scale_of(c),
-        index.index_theta,
-        index.index_partial_rotary_factor,
+        index.index_rope(),
         index.index_scale,
-        c.draft_slots,
-        c.mass_head_offset,
-        c.mass_column_stride,
-        measured.counters,
-        measured.mass,
-        measured.norm
+        mass,
+        measured.counters
     );
     return measured;
 }

@@ -324,19 +324,16 @@ kernel::entry_list check_entries(const char* op, const char* name, const at::Ten
 }
 
 /*!
- * @brief Checks the request tensors of op and request_block_offsets, which is int32 [rows, max_running_requests] when
- * rows is above 0 and int32 [max_running_requests] when rows is 0.
+ * @brief Checks the tensors of tokens and blocks of op, where blocks.request_block_offsets is int32 [rows,
+ * max_running_requests] when rows is above 0 and int32 [max_running_requests] when rows is 0.
  * @return The blocks of the input tokens.
  */
-kernel::token_blocks check_token_blocks(
-    const char* op,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& request_block_offsets,
-    const at::Tensor& sequence_block_ptrs,
-    std::int64_t page_size,
-    std::int64_t rows
-) {
+kernel::token_blocks
+check_token_blocks(const char* op, const token_list& tokens, const written_block_list& blocks, std::int64_t rows) {
+    const at::Tensor& request_offsets = tokens.request_offsets;
+    const at::Tensor& request_rope_positions = tokens.request_rope_positions;
+    const at::Tensor& request_block_offsets = blocks.request_block_offsets;
+    const at::Tensor& sequence_block_ptrs = blocks.sequence_block_ptrs;
     TORCH_CHECK(
         request_offsets.is_cuda() && request_rope_positions.is_cuda() && request_block_offsets.is_cuda() &&
             sequence_block_ptrs.is_cuda(),
@@ -372,18 +369,17 @@ kernel::token_blocks check_token_blocks(
         op,
         ": sequence_block_ptrs must be contiguous int64 [sequence blocks]"
     );
-    TORCH_CHECK(page_size >= 1 && page_size <= int32_max, op, ": page_size must be positive and fit 32 bits");
+    TORCH_CHECK(
+        blocks.page_size >= 1 && blocks.page_size <= int32_max,
+        op,
+        ": page_size must be positive and fit 32 bits"
+    );
     return kernel::token_blocks{
-        .tokens =
-            {
-                .offsets = request_offsets.data_ptr<std::int32_t>(),
-                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                .requests = static_cast<int>(requests),
-            },
+        .tokens = make_token_list(tokens),
         .block_offsets = request_block_offsets.data_ptr<std::int32_t>(),
         .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
         .rows = static_cast<int>(rows > 0 ? rows : 1),
-        .page_size = static_cast<int>(page_size),
+        .page_size = static_cast<int>(blocks.page_size),
     };
 }
 
@@ -405,11 +401,8 @@ int write_ctas(const char* op, std::int64_t tokens, std::int64_t rows, const ker
 void write_kvs(
     const at::Tensor& keys,
     const at::Tensor& values,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& request_block_offsets,
-    const at::Tensor& sequence_block_ptrs,
-    std::int64_t page_size,
+    const token_list& tokens,
+    const written_block_list& blocks,
     std::int64_t key_offset,
     std::int64_t value_offset
 ) {
@@ -419,18 +412,10 @@ void write_kvs(
     const kernel::entry_list key_entries = check_entries(op, "keys", keys, rows);
     const kernel::entry_list value_entries = check_entries(op, "values", values, rows);
     TORCH_CHECK(values.size(0) == keys.size(0), op, ": keys and values must have the same input tokens");
-    const kernel::token_blocks blocks = check_token_blocks(
-        op,
-        request_offsets,
-        request_rope_positions,
-        request_block_offsets,
-        sequence_block_ptrs,
-        page_size,
-        rows
-    );
+    const kernel::token_blocks device_blocks = check_token_blocks(op, tokens, blocks, rows);
     check_offset(op, key_offset);
     check_offset(op, value_offset);
-    const int ctas = write_ctas(op, keys.size(0), rows, blocks);
+    const int ctas = write_ctas(op, keys.size(0), rows, device_blocks);
     if (ctas == 0) {
         return;
     }
@@ -441,7 +426,7 @@ void write_kvs(
         kernel::write_kvs_params{
             .keys = key_entries,
             .values = value_entries,
-            .blocks = blocks,
+            .blocks = device_blocks,
             .key_offset = key_offset,
             .value_offset = value_offset,
         }
@@ -450,28 +435,17 @@ void write_kvs(
 
 void write_keys(
     const at::Tensor& keys,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& request_block_offsets,
-    const at::Tensor& sequence_block_ptrs,
-    std::int64_t page_size,
+    const token_list& tokens,
+    const written_block_list& blocks,
     std::int64_t key_offset
 ) {
     const char* op = "write_keys";
     const std::int64_t rows = keys.dim() >= 2 ? keys.size(1) : 0;
     TORCH_CHECK(rows >= 1, op, ": keys must be [input tokens, rows, ...] with at least one row");
     const kernel::entry_list key_entries = check_entries(op, "keys", keys, rows);
-    const kernel::token_blocks blocks = check_token_blocks(
-        op,
-        request_offsets,
-        request_rope_positions,
-        request_block_offsets,
-        sequence_block_ptrs,
-        page_size,
-        rows
-    );
+    const kernel::token_blocks device_blocks = check_token_blocks(op, tokens, blocks, rows);
     check_offset(op, key_offset);
-    const int ctas = write_ctas(op, keys.size(0), rows, blocks);
+    const int ctas = write_ctas(op, keys.size(0), rows, device_blocks);
     if (ctas == 0) {
         return;
     }
@@ -481,7 +455,7 @@ void write_keys(
         kernel::block_write_threads,
         kernel::write_keys_params{
             .keys = key_entries,
-            .blocks = blocks,
+            .blocks = device_blocks,
             .key_offset = key_offset,
         }
     );
@@ -489,26 +463,15 @@ void write_keys(
 
 void write_index_keys(
     const at::Tensor& index_keys,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& request_block_offsets,
-    const at::Tensor& sequence_block_ptrs,
-    std::int64_t page_size,
+    const token_list& tokens,
+    const written_block_list& blocks,
     std::int64_t index_key_offset
 ) {
     const char* op = "write_index_keys";
     const kernel::entry_list entries = check_entries(op, "index_keys", index_keys, 0);
-    const kernel::token_blocks blocks = check_token_blocks(
-        op,
-        request_offsets,
-        request_rope_positions,
-        request_block_offsets,
-        sequence_block_ptrs,
-        page_size,
-        0
-    );
+    const kernel::token_blocks device_blocks = check_token_blocks(op, tokens, blocks, 0);
     check_offset(op, index_key_offset);
-    const int ctas = write_ctas(op, index_keys.size(0), 1, blocks);
+    const int ctas = write_ctas(op, index_keys.size(0), 1, device_blocks);
     if (ctas == 0) {
         return;
     }
@@ -518,7 +481,7 @@ void write_index_keys(
         kernel::block_write_threads,
         kernel::write_row_params{
             .entries = entries,
-            .blocks = blocks,
+            .blocks = device_blocks,
             .offset = index_key_offset,
         }
     );
@@ -526,26 +489,15 @@ void write_index_keys(
 
 void write_hidden_states(
     const at::Tensor& hidden_states,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& request_block_offsets,
-    const at::Tensor& sequence_block_ptrs,
-    std::int64_t page_size,
+    const token_list& tokens,
+    const written_block_list& blocks,
     std::int64_t offset
 ) {
     const char* op = "write_hidden_states";
     const kernel::entry_list entries = check_entries(op, "hidden_states", hidden_states, 0);
-    const kernel::token_blocks blocks = check_token_blocks(
-        op,
-        request_offsets,
-        request_rope_positions,
-        request_block_offsets,
-        sequence_block_ptrs,
-        page_size,
-        0
-    );
+    const kernel::token_blocks device_blocks = check_token_blocks(op, tokens, blocks, 0);
     check_offset(op, offset);
-    const int ctas = write_ctas(op, hidden_states.size(0), 1, blocks);
+    const int ctas = write_ctas(op, hidden_states.size(0), 1, device_blocks);
     if (ctas == 0) {
         return;
     }
@@ -555,7 +507,7 @@ void write_hidden_states(
         kernel::block_write_threads,
         kernel::write_row_params{
             .entries = entries,
-            .blocks = blocks,
+            .blocks = device_blocks,
             .offset = offset,
         }
     );
@@ -624,11 +576,8 @@ at::Tensor read_hidden_states(
 }
 
 void write_key_groups(
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& request_block_offsets,
-    const at::Tensor& sequence_block_ptrs,
-    std::int64_t page_size,
+    const token_list& tokens,
+    const written_block_list& blocks,
     std::int64_t ratio,
     std::int64_t index_key_offset,
     std::int64_t key_group_offset,
@@ -637,6 +586,10 @@ void write_key_groups(
     at::ScalarType dtype
 ) {
     const char* op = "write_key_groups";
+    const at::Tensor& request_offsets = tokens.request_offsets;
+    const at::Tensor& request_rope_positions = tokens.request_rope_positions;
+    const at::Tensor& request_block_offsets = blocks.request_block_offsets;
+    const at::Tensor& sequence_block_ptrs = blocks.sequence_block_ptrs;
     TORCH_CHECK(
         on_cuda(request_offsets) && on_cuda(request_rope_positions) && on_cuda(request_block_offsets) &&
             on_cuda(sequence_block_ptrs) && on_cuda(norm_weight),
@@ -677,7 +630,7 @@ void write_key_groups(
         ": norm_weight must be contiguous fp32 [index_head_dim], a power of two up to 1024"
     );
     TORCH_CHECK(
-        ratio >= 1 && page_size % ratio == 0 && page_size <= int32_max,
+        ratio >= 1 && blocks.page_size % ratio == 0 && blocks.page_size <= int32_max,
         op,
         ": ratio must divide page_size, and page_size must fit 32 bits"
     );
@@ -692,15 +645,10 @@ void write_key_groups(
             sm_count() * 8,
             cta_shape{.threads = static_cast<unsigned>(dim), .smem = static_cast<std::size_t>(dim) * sizeof(float)},
             kernel::write_key_groups_params{
-                .tokens =
-                    {
-                        .offsets = request_offsets.data_ptr<std::int32_t>(),
-                        .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                        .requests = static_cast<int>(requests),
-                    },
+                .tokens = make_token_list(tokens),
                 .block_offsets = request_block_offsets.data_ptr<std::int32_t>(),
                 .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
-                .page_size = static_cast<int>(page_size),
+                .page_size = static_cast<int>(blocks.page_size),
                 .ratio = static_cast<int>(ratio),
                 .index_key_offset = index_key_offset,
                 .key_group_offset = key_group_offset,

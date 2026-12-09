@@ -39,11 +39,15 @@ void sliding_window_layout::write(const at::Tensor& k, const at::Tensor& v, cons
     ops::cuda::write_kvs(
         k.unsqueeze(1),
         v.unsqueeze(1),
-        b.request_offsets,
-        b.request_rope_positions,
-        b.request_block_offsets.narrow(0, this->layout_row, 1),
-        b.sequence_block_ptrs,
-        this->layout_page_size,
+        ops::cuda::token_list{
+            .request_offsets = b.request_offsets,
+            .request_rope_positions = b.request_rope_positions,
+        },
+        ops::cuda::written_block_list{
+            .request_block_offsets = b.request_block_offsets.narrow(0, this->layout_row, 1),
+            .sequence_block_ptrs = b.sequence_block_ptrs,
+            .page_size = this->layout_page_size,
+        },
         this->layout_key_offset,
         this->layout_value_offset
     );

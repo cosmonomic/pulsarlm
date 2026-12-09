@@ -120,7 +120,8 @@ __global__ void __launch_bounds__(score_warps * 32) score_key_groups(const score
         )) {
         return;
     }
-    const cuda::kernel::request_blocks request = cuda::kernel::find_request_blocks<page_size>(p.tokens, p.blocks, r, 0);
+    const cuda::kernel::request_block_list
+        request = cuda::kernel::find_request_blocks<page_size>(p.tokens, p.blocks, r, 0);
     const int tile_first = max(request.first_token, p.first_token) + tile_in_request * tokens_per_tile;
     const int tile_tokens = min(tokens_per_tile, min(request.first_token + request.tokens, p.end_token) - tile_first);
     const std::int64_t tile_position = request.first_position + (tile_first - request.first_token);
@@ -272,8 +273,8 @@ struct select_key_groups_params {
  * @pre kv_request has at least one block, and kept and kept_before hold (blocks + 31) / 32 words.
  */
 __device__ void mark_kept_blocks(
-    const cuda::kernel::request_blocks& index_request,
-    const cuda::kernel::request_blocks& kv_request,
+    const cuda::kernel::request_block_list& index_request,
+    const cuda::kernel::request_block_list& kv_request,
     int blocks,
     std::uint32_t* kept,
     int* kept_before,
@@ -357,9 +358,9 @@ __global__ void __launch_bounds__(select_threads) select_key_groups(const select
         return;
     }
     const int r = cuda::kernel::find_last_at_most(p.tokens.offsets, p.tokens.requests, token);
-    const cuda::kernel::request_blocks
+    const cuda::kernel::request_block_list
         request = cuda::kernel::find_request_blocks<page_size>(p.tokens, p.index_blocks, r, 0);
-    const cuda::kernel::request_blocks
+    const cuda::kernel::request_block_list
         kv_request = cuda::kernel::find_request_blocks<page_size>(p.tokens, p.kv_blocks, r, k);
     const std::int64_t position = request.first_position + (token - request.first_token);
     const int last_key = cuda::kernel::key_at<page_size>(request, position);
@@ -457,29 +458,24 @@ __global__ void __launch_bounds__(select_threads) select_key_groups(const select
 std::pair<at::Tensor, at::Tensor> select_key_groups(
     const char* op,
     const at::Tensor& index_queries,
-    const at::Tensor& request_offsets,
-    const at::Tensor& request_rope_positions,
-    const at::Tensor& sequence_block_ptrs,
-    const at::Tensor& sequence_rope_positions,
-    const at::Tensor& sequence_offsets,
+    const token_list& tokens,
+    const block_list& blocks,
     const at::Tensor& index_sequence_offsets,
-    std::int64_t page_size,
     std::int64_t key_group_offset,
     std::int64_t ratio,
     std::int64_t top_key_groups,
     std::int64_t max_context_window,
-    double index_theta,
-    double index_partial_rotary_factor,
+    const rope_parameters& index_rope,
     double index_scale
 ) {
-    const std::int64_t tokens = index_queries.size(0);
+    const std::int64_t input_tokens = index_queries.size(0);
     const std::int64_t index_heads = index_queries.size(1);
     const std::int64_t dim = index_queries.size(2);
-    const std::int64_t requests = request_offsets.size(0) - 1;
-    const std::int64_t rows = sequence_offsets.size(0);
+    const std::int64_t requests = tokens.request_offsets.size(0) - 1;
+    const std::int64_t rows = blocks.sequence_offsets.size(0);
     const std::int64_t max_groups = max_context_window / ratio + 1;
     const std::int64_t words = max_groups / 32 + 1;
-    const std::int64_t block_words = (max_context_window / page_size + 1) / 32 + 1;
+    const std::int64_t block_words = (max_context_window / blocks.page_size + 1) / 32 + 1;
     const std::size_t select_smem = static_cast<std::size_t>(words + 2 * block_words) * sizeof(std::uint32_t);
     TORCH_CHECK(
         fits_shared_memory(select_smem),
@@ -487,21 +483,17 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
         ": the selection bitmask of max_context_window / ratio key groups must fit in shared memory"
     );
     const auto int_options = index_queries.options().dtype(at::kInt);
-    at::Tensor groups = at::empty({tokens, rows, top_key_groups + 1}, int_options);
-    at::Tensor counts = at::empty({tokens, rows}, int_options);
+    at::Tensor groups = at::empty({input_tokens, rows, top_key_groups + 1}, int_options);
+    at::Tensor counts = at::empty({input_tokens, rows}, int_options);
     constexpr std::int64_t score_budget = std::int64_t{1} << 26;
-    const std::int64_t chunk_tokens = std::clamp<std::int64_t>(score_budget / max_groups, 1, tokens);
+    const std::int64_t chunk_tokens = std::clamp<std::int64_t>(score_budget / max_groups, 1, input_tokens);
     at::Tensor scores = at::empty({chunk_tokens, max_groups}, index_queries.options().dtype(at::kFloat));
-    const at::Tensor index_turns = rope_turns_per_position(
-        rope_parameters{index_theta, index_partial_rotary_factor, std::nullopt},
-        dim,
-        index_queries.device()
-    );
+    const at::Tensor index_turns = rope_turns_per_position(index_rope, dim, index_queries.device());
     const std::int64_t tokens_per_tile = kernel::score_rows / index_heads;
     const std::int64_t slices = (max_groups + kernel::score_groups_per_slice - 1) / kernel::score_groups_per_slice;
     dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_index_head_dims>(
         op,
-        {index_queries.scalar_type(), page_size, dim},
+        {index_queries.scalar_type(), blocks.page_size, dim},
         [&](auto dtype, auto page_size, auto index_head_dim) {
             using scalar_type = typename decltype(dtype)::type;
             constexpr bool bf16 = std::is_same_v<scalar_type, at::BFloat16>;
@@ -511,8 +503,8 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
             const cta_shape score_shape{.threads = kernel::score_warps * 32, .smem = score_smem};
             constexpr auto select_kernel = &kernel::select_key_groups<page_size>;
             const cta_shape select_shape{.threads = kernel::select_threads, .smem = select_smem};
-            for (std::int64_t first = 0; first < tokens; first += chunk_tokens) {
-                const std::int64_t chunk = std::min(chunk_tokens, tokens - first);
+            for (std::int64_t first = 0; first < input_tokens; first += chunk_tokens) {
+                const std::int64_t chunk = std::min(chunk_tokens, input_tokens - first);
                 const std::int64_t score_tiles = chunk / tokens_per_tile + requests;
                 TORCH_CHECK(chunk * rows <= int32_max, op, ": the selection grid must fit a 32-bit index");
                 TORCH_CHECK(score_tiles * slices <= int32_max, op, ": the score grid must fit a 32-bit index");
@@ -521,16 +513,11 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
                     score_tiles * slices,
                     score_shape,
                     kernel::score_key_groups_params<scalar_type>{
-                        .tokens =
-                            {
-                                .offsets = request_offsets.data_ptr<std::int32_t>(),
-                                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                                .requests = static_cast<int>(requests),
-                            },
+                        .tokens = make_token_list(tokens),
                         .blocks =
                             {
-                                .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
-                                .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
+                                .block_ptrs = blocks.sequence_block_ptrs.data_ptr<std::int64_t>(),
+                                .rope_positions = blocks.sequence_rope_positions.data_ptr<std::int32_t>(),
                                 .offsets = index_sequence_offsets.data_ptr<std::int32_t>(),
                                 .rows = 1,
                             },
@@ -552,26 +539,15 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
                     chunk * rows,
                     select_shape,
                     kernel::select_key_groups_params{
-                        .tokens =
-                            {
-                                .offsets = request_offsets.data_ptr<std::int32_t>(),
-                                .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
-                                .requests = static_cast<int>(requests),
-                            },
+                        .tokens = make_token_list(tokens),
                         .index_blocks =
                             {
-                                .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
-                                .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
+                                .block_ptrs = blocks.sequence_block_ptrs.data_ptr<std::int64_t>(),
+                                .rope_positions = blocks.sequence_rope_positions.data_ptr<std::int32_t>(),
                                 .offsets = index_sequence_offsets.data_ptr<std::int32_t>(),
                                 .rows = 1,
                             },
-                        .kv_blocks =
-                            {
-                                .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
-                                .rope_positions = sequence_rope_positions.data_ptr<std::int32_t>(),
-                                .offsets = sequence_offsets.data_ptr<std::int32_t>(),
-                                .rows = static_cast<int>(rows),
-                            },
+                        .kv_blocks = make_block_list(blocks),
                         .scores = scores.data_ptr<float>(),
                         .first_token = static_cast<int>(first),
                         .max_groups = static_cast<int>(max_groups),

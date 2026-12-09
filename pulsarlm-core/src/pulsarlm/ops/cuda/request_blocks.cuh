@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pulsarlm/ops/cuda/block_list.hpp"
 #include "pulsarlm/ops/cuda/reductions.cuh"
 #include "pulsarlm/ops/cuda/search.cuh"
 
@@ -37,7 +38,7 @@ struct block_list {
  * Key j of the request, counted over its blocks in order, is at index j % page_size of block j / page_size, and
  * key_count is the number of keys up to the last input token of the request.
  */
-struct request_blocks {
+struct request_block_list {
     const std::int64_t* ptrs;
     const std::int32_t* positions;
     int blocks;
@@ -49,7 +50,7 @@ struct request_blocks {
     int key_count;
 };
 
-template <int page_size> __device__ __forceinline__ int key_position(const request_blocks& request, int key) {
+template <int page_size> __device__ __forceinline__ int key_position(const request_block_list& request, int key) {
     return request.positions[key / page_size] + key % page_size;
 }
 
@@ -81,7 +82,8 @@ __device__ __forceinline__ void find_token_block(
 /*!
  * @return The key of the request at position, which lies in one of the blocks of the request.
  */
-template <int page_size> __device__ __forceinline__ int key_at(const request_blocks& request, std::int64_t position) {
+template <int page_size>
+__device__ __forceinline__ int key_at(const request_block_list& request, std::int64_t position) {
     const int block = find_last_at_most(request.positions, request.blocks, position);
     return block * page_size + static_cast<int>(position - request.positions[block]);
 }
@@ -90,7 +92,7 @@ template <int page_size> __device__ __forceinline__ int key_at(const request_blo
  * @return The first key of the request whose position is at least position, or key_count when no key is.
  */
 template <int page_size>
-__device__ __forceinline__ int first_key_from(const request_blocks& request, std::int64_t position) {
+__device__ __forceinline__ int first_key_from(const request_block_list& request, std::int64_t position) {
     if (request.blocks == 0) {
         return request.key_count;
     }
@@ -111,9 +113,9 @@ __device__ __forceinline__ int first_key_from(const request_blocks& request, std
  * blocks.rows is above 1, and row 0 belongs to every KV head when blocks.rows is 1.
  */
 template <int page_size>
-__device__ __forceinline__ request_blocks
+__device__ __forceinline__ request_block_list
 find_request_blocks(const token_list& tokens, const block_list& blocks, int r, int g) {
-    request_blocks request;
+    request_block_list request;
     request.row = blocks.rows == 1 ? 0 : g;
     const std::int32_t* offsets = blocks.offsets + static_cast<std::int64_t>(request.row) * (tokens.requests + 1);
     request.ptrs = blocks.block_ptrs + offsets[r];
@@ -183,8 +185,38 @@ __device__ __forceinline__ bool find_tile(
  * positive.
  */
 template <int page_size>
-__device__ __forceinline__ int first_attended_key(const request_blocks& request, int window, std::int64_t position) {
+__device__ __forceinline__ int
+first_attended_key(const request_block_list& request, int window, std::int64_t position) {
     return window > 0 ? first_key_from<page_size>(request, position - window + 1) : 0;
 }
 
 }  // namespace pulsarlm::ops::cuda::kernel
+
+namespace pulsarlm::ops::cuda {
+
+/*!
+ * @return The device form of tokens.
+ * @pre The tensors of tokens have the dtypes and the shapes that token_list documents.
+ */
+inline kernel::token_list make_token_list(const token_list& tokens) {
+    return kernel::token_list{
+        .offsets = tokens.request_offsets.data_ptr<std::int32_t>(),
+        .rope_positions = tokens.request_rope_positions.data_ptr<std::int64_t>(),
+        .requests = static_cast<int>(tokens.request_offsets.size(0) - 1),
+    };
+}
+
+/*!
+ * @return The device form of blocks.
+ * @pre The tensors of blocks have the dtypes and the shapes that block_list documents.
+ */
+inline kernel::block_list make_block_list(const block_list& blocks) {
+    return kernel::block_list{
+        .block_ptrs = blocks.sequence_block_ptrs.data_ptr<std::int64_t>(),
+        .rope_positions = blocks.sequence_rope_positions.data_ptr<std::int32_t>(),
+        .offsets = blocks.sequence_offsets.data_ptr<std::int32_t>(),
+        .rows = static_cast<int>(blocks.sequence_offsets.size(0)),
+    };
+}
+
+}  // namespace pulsarlm::ops::cuda

@@ -341,6 +341,17 @@ make_recurrent_batch(std::span<const std::int64_t> token_counts, std::int64_t hi
     return batch;
 }
 
+cuda_ops::recurrent_state_block_list recurrent_blocks(const recurrent_batch& batch) {
+    return cuda_ops::recurrent_state_block_list{
+        .request_offsets = batch.request_offsets,
+        .request_history_positions = batch.history_positions,
+        .sequence_block_ptrs = batch.block_ptrs,
+        .sequence_offsets = batch.sequence_offsets,
+        .page_size = page_size,
+        .draft_slots = draft_slots,
+    };
+}
+
 constexpr std::int64_t linear_channels = 2 * linear_key_heads * linear_key_dim + linear_value_heads * linear_value_dim;
 
 void time_gated_delta_rule(
@@ -363,6 +374,7 @@ void time_gated_delta_rule(
         {cuda_ops::gated_delta_rule_counters(static_cast<std::int64_t>(token_counts.size()), linear_value_heads)},
         on_gpu(at::kInt)
     );
+    const cuda_ops::recurrent_state_block_list blocks = recurrent_blocks(batch);
     time_op("gated_delta_rule", phase, name, [&] {
         cuda_ops::gated_delta_rule<pulsarlm::ops::activation::silu>(
             x,
@@ -370,12 +382,7 @@ void time_gated_delta_rule(
             b,
             dt_bias,
             neg_a,
-            batch.request_offsets,
-            batch.history_positions,
-            batch.block_ptrs,
-            batch.sequence_offsets,
-            page_size,
-            draft_slots,
+            blocks,
             0,
             linear_key_heads,
             z,
@@ -408,20 +415,8 @@ void bench_causal_conv() {
         );
         const at::Tensor x = at::randn({batch.tokens, linear_channels}, on_gpu(at::kBFloat16));
         const at::Tensor weight = at::randn({linear_channels, 1, conv_kernel}, on_gpu(at::kBFloat16));
-        time_op("causal_conv", s.phase, s.name, [&] {
-            cuda_ops::causal_conv(
-                x,
-                weight,
-                batch.request_offsets,
-                batch.history_positions,
-                batch.block_ptrs,
-                batch.sequence_offsets,
-                page_size,
-                draft_slots,
-                0,
-                1
-            );
-        });
+        const cuda_ops::recurrent_state_block_list blocks = recurrent_blocks(batch);
+        time_op("causal_conv", s.phase, s.name, [&] { cuda_ops::causal_conv(x, weight, blocks, 0, 1); });
     }
 }
 
@@ -492,6 +487,42 @@ attention_batch make_attention_batch(const request_shape& s, std::int64_t rows, 
 
 const double attention_scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
 
+const pulsarlm::ops::rope_parameters attention_rope{
+    .theta = rope_theta,
+    .partial_rotary_factor = partial_rotary_factor,
+    .llama3_scaling = std::nullopt,
+};
+
+const pulsarlm::ops::rope_parameters index_rope{
+    .theta = index_theta,
+    .partial_rotary_factor = index_partial_rotary_factor,
+    .llama3_scaling = std::nullopt,
+};
+
+cuda_ops::token_list attention_tokens(const attention_batch& batch) {
+    return cuda_ops::token_list{
+        .request_offsets = batch.request_offsets,
+        .request_rope_positions = batch.request_positions,
+    };
+}
+
+cuda_ops::block_list attention_blocks(const attention_batch& batch, const at::Tensor& sequence_offsets) {
+    return cuda_ops::block_list{
+        .sequence_block_ptrs = batch.block_ptrs,
+        .sequence_rope_positions = batch.block_positions,
+        .sequence_offsets = sequence_offsets,
+        .page_size = page_size,
+    };
+}
+
+cuda_ops::written_block_list written_blocks(const attention_batch& batch, const at::Tensor& first_token_blocks) {
+    return cuda_ops::written_block_list{
+        .request_block_offsets = first_token_blocks,
+        .sequence_block_ptrs = batch.block_ptrs,
+        .page_size = page_size,
+    };
+}
+
 void bench_gqa() {
     constexpr std::int64_t group = query_heads / kv_heads;
     for (const request_shape& s : request_shapes) {
@@ -500,33 +531,30 @@ void bench_gqa() {
         const at::Tensor mass_weights = at::ones({batch.tokens}, on_gpu(at::kFloat));
         const std::optional<at::Tensor> k_norm_weight = at::ones({head_dim}, on_gpu(at::kFloat));
         at::Tensor counters = at::zeros({cuda_ops::attention::gqa_counters(batch.blocks)}, on_gpu(at::kInt));
-        at::Tensor mass = at::zeros({batch.blocks * draft_slots * group + 5}, on_gpu(at::kFloat));
-        at::Tensor norm = at::zeros({batch.blocks * draft_slots + 5}, on_gpu(at::kFloat));
+        cuda_ops::mass_output mass{
+            .request_mass_weights = mass_weights,
+            .sequence_mass_offsets = batch.mass_offsets,
+            .draft_slots = draft_slots,
+            .mass_head_offset = 0,
+            .mass_column_stride = group,
+            .sequence_mass = at::zeros({batch.blocks * draft_slots * group + 5}, on_gpu(at::kFloat)),
+            .sequence_mass_norm = at::zeros({batch.blocks * draft_slots + 5}, on_gpu(at::kFloat)),
+        };
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets);
         time_op("gqa", s.phase, s.name, [&] {
             cuda_ops::attention::gqa(
                 q,
-                batch.request_offsets,
-                batch.request_positions,
-                mass_weights,
-                batch.block_ptrs,
-                batch.block_positions,
-                batch.sequence_offsets,
-                batch.mass_offsets,
-                page_size,
+                tokens,
+                blocks,
                 batch.key_offset,
                 batch.value_offset,
                 max_context_window,
-                rope_theta,
-                partial_rotary_factor,
-                std::nullopt,
+                attention_rope,
                 attention_scale,
                 k_norm_weight,
-                draft_slots,
-                0,
-                group,
-                counters,
                 mass,
-                norm
+                counters
             );
         });
     }
@@ -536,21 +564,17 @@ void bench_draft_gqa() {
     for (const request_shape& s : request_shapes) {
         const attention_batch batch = make_attention_batch(s, kv_heads, 1);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets);
         time_op("draft_gqa", s.phase, s.name, [&] {
             cuda_ops::attention::draft_gqa(
                 q,
-                batch.request_offsets,
-                batch.request_positions,
-                batch.block_ptrs,
-                batch.block_positions,
-                batch.sequence_offsets,
-                page_size,
+                tokens,
+                blocks,
                 batch.key_offset,
                 batch.value_offset,
                 max_context_window,
-                rope_theta,
-                partial_rotary_factor,
-                std::nullopt,
+                attention_rope,
                 attention_scale
             );
         });
@@ -561,23 +585,18 @@ void bench_swa() {
     for (const request_shape& s : request_shapes) {
         const attention_batch batch = make_attention_batch(s, 1, kv_heads);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
-        const at::Tensor sequence_offsets = batch.sequence_offsets.select(0, 0);
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.select(0, 0));
         time_op("swa", s.phase, s.name, [&] {
             cuda_ops::attention::swa(
                 q,
-                batch.request_offsets,
-                batch.request_positions,
-                batch.block_ptrs,
-                batch.block_positions,
-                sequence_offsets,
-                page_size,
+                tokens,
+                blocks,
                 kv_heads,
                 batch.key_offset,
                 batch.value_offset,
                 max_context_window,
-                rope_theta,
-                partial_rotary_factor,
-                std::nullopt,
+                attention_rope,
                 attention_scale,
                 swa_window
             );
@@ -590,18 +609,10 @@ void bench_write_kvs() {
         const attention_batch batch = make_attention_batch(s, kv_heads, 1);
         const at::Tensor keys = at::randn({batch.tokens, kv_heads, head_dim}, on_gpu(at::kBFloat16));
         const at::Tensor values = at::randn({batch.tokens, kv_heads, head_dim}, on_gpu(at::kBFloat16));
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks);
         time_op("write_kvs", s.phase, s.name, [&] {
-            cuda_ops::write_kvs(
-                keys,
-                values,
-                batch.request_offsets,
-                batch.request_positions,
-                batch.first_token_blocks,
-                batch.block_ptrs,
-                page_size,
-                batch.key_offset,
-                batch.value_offset
-            );
+            cuda_ops::write_kvs(keys, values, tokens, blocks, batch.key_offset, batch.value_offset);
         });
     }
 }
@@ -621,45 +632,38 @@ void bench_qsa() {
         const attention_batch batch = make_attention_batch(s, kv_heads + 1, 1);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
         const at::Tensor index_queries = at::randn({batch.tokens, index_heads, index_head_dim}, on_gpu(at::kBFloat16));
-        const at::Tensor mass_weights = at::ones({batch.tokens}, on_gpu(at::kFloat));
-        const at::Tensor sequence_offsets = batch.sequence_offsets.narrow(0, 0, kv_heads);
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.narrow(0, 0, kv_heads));
         const at::Tensor index_sequence_offsets = batch.sequence_offsets.select(0, kv_heads);
-        const at::Tensor mass_offsets = batch.mass_offsets.narrow(0, 0, kv_heads);
         at::Tensor counters = at::zeros({cuda_ops::attention::qsa_counters(batch.blocks)}, on_gpu(at::kInt));
-        at::Tensor mass = at::zeros({batch.blocks * draft_slots * group + 5}, on_gpu(at::kFloat));
-        at::Tensor norm = at::zeros({batch.blocks * draft_slots + 5}, on_gpu(at::kFloat));
+        cuda_ops::mass_output mass{
+            .request_mass_weights = at::ones({batch.tokens}, on_gpu(at::kFloat)),
+            .sequence_mass_offsets = batch.mass_offsets.narrow(0, 0, kv_heads),
+            .draft_slots = draft_slots,
+            .mass_head_offset = 0,
+            .mass_column_stride = group,
+            .sequence_mass = at::zeros({batch.blocks * draft_slots * group + 5}, on_gpu(at::kFloat)),
+            .sequence_mass_norm = at::zeros({batch.blocks * draft_slots + 5}, on_gpu(at::kFloat)),
+        };
         time_op("qsa", s.phase, s.name, [&] {
             cuda_ops::attention::qsa(
                 q,
                 index_queries,
-                batch.request_offsets,
-                batch.request_positions,
-                mass_weights,
-                batch.block_ptrs,
-                batch.block_positions,
-                sequence_offsets,
+                tokens,
+                blocks,
                 index_sequence_offsets,
-                mass_offsets,
-                page_size,
                 batch.key_offset,
                 batch.value_offset,
                 key_group_offset(batch),
                 key_group_ratio,
                 top_key_groups,
                 max_context_window,
-                rope_theta,
-                partial_rotary_factor,
-                std::nullopt,
+                attention_rope,
                 attention_scale,
-                index_theta,
-                index_partial_rotary_factor,
+                index_rope,
                 index_scale,
-                draft_slots,
-                0,
-                group,
-                counters,
                 mass,
-                norm
+                counters
             );
         });
     }
@@ -671,31 +675,25 @@ void bench_draft_qsa() {
         const attention_batch batch = make_attention_batch(s, kv_heads + 1, 1);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
         const at::Tensor index_queries = at::randn({batch.tokens, index_heads, index_head_dim}, on_gpu(at::kBFloat16));
-        const at::Tensor sequence_offsets = batch.sequence_offsets.narrow(0, 0, kv_heads);
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.narrow(0, 0, kv_heads));
         const at::Tensor index_sequence_offsets = batch.sequence_offsets.select(0, kv_heads);
         time_op("draft_qsa", s.phase, s.name, [&] {
             cuda_ops::attention::draft_qsa(
                 q,
                 index_queries,
-                batch.request_offsets,
-                batch.request_positions,
-                batch.block_ptrs,
-                batch.block_positions,
-                sequence_offsets,
+                tokens,
+                blocks,
                 index_sequence_offsets,
-                page_size,
                 batch.key_offset,
                 batch.value_offset,
                 key_group_offset(batch),
                 key_group_ratio,
                 top_key_groups,
                 max_context_window,
-                rope_theta,
-                partial_rotary_factor,
-                std::nullopt,
+                attention_rope,
                 attention_scale,
-                index_theta,
-                index_partial_rotary_factor,
+                index_rope,
                 index_scale
             );
         });
@@ -706,17 +704,9 @@ void bench_write_keys() {
     for (const request_shape& s : request_shapes) {
         const attention_batch batch = make_attention_batch(s, kv_heads, 1);
         const at::Tensor keys = at::randn({batch.tokens, kv_heads, head_dim}, on_gpu(at::kBFloat16));
-        time_op("write_keys", s.phase, s.name, [&] {
-            cuda_ops::write_keys(
-                keys,
-                batch.request_offsets,
-                batch.request_positions,
-                batch.first_token_blocks,
-                batch.block_ptrs,
-                page_size,
-                batch.key_offset
-            );
-        });
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks);
+        time_op("write_keys", s.phase, s.name, [&] { cuda_ops::write_keys(keys, tokens, blocks, batch.key_offset); });
     }
 }
 
@@ -724,17 +714,10 @@ void bench_write_index_keys() {
     for (const request_shape& s : request_shapes) {
         const attention_batch batch = make_attention_batch(s, 1, 1);
         const at::Tensor index_keys = at::randn({batch.tokens, index_head_dim}, on_gpu(at::kBFloat16));
-        const at::Tensor first_token_blocks = batch.first_token_blocks.select(0, 0);
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks.select(0, 0));
         time_op("write_index_keys", s.phase, s.name, [&] {
-            cuda_ops::write_index_keys(
-                index_keys,
-                batch.request_offsets,
-                batch.request_positions,
-                first_token_blocks,
-                batch.block_ptrs,
-                page_size,
-                batch.key_offset
-            );
+            cuda_ops::write_index_keys(index_keys, tokens, blocks, batch.key_offset);
         });
     }
 }
@@ -743,17 +726,10 @@ void bench_write_hidden_states() {
     for (const request_shape& s : request_shapes) {
         const attention_batch batch = make_attention_batch(s, 1, 1);
         const at::Tensor hidden_states = at::randn({batch.tokens, hidden}, on_gpu(at::kBFloat16));
-        const at::Tensor first_token_blocks = batch.first_token_blocks.select(0, 0);
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks.select(0, 0));
         time_op("write_hidden_states", s.phase, s.name, [&] {
-            cuda_ops::write_hidden_states(
-                hidden_states,
-                batch.request_offsets,
-                batch.request_positions,
-                first_token_blocks,
-                batch.block_ptrs,
-                page_size,
-                batch.key_offset
-            );
+            cuda_ops::write_hidden_states(hidden_states, tokens, blocks, batch.key_offset);
         });
     }
 }
@@ -762,14 +738,12 @@ void bench_write_key_groups() {
     for (const request_shape& s : request_shapes) {
         const attention_batch batch = make_attention_batch(s, 1, 1);
         const at::Tensor norm_weight = at::ones({index_head_dim}, on_gpu(at::kFloat));
-        const at::Tensor first_token_blocks = batch.first_token_blocks.select(0, 0);
+        const cuda_ops::token_list tokens = attention_tokens(batch);
+        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks.select(0, 0));
         time_op("write_key_groups", s.phase, s.name, [&] {
             cuda_ops::write_key_groups(
-                batch.request_offsets,
-                batch.request_positions,
-                first_token_blocks,
-                batch.block_ptrs,
-                page_size,
+                tokens,
+                blocks,
                 key_group_ratio,
                 batch.key_offset,
                 key_group_offset(batch),
