@@ -5,6 +5,7 @@
 #include "pulsarlm/models/weights.hpp"
 #include "pulsarlm/ops/cuda/attention/gqa.hpp"
 #include "pulsarlm/ops/cuda/block_writes.hpp"
+#include "pulsarlm/ops/cuda/causal_conv.hpp"
 #include "pulsarlm/ops/cuda/gated_deltanet.hpp"
 #include "pulsarlm/ops/cuda/gating.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
@@ -120,6 +121,16 @@ qwen3_5_model<config_type>::qwen3_5_model(
     const std::int64_t local_value_heads = local_share(config.linear_n_value_heads, size, "value heads");
     if (local_value_heads % local_key_heads != 0) {
         throw std::invalid_argument(std::format("{}: the value heads must be a multiple of the key heads", model_name));
+    }
+    if (config.linear_conv_kernel - 1 > ops::cuda::max_causal_conv_window) {
+        throw std::invalid_argument(
+            std::format(
+                "{}: the convolution window of {} inputs exceeds the largest supported window of {}",
+                model_name,
+                config.linear_conv_kernel - 1,
+                ops::cuda::max_causal_conv_window
+            )
+        );
     }
     const std::int64_t local_channels = 2 * local_key_heads * config.linear_key_head_dim +
         local_value_heads * config.linear_value_head_dim;

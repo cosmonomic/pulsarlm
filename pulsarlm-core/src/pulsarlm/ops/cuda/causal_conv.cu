@@ -16,7 +16,7 @@ namespace pulsarlm::ops::cuda {
 namespace kernel {
 
 constexpr int conv_threads = 256;
-constexpr int max_conv_window = 16;
+constexpr int max_conv_window = static_cast<int>(max_causal_conv_window);
 
 /*!
  * @brief The inputs of one launch of a convolution kernel. The input window of a request at window_offset in a block is
