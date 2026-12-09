@@ -77,7 +77,7 @@ TEST_CASE("swa attends the keys in the window of each input token, with every KV
     }
     at::manual_seed(9);
     for (std::int64_t window : {1, 5, 16, 17, 40}) {
-        for (at::ScalarType dtype : {at::kBFloat16, at::kHalf}) {
+        for (at::ScalarType dtype : {at::kBFloat16, at::kHalf, at::kFloat}) {
             CAPTURE(window, dtype);
             check_swa(window_case(dtype, window));
         }
@@ -96,6 +96,10 @@ TEST_CASE("swa with a page size of 32 and head dims of 256 and 512 matches the r
                 check_swa(generated_case(dtype, 32, head_dim, 2, 2, 1, 4, 5, mixed_requests(), 2, window));
             }
         }
+    }
+    for (std::int64_t window : {7, 40}) {
+        CAPTURE(window);
+        check_swa(generated_case(at::kFloat, 32, 256, 2, 2, 1, 4, 5, mixed_requests(), 2, window));
     }
 }
 

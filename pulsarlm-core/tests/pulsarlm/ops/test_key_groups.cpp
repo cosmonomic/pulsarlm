@@ -174,6 +174,7 @@ TEST_CASE("qsa attends the key groups with the highest scores, the lower positio
     at::manual_seed(10);
     check_qsa(qsa_case(at::kBFloat16, index_fill_type::integer_scores, 3));
     check_qsa(qsa_case(at::kHalf, index_fill_type::integer_scores, 3));
+    check_qsa(qsa_case(at::kFloat, index_fill_type::integer_scores, 3));
 }
 
 TEST_CASE("qsa selects the complete key groups with the lowest positions when every score is 0") {
@@ -207,6 +208,7 @@ TEST_CASE("qsa rotates the index queries to their positions and the key groups t
     at::manual_seed(13);
     check_qsa(aligned_qsa_case(at::kBFloat16));
     check_qsa(aligned_qsa_case(at::kHalf));
+    check_qsa(aligned_qsa_case(at::kFloat));
 }
 
 TEST_CASE("qsa scores for each KV head only the pages that its row keeps, and fills top_key_groups from them") {

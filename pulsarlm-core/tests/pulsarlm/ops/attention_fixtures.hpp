@@ -179,10 +179,11 @@ inline attention_case generated_case(
 
 /*!
  * @brief The tolerance of outputs and scores. The op may round the rotated queries and keys to the dtype, which moves a
- * score of magnitude about 1 by about 2^-8 in bfloat16 and 2^-11 in float16, and rounds the output to the dtype.
+ * score of magnitude about 1 by about 2^-8 in bfloat16, 2^-11 in float16 and 2^-24 in float32, and rounds the output to
+ * the dtype.
  */
 inline double tolerance(at::ScalarType dtype) {
-    return dtype == at::kBFloat16 ? 3e-2 : 4e-3;
+    return dtype == at::kBFloat16 ? 3e-2 : dtype == at::kHalf ? 4e-3 : 1e-4;
 }
 
 inline std::int64_t block_count(const std::vector<std::vector<std::vector<std::int64_t>>>& block_starts) {

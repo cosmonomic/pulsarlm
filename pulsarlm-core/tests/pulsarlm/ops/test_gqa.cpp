@@ -63,13 +63,16 @@ attention_case long_case(at::ScalarType dtype, std::int64_t page_size, std::int6
 
 }  // namespace
 
-TEST_CASE("gqa matches a dense reference for decode, verify, prefill and empty requests, in bfloat16 and float16") {
+TEST_CASE(
+    "gqa matches a dense reference for decode, verify, prefill and empty requests, in bfloat16, float16 and float32"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     at::manual_seed(1);
     check_gqa(mixed_case(at::kBFloat16));
     check_gqa(mixed_case(at::kHalf));
+    check_gqa(mixed_case(at::kFloat));
 }
 
 TEST_CASE("gqa leaves the mass and the norm of a request whose mass weights are all 0 untouched") {
@@ -98,10 +101,13 @@ TEST_CASE("gqa multiplies the keys by k_norm_weight and reads the keys as values
         SKIP("no CUDA device");
     }
     at::manual_seed(4);
-    attention_case c = mixed_case(at::kBFloat16);
-    c.k_norm = true;
-    c.shared_values = true;
-    check_gqa(c);
+    for (at::ScalarType dtype : {at::kBFloat16, at::kFloat}) {
+        CAPTURE(dtype);
+        attention_case c = mixed_case(dtype);
+        c.k_norm = true;
+        c.shared_values = true;
+        check_gqa(c);
+    }
 }
 
 TEST_CASE("gqa rotates a part of each head with llama3 scaling of the frequencies") {
@@ -109,9 +115,12 @@ TEST_CASE("gqa rotates a part of each head with llama3 scaling of the frequencie
         SKIP("no CUDA device");
     }
     at::manual_seed(5);
-    attention_case c = mixed_case(at::kHalf);
-    c.rope = rope_parameters{500000.0, 0.5, llama3_rope_scaling{8.0, 1.0, 4.0, 64.0}};
-    check_gqa(c);
+    for (at::ScalarType dtype : {at::kHalf, at::kFloat}) {
+        CAPTURE(dtype);
+        attention_case c = mixed_case(dtype);
+        c.rope = rope_parameters{500000.0, 0.5, llama3_rope_scaling{8.0, 1.0, 4.0, 64.0}};
+        check_gqa(c);
+    }
 }
 
 TEST_CASE("gqa with eight query heads per KV head and a head dim of 128 matches the reference") {
@@ -119,11 +128,14 @@ TEST_CASE("gqa with eight query heads per KV head and a head dim of 128 matches 
         SKIP("no CUDA device");
     }
     at::manual_seed(6);
-    attention_case c = mixed_case(at::kBFloat16);
-    c.head_dim = 128;
-    c.group = 8;
-    c.mass_column_stride = 8;
-    check_gqa(c);
+    for (at::ScalarType dtype : {at::kBFloat16, at::kFloat}) {
+        CAPTURE(dtype);
+        attention_case c = mixed_case(dtype);
+        c.head_dim = 128;
+        c.group = 8;
+        c.mass_column_stride = 8;
+        check_gqa(c);
+    }
 }
 
 TEST_CASE("gqa with a page size of 32 and head dims of 256 and 512 matches the reference") {
@@ -137,6 +149,7 @@ TEST_CASE("gqa with a page size of 32 and head dims of 256 and 512 matches the r
             check_gqa(generated_case(dtype, 32, head_dim, 2, 2, 2, 4, 5, mixed_requests(), 2, 0));
         }
     }
+    check_gqa(generated_case(at::kFloat, 32, 256, 2, 2, 2, 4, 5, mixed_requests(), 2, 0));
 }
 
 TEST_CASE("gqa with sixteen query heads per KV head matches the reference") {
@@ -194,6 +207,8 @@ TEST_CASE("gqa matches the reference over thousands of keys, with key tiles smal
     at::manual_seed(20);
     check_gqa(long_case(at::kBFloat16, 16, 128));
     check_gqa(long_case(at::kBFloat16, 32, 512));
+    check_gqa(long_case(at::kFloat, 16, 128));
+    check_gqa(long_case(at::kFloat, 32, 256));
 }
 
 TEST_CASE("gqa returns bitwise equal outputs, mass and norms in two runs on the same batch") {
@@ -223,29 +238,32 @@ TEST_CASE("draft_gqa returns the output of gqa") {
         SKIP("no CUDA device");
     }
     at::manual_seed(8);
-    const attention_case c = mixed_case(at::kBFloat16);
-    const attention_batch b(c);
-    const auto [expected_output, expected] = reference_attention(b, scale_of(c), causal_masks(c));
-    const measured_attention measured = run_gqa(b, expected);
-    const at::Tensor output = cuda::attention::draft_gqa(
-        b.q,
-        b.request_offsets,
-        b.rope_positions(),
-        b.sequence.block_ptrs,
-        b.sequence.rope_positions,
-        b.offset_rows(),
-        c.page_size,
-        b.key_offset(),
-        b.value_offset(),
-        context_window_of(b),
-        c.rope.theta,
-        c.rope.partial_rotary_factor,
-        c.rope.llama3_scaling,
-        scale_of(c)
-    );
-    require_real_rows_close(b, output, expected_output);
-    const std::int64_t real_tokens = b.host_request_offsets.back();
-    REQUIRE(at::equal(output.slice(0, 0, real_tokens), measured.output.slice(0, 0, real_tokens)));
+    for (at::ScalarType dtype : {at::kBFloat16, at::kFloat}) {
+        CAPTURE(dtype);
+        const attention_case c = mixed_case(dtype);
+        const attention_batch b(c);
+        const auto [expected_output, expected] = reference_attention(b, scale_of(c), causal_masks(c));
+        const measured_attention measured = run_gqa(b, expected);
+        const at::Tensor output = cuda::attention::draft_gqa(
+            b.q,
+            b.request_offsets,
+            b.rope_positions(),
+            b.sequence.block_ptrs,
+            b.sequence.rope_positions,
+            b.offset_rows(),
+            c.page_size,
+            b.key_offset(),
+            b.value_offset(),
+            context_window_of(b),
+            c.rope.theta,
+            c.rope.partial_rotary_factor,
+            c.rope.llama3_scaling,
+            scale_of(c)
+        );
+        require_real_rows_close(b, output, expected_output);
+        const std::int64_t real_tokens = b.host_request_offsets.back();
+        REQUIRE(at::equal(output.slice(0, 0, real_tokens), measured.output.slice(0, 0, real_tokens)));
+    }
 }
 
 }  // namespace pulsarlm::ops::testing
