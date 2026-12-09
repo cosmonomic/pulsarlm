@@ -62,13 +62,13 @@ sampling_inputs greedy_inputs() {
  * before it, and the second over the first draft token with the draft model's hidden state.
  */
 std::vector<std::vector<step_drafts>> run(std::int64_t size, const std::vector<draft_step>& steps) {
-    const models::qwen3_5_config config = make_config(full_model, std::nullopt);
+    const any_model_config config = make_config(full_model, std::nullopt);
     const weight_map weights = model_weights(make_weights(full_model), at::kHalf, std::nullopt).first;
     model_schedule schedule = make_schedule();
     schedule.draft_slots = slots;
     std::vector<weight_map> sliced;
     for (std::int64_t rank = 0; rank < size; rank++) {
-        sliced.push_back(rank_weights(weights, rank, size, std::nullopt));
+        sliced.push_back(rank_weights(weights, rank, size, std::nullopt, false));
     }
     std::vector<communicator> communicators = make_communicators(size);
     std::vector<std::vector<step_drafts>> results(static_cast<std::size_t>(size));

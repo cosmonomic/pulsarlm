@@ -338,17 +338,44 @@ def test_expert_parallel_is_rejected_for_a_model_without_split_experts(
         )
 
 
-def test_an_architecture_without_a_split_is_rejected(tmp_path: Path):
-    paths = write_files(tmp_path, {"model.norm.weight": torch.ones(4)})
-    with pytest.raises(PulsarLMModelLoadingError, match="do not split"):
-        list(
-            sharding.rank_weights(
-                [SafetensorsFile.of_file(p) for p in paths],
-                model_config("qwen3_5_moe"),
-                0,
-                2,
-            )
-        )
+def test_qwen3_5_moe_splits_its_experts_and_shared_expert_and_keeps_its_router(
+    tmp_path: Path,
+):
+    cfg = model_config("qwen3_5_moe")
+    generator = torch.Generator().manual_seed(5)
+    p = PREFIX + "layers.0.mlp."
+    weights = {
+        p + "gate.weight": torch.randn(4, 64, generator=generator),
+        p + "experts.gate_up_proj": torch.randn(4, 2 * 8, 64, generator=generator),
+        p + "experts.down_proj": torch.randn(4, 64, 8, generator=generator),
+        p + "shared_expert.gate_proj.weight": torch.randn(16, 64, generator=generator),
+        p + "shared_expert.down_proj.weight": torch.randn(64, 16, generator=generator),
+        p + "shared_expert_gate.weight": torch.randn(1, 64, generator=generator),
+    }
+    files = [SafetensorsFile.of_file(path) for path in write_files(tmp_path, weights)]
+    parts = [dict(sharding.rank_weights(files, cfg, rank, 2)) for rank in range(2)]
+    gate_up = weights[p + "experts.gate_up_proj"]
+    held = [part[p + "experts.gate_up_proj"] for part in parts]
+    assert torch.equal(torch.cat([h[:, :4] for h in held], 1), gate_up[:, :8])
+    assert torch.equal(torch.cat([h[:, 4:] for h in held], 1), gate_up[:, 8:])
+    assert torch.equal(
+        torch.cat([part[p + "shared_expert.gate_proj.weight"] for part in parts]),
+        weights[p + "shared_expert.gate_proj.weight"],
+    )
+    assert torch.equal(
+        torch.cat([part[p + "shared_expert.down_proj.weight"] for part in parts], 1),
+        weights[p + "shared_expert.down_proj.weight"],
+    )
+    for name in ("gate.weight", "shared_expert_gate.weight"):
+        assert all(torch.equal(part[p + name], weights[p + name]) for part in parts)
+    expert_parallel = [
+        dict(sharding.rank_weights(files, cfg, rank, 2, expert_parallel=True))
+        for rank in range(2)
+    ]
+    assert torch.equal(
+        expert_parallel[1][p + "experts.down_proj"],
+        weights[p + "experts.down_proj"][2:],
+    )
 
 
 QWEN2 = {

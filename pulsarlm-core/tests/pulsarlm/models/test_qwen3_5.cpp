@@ -111,13 +111,39 @@ gated_attention(const weight_map& w, const std::string& prefix, const at::Tensor
     return {at::linear(o * at::sigmoid(gate), w.at(prefix + "self_attn.o_proj.weight")), k, v, scores};
 }
 
-at::Tensor swiglu(const weight_map& w, const std::string& prefix, const at::Tensor& x) {
-    return swiglu_mlp(
+/*!
+ * @brief The MLP of the layer named with prefix: a SwiGLU MLP, or for a model with experts, the top_k routed experts of
+ * each token by the softmax of the router, weighted by their probabilities divided by their sum, plus the shared expert
+ * weighted by sigmoid(shared_expert_gate(x)).
+ */
+at::Tensor mlp(const test_model& model, const weight_map& w, const std::string& prefix, const at::Tensor& x) {
+    if (model.experts == 0) {
+        return swiglu_mlp(
+            x,
+            w.at(prefix + "mlp.gate_proj.weight"),
+            w.at(prefix + "mlp.up_proj.weight"),
+            w.at(prefix + "mlp.down_proj.weight")
+        );
+    }
+    const at::Tensor probabilities = at::softmax(at::linear(x, w.at(prefix + "mlp.gate.weight")), -1);
+    auto [top_weights, top_experts] = at::topk(probabilities, model.top_k, -1);
+    top_weights = top_weights / top_weights.sum(-1, true);
+    const at::Tensor gate_up = w.at(prefix + "mlp.experts.gate_up_proj");
+    const at::Tensor down = w.at(prefix + "mlp.experts.down_proj");
+    at::Tensor routed = at::zeros_like(x);
+    for (std::int64_t expert = 0; expert < model.experts; expert++) {
+        const at::Tensor chosen = top_experts.eq(expert);
+        const at::Tensor expert_weight = (top_weights * chosen).sum(-1, true);
+        const std::vector<at::Tensor> halves = at::linear(x, gate_up[expert]).chunk(2, -1);
+        routed = routed + expert_weight * at::linear(at::silu(halves[0]) * halves[1], down[expert]);
+    }
+    const at::Tensor shared = swiglu_mlp(
         x,
-        w.at(prefix + "mlp.gate_proj.weight"),
-        w.at(prefix + "mlp.up_proj.weight"),
-        w.at(prefix + "mlp.down_proj.weight")
+        w.at(prefix + "mlp.shared_expert.gate_proj.weight"),
+        w.at(prefix + "mlp.shared_expert.up_proj.weight"),
+        w.at(prefix + "mlp.shared_expert.down_proj.weight")
     );
+    return routed + at::sigmoid(at::linear(x, w.at(prefix + "mlp.shared_expert_gate.weight"))) * shared;
 }
 
 /*!
@@ -202,7 +228,7 @@ qwen3_5_output reference_qwen3_5(
         } else {
             x = x + delta_net(w, prefix, h, output.states[layer], output.conv_inputs[layer]);
         }
-        x = x + swiglu(w, prefix, zero_centered_norm(x, w.at(prefix + "post_attention_layernorm.weight")));
+        x = x + mlp(model, w, prefix, zero_centered_norm(x, w.at(prefix + "post_attention_layernorm.weight")));
     }
     output.hidden = zero_centered_norm(x, w.at(text_prefix + "norm.weight"));
     output.logits = at::linear(output.hidden, w.at("lm_head.weight"));
@@ -233,7 +259,7 @@ qwen3_5_output reference_qwen3_5(
     output.draft_keys = attention.keys;
     output.draft_values = attention.values;
     y = y + attention.output;
-    y = y + swiglu(w, mtp_prefix, zero_centered_norm(y, w.at(mtp_prefix + "post_attention_layernorm.weight")));
+    y = y + mlp(model, w, mtp_prefix, zero_centered_norm(y, w.at(mtp_prefix + "post_attention_layernorm.weight")));
     output.draft_hidden = zero_centered_norm(y, w.at("mtp.norm.weight"));
     output.draft_logits = at::linear(output.draft_hidden, w.at("lm_head.weight"));
     return output;
@@ -554,9 +580,10 @@ void check_against_reference(
     at::ScalarType dtype,
     double tolerance,
     std::int64_t size,
-    const std::optional<fp8_block>& block
+    const std::optional<fp8_block>& block,
+    bool expert_parallel
 ) {
-    const qwen3_5_config config = make_config(model, block);
+    const any_model_config config = make_config(model, block);
     const auto [weights, reference_weights] = model_weights(make_weights(model), dtype, block);
     const model_schedule schedule = make_schedule();
     std::vector<qwen3_5_output> reference;
@@ -565,7 +592,7 @@ void check_against_reference(
     }
     std::vector<weight_map> sliced;
     for (std::int64_t rank = 0; rank < size; rank++) {
-        sliced.push_back(rank_weights(weights, rank, size, block));
+        sliced.push_back(rank_weights(weights, rank, size, block, expert_parallel));
     }
     c10::cuda::device_synchronize();
     const std::vector<rank_result> results = run_schedule(config, sliced, schedule);
@@ -619,7 +646,7 @@ TEST_CASE("qwen3_5 with its MTP layer on 1, 2 and 4 ranks matches a reference in
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
-    check_against_reference(full_model, at::kFloat, 1e-4, size, std::nullopt);
+    check_against_reference(full_model, at::kFloat, 1e-4, size, std::nullopt, false);
 }
 
 // The recurrent layers carry the rounding of their inputs to fp16 through the state over every token, so the model
@@ -630,7 +657,7 @@ TEST_CASE("qwen3_5 with its MTP layer on 1, 2 and 4 ranks matches a reference in
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
-    check_against_reference(full_model, at::kHalf, 1e-2, size, std::nullopt);
+    check_against_reference(full_model, at::kHalf, 1e-2, size, std::nullopt, false);
 }
 
 TEST_CASE(
@@ -642,7 +669,43 @@ TEST_CASE(
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
-    check_against_reference(full_model, at::kHalf, 1e-2, size, fp8_block{.n = 32, .k = 32});
+    check_against_reference(full_model, at::kHalf, 1e-2, size, fp8_block{.n = 32, .k = 32}, false);
+}
+
+TEST_CASE("qwen3_5_moe with its MTP layer on 1, 2 and 4 ranks matches a reference in fp32", "[models][cuda]") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::int64_t size = GENERATE(1, 2, 4);
+    CAPTURE(size);
+    check_against_reference(full_moe_model, at::kFloat, 1e-4, size, std::nullopt, false);
+}
+
+TEST_CASE(
+    "qwen3_5_moe with experts held whole by expert on 2 and 4 ranks matches a reference in fp32",
+    "[models][cuda]"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::int64_t size = GENERATE(2, 4);
+    CAPTURE(size);
+    check_against_reference(full_moe_model, at::kFloat, 1e-4, size, std::nullopt, true);
+}
+
+// The rounding of the router logits to fp16 changes the top experts of some tokens, so in fp16 every token takes every
+// expert. Some tokens of this model meet a Gated DeltaNet head whose output nearly cancels, about 400 times smaller
+// than a typical head's, which the gated RMSNorm scales back up, so the fp16 rounding of the layer's input reaches the
+// hidden state at up to about 0.02.
+TEST_CASE("qwen3_5_moe with its MTP layer on 1, 2 and 4 ranks matches a reference in fp16", "[models][cuda]") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::int64_t size = GENERATE(1, 2, 4);
+    CAPTURE(size);
+    test_model model = full_moe_model;
+    model.top_k = model.experts;
+    check_against_reference(model, at::kHalf, 3e-2, size, std::nullopt, false);
 }
 
 }  // namespace pulsarlm::models::testing
