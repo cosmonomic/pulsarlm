@@ -1,8 +1,8 @@
 """Each GPU's part of a checkpoint's weights under tensor parallelism, as vLLM
-v0.31.0 splits Qwen3.5 and Qwen4-Exp: GPU rank of size holds the rank-th of
-size equal parts of each split dimension, and every other weight whole. Under
-expert parallelism, a GPU holds the rank-th of size equal parts of the routed
-experts, each whole."""
+v0.31.0 splits dense models, Gemma 4, Qwen3.5 and Qwen4-Exp: GPU rank of size
+holds the rank-th of size equal parts of each split dimension, and every other
+weight whole. Under expert parallelism, a GPU holds the rank-th of size equal
+parts of the routed experts, each whole."""
 
 import re
 from collections.abc import Iterator
@@ -10,11 +10,23 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from pulsarlm.checkpoint import PulsarLMModelConfig, PulsarLMModelLoadingError
+from pulsarlm.checkpoint import (
+    DENSE,
+    GEMMA4,
+    SLIDING,
+    PulsarLMModelConfig,
+    PulsarLMModelLoadingError,
+    gemma4_global_head_dim,
+    gemma4_global_kv_heads,
+    gemma4_layer_types,
+)
 from pulsarlm.safetensors_file import SafetensorsFile
 
-_SPLIT_ARCHITECTURES = ("qwen3_5", "qwen3_5_text", "qwen4_exp")
-_EXPERT_PARALLEL_ARCHITECTURES = ("qwen4_exp",)
+# Architectures whose query projection holds a query and a gate row block per head.
+_GATED_QUERY_ARCHITECTURES = ("qwen3_5", "qwen3_5_text", "qwen4_exp")
+_SPLIT_ARCHITECTURES = DENSE + GEMMA4 + _GATED_QUERY_ARCHITECTURES
+_EXPERT_PARALLEL_ARCHITECTURES = GEMMA4 + ("qwen4_exp",)
+_GEMMA4_LAYER = re.compile(r"model\.language_model\.layers\.(\d+)\.")
 _NGRAM_SHARD = re.compile(r"(.*ngram_embedding\.)shard_(\d+)\.weight")
 _SCALE_SUFFIX = "_scale_inv"
 _VOCAB_MULTIPLE = 64
@@ -57,9 +69,7 @@ class _Split:
         start, stop = self.part(count, what)
         return first + start * head_size, first + stop * head_size
 
-    def kv_heads(self) -> tuple[int, int]:
-        text = self.config.text
-        n_kv_heads, head_dim = text["num_key_value_heads"], text["head_dim"]
+    def kv_heads(self, n_kv_heads: int, head_dim: int) -> tuple[int, int]:
         if self.size <= n_kv_heads:
             return self.heads(n_kv_heads, head_dim, "KV heads")
         if self.size % n_kv_heads:
@@ -77,6 +87,68 @@ class _Split:
 
     def cut(self, name: str, shape: list[int]) -> _Ranges | _VocabRows | None:
         """None for a weight every GPU holds whole."""
+        if (
+            name.endswith(("embed_tokens.weight", "embed_tokens_per_layer.weight"))
+            or name == "lm_head.weight"
+        ):
+            return self.vocab_rows(shape[0])
+        architecture = self.config.architecture
+        if architecture in DENSE:
+            attention = self.dense_attention_cut(name)
+        elif architecture in GEMMA4:
+            attention = self.gemma4_attention_cut(name)
+        else:
+            attention = self.gated_query_attention_cut(name)
+        if attention is not None:
+            return attention
+        return self.mlp_cut(name, shape)
+
+    def attention_cut(
+        self, name: str, n_heads: int, n_kv_heads: int, head_dim: int
+    ) -> _Ranges | None:
+        """The cut of a projection of an attention layer whose query, key and value
+        projections hold head_dim rows per head, or None for another weight."""
+        if name.endswith(("self_attn.q_proj.weight", "self_attn.q_proj.bias")):
+            return _Ranges(0, (self.heads(n_heads, head_dim, "query heads"),))
+        if name.endswith(
+            (
+                "self_attn.k_proj.weight",
+                "self_attn.k_proj.bias",
+                "self_attn.v_proj.weight",
+                "self_attn.v_proj.bias",
+            )
+        ):
+            return _Ranges(0, (self.kv_heads(n_kv_heads, head_dim),))
+        if name.endswith("self_attn.o_proj.weight"):
+            return _Ranges(1, (self.heads(n_heads, head_dim, "query heads"),))
+        return None
+
+    def dense_attention_cut(self, name: str) -> _Ranges | None:
+        text = self.config.text
+        n_heads = text["num_attention_heads"]
+        head_dim = text.get("head_dim") or text["hidden_size"] // n_heads
+        return self.attention_cut(name, n_heads, text["num_key_value_heads"], head_dim)
+
+    def gemma4_attention_cut(self, name: str) -> _Ranges | None:
+        """The cut of an attention projection of a Gemma 4 layer, whose head size
+        and KV heads depend on whether the layer is a sliding window layer."""
+        layer = _GEMMA4_LAYER.match(name)
+        if layer is None:
+            return None
+        text = self.config.text
+        if gemma4_layer_types(text)[int(layer[1])] == SLIDING:
+            n_kv_heads, head_dim = text["num_key_value_heads"], text["head_dim"]
+        else:
+            n_kv_heads = gemma4_global_kv_heads(text)
+            head_dim = gemma4_global_head_dim(text)
+        return self.attention_cut(
+            name, text["num_attention_heads"], n_kv_heads, head_dim
+        )
+
+    def gated_query_attention_cut(self, name: str) -> _Ranges | None:
+        """The cut of an attention projection of Qwen3.5 or Qwen4-Exp, whose query
+        projection holds a query and a gate row block per head, and whose linear
+        attention layers split by key heads and value heads."""
         text = self.config.text
         n_heads, head_dim = text["num_attention_heads"], text["head_dim"]
         key_heads, key_head_dim = (
@@ -88,12 +160,10 @@ class _Split:
             text["linear_value_head_dim"],
         )
         key_dim = key_heads * key_head_dim
-        if name.endswith("embed_tokens.weight") or name == "lm_head.weight":
-            return self.vocab_rows(shape[0])
         if name.endswith("self_attn.q_proj.weight"):
             return _Ranges(0, (self.heads(n_heads, 2 * head_dim, "query heads"),))
         if name.endswith(("self_attn.k_proj.weight", "self_attn.v_proj.weight")):
-            return _Ranges(0, (self.kv_heads(),))
+            return _Ranges(0, (self.kv_heads(text["num_key_value_heads"], head_dim),))
         if name.endswith("self_attn.o_proj.weight"):
             return _Ranges(1, (self.heads(n_heads, head_dim, "query heads"),))
         if name.endswith(
@@ -122,6 +192,12 @@ class _Split:
             return _Ranges(0, (self.part(value_heads, "value heads"),))
         if name.endswith("linear_attn.out_proj.weight"):
             return _Ranges(1, (self.heads(value_heads, value_head_dim, "value heads"),))
+        return None
+
+    def mlp_cut(self, name: str, shape: list[int]) -> _Ranges | None:
+        """The cut of an MLP or expert weight, or None for a weight every GPU holds
+        whole. Expert weights lie under mlp.experts in Qwen4-Exp and under experts in
+        Gemma 4."""
         if name.endswith(
             (
                 "mlp.gate_proj.weight",
@@ -136,10 +212,10 @@ class _Split:
         ):
             return _Ranges(1, (self.part(shape[1], "intermediate columns"),))
         if self.expert_parallel and name.endswith(
-            ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
+            ("experts.gate_up_proj", "experts.down_proj")
         ):
             return _Ranges(0, (self.part(shape[0], "experts"),))
-        if name.endswith("mlp.experts.gate_up_proj"):
+        if name.endswith("experts.gate_up_proj"):
             intermediate = shape[1] // 2
             return _Ranges(
                 1,
@@ -150,7 +226,7 @@ class _Split:
                     ),
                 ),
             )
-        if name.endswith("mlp.experts.down_proj"):
+        if name.endswith("experts.down_proj"):
             return _Ranges(2, (self.part(shape[2], "expert intermediate columns"),))
         return None
 
@@ -238,9 +314,7 @@ def rank_weights(
         raise PulsarLMModelLoadingError(
             f"{config.architecture} models do not split their experts across GPUs"
         )
-    split = _Split(
-        config=config, rank=rank, size=size, expert_parallel=expert_parallel
-    )
+    split = _Split(config=config, rank=rank, size=size, expert_parallel=expert_parallel)
     index = {}
     for f in files:
         for name in f.keys():

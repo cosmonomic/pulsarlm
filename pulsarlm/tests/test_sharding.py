@@ -339,16 +339,211 @@ def test_expert_parallel_is_rejected_for_a_model_without_split_experts(
 
 
 def test_an_architecture_without_a_split_is_rejected(tmp_path: Path):
-    cfg = PulsarLMModelConfig.from_dict(
-        {"model_type": "qwen3", "eos_token_id": 0} | QWEN3_5_TEXT | SYNTAXES
-    )
     paths = write_files(tmp_path, {"model.norm.weight": torch.ones(4)})
     with pytest.raises(PulsarLMModelLoadingError, match="do not split"):
         list(
             sharding.rank_weights(
-                [SafetensorsFile.of_file(p) for p in paths], cfg, 0, 2
+                [SafetensorsFile.of_file(p) for p in paths],
+                model_config("qwen3_5_moe"),
+                0,
+                2,
             )
         )
+
+
+QWEN2 = {
+    "vocab_size": 300,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "rms_norm_eps": 1e-6,
+}
+
+
+def qwen2_weights() -> dict[str, Tensor]:
+    """A one-layer Qwen2 with biases on q_proj, k_proj and v_proj and a head_dim of
+    hidden_size / num_attention_heads = 16."""
+    generator = torch.Generator().manual_seed(3)
+
+    def randn(*shape: int) -> Tensor:
+        return torch.randn(*shape, generator=generator)
+
+    p = "model.layers.0."
+    return {
+        "model.embed_tokens.weight": randn(300, 64),
+        "lm_head.weight": randn(300, 64),
+        "model.norm.weight": randn(64),
+        p + "input_layernorm.weight": randn(64),
+        p + "self_attn.q_proj.weight": randn(64, 64),
+        p + "self_attn.q_proj.bias": randn(64),
+        p + "self_attn.k_proj.weight": randn(32, 64),
+        p + "self_attn.k_proj.bias": randn(32),
+        p + "self_attn.v_proj.weight": randn(32, 64),
+        p + "self_attn.v_proj.bias": randn(32),
+        p + "self_attn.o_proj.weight": randn(64, 64),
+        p + "mlp.gate_proj.weight": randn(128, 64),
+        p + "mlp.up_proj.weight": randn(128, 64),
+        p + "mlp.down_proj.weight": randn(64, 128),
+    }
+
+
+@pytest.mark.parametrize("size", [2, 4])
+def test_a_dense_model_splits_its_heads_biases_and_intermediate_rows(
+    tmp_path: Path, size: int
+):
+    cfg = PulsarLMModelConfig.from_dict(
+        {"model_type": "qwen2", "eos_token_id": 0} | QWEN2 | SYNTAXES
+    )
+    weights = qwen2_weights()
+    parts = rank_parts(write_files(tmp_path, weights), cfg, size)
+    p = "model.layers.0."
+    for name in ("q_proj.weight", "q_proj.bias"):
+        held = [part[p + "self_attn." + name] for part in parts]
+        assert torch.equal(torch.cat(held), weights[p + "self_attn." + name]), name
+    for name in ("k_proj.weight", "k_proj.bias", "v_proj.weight", "v_proj.bias"):
+        full = weights[p + "self_attn." + name]
+        for rank, part in enumerate(parts):
+            head = rank * 2 // size
+            first = head * 16 if size > 2 else rank * 16
+            assert torch.equal(part[p + "self_attn." + name], full[first : first + 16])
+    assert torch.equal(
+        torch.cat([part[p + "self_attn.o_proj.weight"] for part in parts], 1),
+        weights[p + "self_attn.o_proj.weight"],
+    )
+    assert torch.equal(
+        torch.cat([part[p + "mlp.gate_proj.weight"] for part in parts]),
+        weights[p + "mlp.gate_proj.weight"],
+    )
+    assert torch.equal(
+        torch.cat([part[p + "mlp.down_proj.weight"] for part in parts], 1),
+        weights[p + "mlp.down_proj.weight"],
+    )
+    for name in ("model.embed_tokens.weight", "lm_head.weight"):
+        joined = torch.cat([part[name] for part in parts])
+        assert torch.equal(joined[:300], weights[name])
+        assert not joined[300:].any()
+    assert all(
+        torch.equal(part["model.norm.weight"], weights["model.norm.weight"])
+        for part in parts
+    )
+
+
+GEMMA4_TEXT = {
+    "vocab_size": 300,
+    "hidden_size": 64,
+    "num_hidden_layers": 2,
+    "layer_types": ["sliding_attention", "full_attention"],
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "num_global_key_value_heads": 1,
+    "attention_k_eq_v": True,
+    "head_dim": 16,
+    "global_head_dim": 32,
+}
+
+
+def gemma4_weights() -> dict[str, Tensor]:
+    """A sliding window layer with head_dim 16 and 2 KV heads, a values-only full
+    attention layer with global_head_dim 32 and 1 KV head, per-layer inputs and
+    routed experts."""
+    generator = torch.Generator().manual_seed(4)
+
+    def randn(*shape: int) -> Tensor:
+        return torch.randn(*shape, generator=generator)
+
+    weights = {
+        PREFIX + "embed_tokens.weight": randn(300, 64),
+        PREFIX + "embed_tokens_per_layer.weight": randn(300, 2 * 8),
+        PREFIX + "per_layer_model_projection.weight": randn(2 * 8, 64),
+    }
+    for layer, head_dim, kv_heads in ((0, 16, 2), (1, 32, 1)):
+        p = f"{PREFIX}layers.{layer}."
+        weights |= {
+            p + "self_attn.q_proj.weight": randn(4 * head_dim, 64),
+            p + "self_attn.k_proj.weight": randn(kv_heads * head_dim, 64),
+            p + "self_attn.o_proj.weight": randn(64, 4 * head_dim),
+            p + "self_attn.q_norm.weight": randn(head_dim),
+            p + "experts.gate_up_proj": randn(4, 2 * 8, 64),
+            p + "experts.down_proj": randn(4, 64, 8),
+            p + "router.proj.weight": randn(4, 64),
+            p + "per_layer_input_gate.weight": randn(8, 64),
+        }
+    weights[PREFIX + "layers.0.self_attn.v_proj.weight"] = randn(2 * 16, 64)
+    return weights
+
+
+def gemma4_config(**text) -> PulsarLMModelConfig:
+    return PulsarLMModelConfig.from_dict(
+        {
+            "model_type": "gemma4",
+            "eos_token_id": 0,
+            "text_config": GEMMA4_TEXT | text,
+        }
+        | SYNTAXES
+    )
+
+
+def test_gemma4_splits_each_layer_by_the_heads_of_its_kind(tmp_path: Path):
+    weights = gemma4_weights()
+    parts = rank_parts(write_files(tmp_path, weights), gemma4_config(), 2)
+    sliding, full = PREFIX + "layers.0.self_attn.", PREFIX + "layers.1.self_attn."
+    for prefix, head_dim in ((sliding, 16), (full, 32)):
+        assert torch.equal(
+            torch.cat([part[prefix + "q_proj.weight"] for part in parts]),
+            weights[prefix + "q_proj.weight"],
+        )
+        assert torch.equal(
+            torch.cat([part[prefix + "o_proj.weight"] for part in parts], 1),
+            weights[prefix + "o_proj.weight"],
+        )
+        assert all(
+            part[prefix + "q_proj.weight"].shape[0] == 2 * head_dim for part in parts
+        )
+    for name in ("k_proj.weight", "v_proj.weight"):
+        assert torch.equal(
+            torch.cat([part[sliding + name] for part in parts]), weights[sliding + name]
+        )
+    assert all(
+        torch.equal(part[full + "k_proj.weight"], weights[full + "k_proj.weight"])
+        for part in parts
+    )
+    for name in ("embed_tokens.weight", "embed_tokens_per_layer.weight"):
+        joined = torch.cat([part[PREFIX + name] for part in parts])
+        assert torch.equal(joined[:300], weights[PREFIX + name])
+        assert not joined[300:].any()
+    for name in (
+        "per_layer_model_projection.weight",
+        "layers.0.router.proj.weight",
+        "layers.0.per_layer_input_gate.weight",
+        "layers.0.self_attn.q_norm.weight",
+    ):
+        assert all(
+            torch.equal(part[PREFIX + name], weights[PREFIX + name]) for part in parts
+        )
+    gate_up = weights[PREFIX + "layers.0.experts.gate_up_proj"]
+    held = [part[PREFIX + "layers.0.experts.gate_up_proj"] for part in parts]
+    assert torch.equal(torch.cat([h[:, :4] for h in held], 1), gate_up[:, :8])
+    assert torch.equal(torch.cat([h[:, 4:] for h in held], 1), gate_up[:, 8:])
+    assert torch.equal(
+        torch.cat([part[PREFIX + "layers.0.experts.down_proj"] for part in parts], 2),
+        weights[PREFIX + "layers.0.experts.down_proj"],
+    )
+
+
+def test_expert_parallel_gemma4_holds_whole_experts_on_each_rank(tmp_path: Path):
+    weights = gemma4_weights()
+    files = [SafetensorsFile.of_file(path) for path in write_files(tmp_path, weights)]
+    parts = [
+        dict(
+            sharding.rank_weights(files, gemma4_config(), rank, 2, expert_parallel=True)
+        )
+        for rank in range(2)
+    ]
+    for name in ("experts.gate_up_proj", "experts.down_proj"):
+        full = weights[PREFIX + "layers.1." + name]
+        assert torch.equal(parts[1][PREFIX + "layers.1." + name], full[2:])
 
 
 def write_archive(path: Path, cfg_raw: dict, weights: dict[str, Tensor]) -> list[Path]:

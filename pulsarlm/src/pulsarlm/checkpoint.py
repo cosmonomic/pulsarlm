@@ -41,6 +41,31 @@ MULTIMODAL = GEMMA4 + QWEN3_5 + QWEN4_EXP
 ARCHITECTURES = DENSE + MULTIMODAL + QWEN3_5_TEXT
 # Weights the text model doesn't read: Qwen3.5's vision tower.
 UNUSED_PREFIXES = dict.fromkeys(QWEN3_5 + QWEN3_5_TEXT, ("model.visual.",))
+SLIDING = "sliding_attention"
+FULL = "full_attention"
+
+
+def gemma4_layer_types(text: dict) -> list[str]:
+    """Hugging Face's default is five sliding layers to one full layer, and the last
+    layer is full in any case."""
+    n_layers = text["num_hidden_layers"]
+    types = text.get("layer_types") or [
+        SLIDING if (i + 1) % 6 else FULL for i in range(n_layers)
+    ]
+    return types[:-1] + [FULL]
+
+
+def gemma4_global_kv_heads(text: dict) -> int:
+    """The KV heads of a full attention layer, which differ from those of a sliding
+    layer only when the full attention layers store the values as the keys."""
+    global_kv_heads = text.get("num_global_key_value_heads")
+    if text.get("attention_k_eq_v", False) and global_kv_heads is not None:
+        return global_kv_heads
+    return text["num_key_value_heads"]
+
+
+def gemma4_global_head_dim(text: dict) -> int:
+    return text.get("global_head_dim", 512)
 
 
 def config_syntax(raw: dict, key: str, syntaxes: tuple[str, ...]) -> Any:

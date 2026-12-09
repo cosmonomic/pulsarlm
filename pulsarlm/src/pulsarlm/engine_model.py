@@ -1,10 +1,15 @@
 """The engine's model config for a checkpoint's text model."""
 
 from pulsarlm.checkpoint import (
+    FULL,
     GEMMA4,
     QWEN4_EXP,
+    SLIDING,
     PulsarLMModelConfig,
     PulsarLMModelLoadingError,
+    gemma4_global_head_dim,
+    gemma4_global_kv_heads,
+    gemma4_layer_types,
 )
 from pulsarlm.core.engine import (
     Gemma4Config,
@@ -16,21 +21,9 @@ from pulsarlm.core.engine import (
     RopeParameters,
 )
 
-SLIDING = "sliding_attention"
 QWEN3_5_MOE = ("qwen3_5_moe", "qwen3_5_moe_text")
 QWEN3_5_DENSE = ("qwen3_5", "qwen3_5_text")
-FULL = "full_attention"
 INDEXED = "indexed_attention"
-
-
-def gemma4_layer_types(text: dict) -> list[str]:
-    """Hugging Face's default is five sliding layers to one full layer, and the last
-    layer is full in any case."""
-    n_layers = text["num_hidden_layers"]
-    types = text.get("layer_types") or [
-        SLIDING if (i + 1) % 6 else FULL for i in range(n_layers)
-    ]
-    return types[:-1] + [FULL]
 
 
 def gemma4_rope(text: dict, layer_type: str) -> RopeParameters:
@@ -54,7 +47,6 @@ def gemma4_config(architecture: str, text: dict) -> Gemma4Config:
         )
     layer_types = gemma4_layer_types(text)
     k_eq_v = bool(text.get("attention_k_eq_v", False))
-    global_kv_heads = text.get("num_global_key_value_heads")
     per_layer_input = text.get(
         "hidden_size_per_layer_input", 256 if architecture == "gemma4" else 0
     )
@@ -64,10 +56,8 @@ def gemma4_config(architecture: str, text: dict) -> Gemma4Config:
         n_heads=text["num_attention_heads"],
         n_kv_heads=text["num_key_value_heads"],
         head_dim=text["head_dim"],
-        global_n_kv_heads=global_kv_heads
-        if k_eq_v and global_kv_heads is not None
-        else text["num_key_value_heads"],
-        global_head_dim=text.get("global_head_dim", 512),
+        global_n_kv_heads=gemma4_global_kv_heads(text),
+        global_head_dim=gemma4_global_head_dim(text),
         attention_k_eq_v=k_eq_v,
         layer_types=layer_types,
         sliding_window=text["sliding_window"],
