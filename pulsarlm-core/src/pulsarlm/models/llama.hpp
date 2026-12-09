@@ -6,6 +6,7 @@
 #include "pulsarlm/models/dense_config.hpp"
 #include "pulsarlm/models/gqa_attention.hpp"
 #include "pulsarlm/models/kv_layout_group.hpp"
+#include "pulsarlm/models/row_parallel_linear.hpp"
 #include "pulsarlm/models/gated_mlp.hpp"
 #include "pulsarlm/models/vocab_parallel_embedding.hpp"
 
@@ -57,6 +58,7 @@ class llama final : public model {
         at::Tensor qkv_proj;  // [(local query heads + 2 × local KV heads) × head_dim, hidden dim], q, then k, then v
         kv_layout_group layouts;
         gqa_attention attention;
+        row_parallel_linear o_proj;  // [hidden dim, local query heads × head_dim]
         gated_mlp<ops::activation::silu> mlp;
     };
 
@@ -66,6 +68,7 @@ class llama final : public model {
     std::int64_t draft_slots;
     std::vector<block_descriptor> descriptors;
     vocab_parallel_embedding embed_tokens;
+    at::Tensor norm;  // [hidden dim], the weight of the final RMSNorm
     std::vector<layer> layers;
     at::Tensor counters;  // int32 [gqa_counters], zero between the calls of gqa_attention
 };

@@ -4,7 +4,7 @@
 #include "pulsarlm/models/llama.hpp"
 #include "pulsarlm/models/qwen2.hpp"
 #include "pulsarlm/models/qwen3.hpp"
-#include "pulsarlm/models/rms_norm_lm_head.hpp"
+#include "pulsarlm/models/vocab_parallel_lm_head.hpp"
 #include "pulsarlm/models/weights.hpp"
 
 #include <memory>
@@ -58,14 +58,7 @@ model_modules make_dense_model(
     const at::Tensor head = dense.tie_word_embeddings
         ? models::required_weight(weights, config.architecture, "model.embed_tokens.weight")
         : models::required_weight(weights, config.architecture, "lm_head.weight");
-    auto lm_head = std::make_unique<models::rms_norm_lm_head>(
-        models::required_weight(weights, config.architecture, "model.norm.weight"),
-        head,
-        dense.rms_norm_eps,
-        std::nullopt,
-        dense.vocab_size,
-        comm
-    );
+    auto lm_head = std::make_unique<models::vocab_parallel_lm_head>(head, std::nullopt, dense.vocab_size, comm);
     std::unique_ptr<model> model;
     if (config.architecture == "qwen2") {
         model = make_dense<models::qwen2>(
@@ -143,10 +136,8 @@ model_modules make_model(
         );
     }
     if (const auto* gemma = std::get_if<models::gemma4_config>(&config)) {
-        auto lm_head = std::make_unique<models::rms_norm_lm_head>(
-            models::required_weight(weights, "gemma4", "model.language_model.norm.weight"),
+        auto lm_head = std::make_unique<models::vocab_parallel_lm_head>(
             models::required_weight(weights, "gemma4", "model.language_model.embed_tokens.weight"),
-            gemma->rms_norm_eps,
             gemma->final_logit_softcapping,
             gemma->vocab_size,
             comm

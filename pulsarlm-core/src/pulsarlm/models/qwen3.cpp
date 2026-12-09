@@ -63,6 +63,7 @@ qwen3::qwen3(
   embed_tokens(embedding_weight(weights, config.vocab_size, this->comm), this->comm) {
     const at::Tensor embedding = weights.at("model.embed_tokens.weight");
     const std::int64_t hidden_dim = embedding.size(1);
+    this->norm = shaped_weight(weights, model_name, "model.norm.weight", {hidden_dim});
     const std::int64_t query_rows = this->heads.local_query_heads * config.head_dim;
     const std::int64_t kv_rows = this->heads.local_kv_heads * config.head_dim;
 
@@ -85,7 +86,6 @@ qwen3::qwen3(
             this->descriptors
         );
         gqa_attention attention(
-            weight("self_attn.o_proj.weight", {hidden_dim, query_rows}),
             layouts,
             this->descriptors,
             config.rope,
@@ -107,10 +107,17 @@ qwen3::qwen3(
                 .k_norm = weight("self_attn.k_norm.weight", {config.head_dim}),
                 .layouts = std::move(layouts),
                 .attention = std::move(attention),
+                .o_proj = row_parallel_linear(
+                    linear::dense(weight("self_attn.o_proj.weight", {hidden_dim, query_rows}))
+                ),
                 .mlp = gated_mlp<ops::activation::silu>(
-                    weight("mlp.gate_proj.weight", {intermediate_rows, hidden_dim}),
-                    weight("mlp.up_proj.weight", {intermediate_rows, hidden_dim}),
-                    weight("mlp.down_proj.weight", {hidden_dim, intermediate_rows})
+                    linear::dense(
+                        at::cat(
+                            {weight("mlp.gate_proj.weight", {intermediate_rows, hidden_dim}),
+                             weight("mlp.up_proj.weight", {intermediate_rows, hidden_dim})}
+                        )
+                    ),
+                    linear::dense(weight("mlp.down_proj.weight", {hidden_dim, intermediate_rows}))
                 ),
             }
         );
@@ -157,11 +164,13 @@ model_output qwen3::operator()(const batch& b, c10::cuda::CUDAStream stream) {
         const at::Tensor v = qkv.narrow(1, query_rows + kv_rows, kv_rows)
                                  .view({tokens, this->heads.local_kv_heads, c.head_dim});
         weights.layouts.write(k, v, b);
-        x = x + weights.attention(q, weights.layouts, b, this->counters, sequence_mass, sequence_mass_norm, this->comm);
+        const at::Tensor o = weights
+                                 .attention(q, weights.layouts, b, this->counters, sequence_mass, sequence_mass_norm);
+        x = x + weights.o_proj(o.view({tokens, query_rows}), this->comm);
         x = x + weights.mlp(ops::cuda::rmsnorm(x, weights.post_attention_layernorm, c.rms_norm_eps), this->comm);
     }
     return model_output{
-        .hidden = x,
+        .hidden = ops::cuda::rmsnorm(x, this->norm, c.rms_norm_eps),
         .sequence_mass = sequence_mass,
         .sequence_mass_norm = sequence_mass_norm,
     };

@@ -200,9 +200,9 @@ dense_reference(const dense_config& config, const weight_map& weights, const std
                 weight(prefix + "mlp.down_proj.weight")
             );
     }
-    dense.hidden = x;
+    dense.hidden = rms_norm(x, weight("model.norm.weight"), eps);
     const std::string head = config.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
-    dense.logits = at::linear(rms_norm(x, weight("model.norm.weight"), eps), weight(head));
+    dense.logits = at::linear(dense.hidden, weight(head));
     return dense;
 }
 

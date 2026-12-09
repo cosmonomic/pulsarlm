@@ -45,6 +45,10 @@ constexpr double norm_tolerance = 1e-5;
 // The mass is the largest score of a block at the attention scale 1, so bf16 rounding of the queries and the keys
 // reaches it unscaled, and at 4 ranks each rank checks a single query head of a KV head.
 constexpr double mass_tolerance_bf16 = 5e-2;
+// The hidden state after the final norm has the same scale in every row, so its largest value is close to its typical
+// value, and the rounding error that the gates and norms of each layer accumulate is a larger fraction of it.
+constexpr double hidden_tolerance_fp16 = 1e-2;
+constexpr double hidden_tolerance_bf16 = 5e-2;
 const std::string text_prefix = "model.language_model.";
 
 gemma4_config base_config() {
@@ -307,7 +311,7 @@ at::Tensor slice_weight(
  * @brief The fp32 reference of Gemma 4 over one sequence.
  */
 struct gemma4_output {
-    at::Tensor hidden;  // [tokens, hidden dim], before the final norm
+    at::Tensor hidden;  // [tokens, hidden dim], after the final norm
     at::Tensor logits;  // [tokens, vocabulary], softcapped
     // By layer that writes layouts, [tokens, KV heads, head_dim]. keys are unrotated and absent for values-only
     // layers, whose keys are the values times k_norm.
@@ -457,9 +461,9 @@ reference_gemma4(const gemma4_config& config, const weight_map& weights, const s
         }
         x = x * layer_weight(layer, "layer_scalar");
     }
-    output.hidden = x;
+    output.hidden = rms_norm(x, weight("norm.weight"), eps);
     const double softcap = *config.final_logit_softcapping;
-    const at::Tensor logits = at::linear(rms_norm(x, weight("norm.weight"), eps), weight("embed_tokens.weight"));
+    const at::Tensor logits = at::linear(output.hidden, weight("embed_tokens.weight"));
     output.logits = at::tanh(logits / softcap) * softcap;
     return output;
 }
@@ -564,6 +568,7 @@ void check_hidden_and_logits(
     const std::vector<request_chunk>& chunks,
     const std::vector<gemma4_output>& reference,
     const std::pair<std::int64_t, std::int64_t>& vocab_rows,
+    double hidden_tolerance,
     double tolerance
 ) {
     const auto [first_token_id, last_token_id] = vocab_rows;
@@ -581,7 +586,7 @@ void check_hidden_and_logits(
             reference[request].logits.slice(0, last - rows, last).slice(1, first_token_id, last_token_id).cpu()
         );
     }
-    CHECK(max_relative_error(at::cat(hidden), at::cat(expected_hidden)) < tolerance);
+    CHECK(max_relative_error(at::cat(hidden), at::cat(expected_hidden)) < hidden_tolerance);
     const at::Tensor logits = at::cat(expected_logits);
     REQUIRE(step.logits.size(0) == logits.size(0));
     REQUIRE(step.logits.size(1) >= last_token_id - first_token_id);
@@ -751,7 +756,14 @@ void check_against_reference(
         for (std::size_t step = 0; step < schedule.steps.size(); step++) {
             const std::vector<request_chunk>& chunks = schedule.steps[step];
             CAPTURE(chunks[0].first, chunks[0].second);
-            check_hidden_and_logits(result.steps[step], chunks, reference, vocab_rows, tolerance);
+            check_hidden_and_logits(
+                result.steps[step],
+                chunks,
+                reference,
+                vocab_rows,
+                dtype == at::kHalf ? hidden_tolerance_fp16 : hidden_tolerance_bf16,
+                tolerance
+            );
             check_mass(config, result.steps[step], chunks, reference, layouts, rank, size, mass_tolerance);
         }
         check_stored_keys_and_values(config, result, reference, layouts, dtype, tolerance);

@@ -40,7 +40,8 @@ kv_layout_group::kv_layout_group(
     std::int64_t page_size,
     std::int64_t first_row,
     std::int64_t key_offset,
-    std::int64_t value_offset
+    std::int64_t value_offset,
+    bool draft_layouts
 )
 : group_heads(heads),
   group_head_dim(head_dim),
@@ -48,7 +49,8 @@ kv_layout_group::kv_layout_group(
   group_first_row(first_row),
   group_key_offset(key_offset),
   group_value_offset(value_offset),
-  group_readers(0) {}
+  group_readers(0),
+  draft_layouts(draft_layouts) {}
 
 kv_layout_group kv_layout_group::keys_and_values(
     const attention_heads& heads,
@@ -68,7 +70,8 @@ kv_layout_group kv_layout_group::keys_and_values(
         page_size,
         first_row,
         static_cast<std::int64_t>(offsets[0]),
-        static_cast<std::int64_t>(offsets[1])
+        static_cast<std::int64_t>(offsets[1]),
+        false
     );
 }
 
@@ -84,10 +87,46 @@ kv_layout_group kv_layout_group::values_only(
     const auto first_row = static_cast<std::int64_t>(descriptors.size());
     append_descriptors(heads, offsets[1], first_layout_id, descriptors);
     const auto offset = static_cast<std::int64_t>(offsets[0]);
-    return kv_layout_group(heads, head_dim, page_size, first_row, offset, offset);
+    return kv_layout_group(heads, head_dim, page_size, first_row, offset, offset, false);
+}
+
+kv_layout_group kv_layout_group::draft(
+    const attention_heads& heads,
+    std::int64_t head_dim,
+    at::ScalarType dtype,
+    std::int64_t page_size,
+    std::uint32_t first_layout_id,
+    std::span<const std::uint32_t> followed_layout_ids,
+    std::vector<block_descriptor>& descriptors
+) {
+    const std::size_t bytes = tensor_bytes(page_size, head_dim, dtype);
+    const std::array<std::size_t, 3> offsets = block_offsets({bytes, bytes});
+    const auto first_row = static_cast<std::int64_t>(descriptors.size());
+    for (std::int64_t head = heads.first_kv_head; head < heads.first_kv_head + heads.local_kv_heads; head++) {
+        descriptors.emplace_back(
+            draft_kv_block_descriptor{
+                .bytes = offsets[2],
+                .layout_id = first_layout_id + static_cast<std::uint32_t>(head),
+                .followed_layout_ids = std::vector<std::uint32_t>(
+                    followed_layout_ids.begin(),
+                    followed_layout_ids.end()
+                ),
+            }
+        );
+    }
+    return kv_layout_group(
+        heads,
+        head_dim,
+        page_size,
+        first_row,
+        static_cast<std::int64_t>(offsets[0]),
+        static_cast<std::int64_t>(offsets[1]),
+        true
+    );
 }
 
 std::int64_t kv_layout_group::add_reader(std::vector<block_descriptor>& descriptors) {
+    assert(!this->draft_layouts);
     const auto group = static_cast<std::size_t>(this->group_heads.n_heads / this->group_heads.n_kv_heads);
     for (std::int64_t row = this->group_first_row; row < this->group_first_row + this->group_heads.local_kv_heads;
          row++) {

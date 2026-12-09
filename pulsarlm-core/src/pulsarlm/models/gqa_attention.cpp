@@ -4,12 +4,9 @@
 
 #include <ATen/ATen.h>
 
-#include <cassert>
-
 namespace pulsarlm::models {
 
 gqa_attention::gqa_attention(
-    const at::Tensor& o_proj,
     kv_layout_group& layouts,
     std::vector<block_descriptor>& descriptors,
     const ops::rope_parameters& rope,
@@ -18,15 +15,12 @@ gqa_attention::gqa_attention(
     std::int64_t draft_slots,
     std::int64_t max_context_window
 )
-: o_proj(o_proj),
-  rope(rope),
+: rope(rope),
   scale(scale),
   k_norm_weight(k_norm_weight),
   draft_slots(draft_slots),
   max_context_window(max_context_window),
-  reader(layouts.add_reader(descriptors)) {
-    assert(o_proj.dim() == 2 && o_proj.size(1) == layouts.heads().local_query_heads * layouts.head_dim());
-}
+  reader(layouts.add_reader(descriptors)) {}
 
 at::Tensor gqa_attention::operator()(
     const at::Tensor& q,
@@ -34,12 +28,11 @@ at::Tensor gqa_attention::operator()(
     const batch& b,
     at::Tensor& counters,
     at::Tensor& sequence_mass,
-    at::Tensor& sequence_mass_norm,
-    const communicator& comm
+    at::Tensor& sequence_mass_norm
 ) const {
     const attention_heads& heads = layouts.heads();
     const std::int64_t group = heads.n_heads / heads.n_kv_heads;
-    const at::Tensor o = ops::cuda::attention::gqa(
+    return ops::cuda::attention::gqa(
         q,
         b.request_offsets,
         b.request_rope_positions,
@@ -64,9 +57,6 @@ at::Tensor gqa_attention::operator()(
         sequence_mass,
         sequence_mass_norm
     );
-    at::Tensor output = at::linear(o.view({q.size(0), heads.local_query_heads * layouts.head_dim()}), this->o_proj);
-    comm.all_reduce(output);
-    return output;
 }
 
 }  // namespace pulsarlm::models

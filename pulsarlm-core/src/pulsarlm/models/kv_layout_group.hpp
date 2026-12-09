@@ -7,6 +7,7 @@
 #include <c10/core/ScalarType.h>
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace pulsarlm::models {
@@ -45,9 +46,25 @@ class kv_layout_group {
     );
 
     /*!
+     * @brief Appends one draft kv layout per local KV head to descriptors, whose blocks hold the keys and the values and
+     * stay as long as a block of one of followed_layout_ids for the same page stays. The layout of KV head k has the
+     * layout id first_layout_id + k, where k counts all KV heads. Draft layouts have no readers that measure mass.
+     */
+    static kv_layout_group draft(
+        const attention_heads& heads,
+        std::int64_t head_dim,
+        at::ScalarType dtype,
+        std::int64_t page_size,
+        std::uint32_t first_layout_id,
+        std::span<const std::uint32_t> followed_layout_ids,
+        std::vector<block_descriptor>& descriptors
+    );
+
+    /*!
      * @brief Adds the query heads of one more reader to kv_block_descriptor::query_heads of every layout.
      *
      * @param descriptors The descriptors of the constructor.
+     * @pre The layouts are not draft layouts.
      * @return The index of the reader among the readers of the layouts, from 0.
      */
     std::int64_t add_reader(std::vector<block_descriptor>& descriptors);
@@ -80,7 +97,8 @@ class kv_layout_group {
         std::int64_t page_size,
         std::int64_t first_row,
         std::int64_t key_offset,
-        std::int64_t value_offset
+        std::int64_t value_offset,
+        bool draft_layouts
     );
 
     attention_heads group_heads;
@@ -90,6 +108,7 @@ class kv_layout_group {
     std::int64_t group_key_offset;
     std::int64_t group_value_offset;
     std::int64_t group_readers;
+    bool draft_layouts;
 };
 
 }  // namespace pulsarlm::models

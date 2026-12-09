@@ -205,8 +205,8 @@ struct batch {
 
 struct model_output {
     /*!
-     * @brief The hidden state of each input token after the last layer and before the final norm, including the
-     * padding tokens. lm_head and the draft model read this tensor.
+     * @brief The hidden state of each input token after the final norm, including the padding tokens. lm_head and
+     * the draft model read this tensor.
      */
     at::Tensor hidden;  // [input tokens, hidden dim]
     /*!
@@ -262,8 +262,8 @@ class lm_head {
     virtual ~lm_head() = default;
 
     /*!
-     * @brief Queues the logits of the rows of hidden on stream: the final norm, the head matrix and the
-     * transformations of the architecture after it.
+     * @brief Queues the logits of the rows of hidden on stream: the head matrix and the transformations of the
+     * architecture after it.
      *
      * @param hidden [input tokens, hidden dim], a model_output::hidden of the model or of the draft model.
      * @param rows int64 [logit rows], the indices in hidden of the rows that the call computes logits for.
@@ -293,8 +293,9 @@ class draft_model {
      * weights of pass are empty and the pass measures no mass, so the mass and the norm in the result are undefined.
      *
      * @param pass One input token per request with a draft, with the block tensors of the step.
-     * @param hidden [input tokens of pass, hidden dim], the hidden state at the position before each input token of
-     * pass.
+     * @param hidden [input tokens of pass, hidden dim], the hidden state after the final norm at the position before
+     * each input token of pass, from the model or from the previous pass of the draft model.
+     * @return The hidden state of each input token after the final norm of the draft model, and undefined mass.
      */
     virtual model_output operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) = 0;
 };

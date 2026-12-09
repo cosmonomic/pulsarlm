@@ -92,6 +92,7 @@ gemma4::gemma4(
             )
         );
     }
+    this->norm = shaped_weight(weights, model_name, text_weight_name("norm.weight"), {hidden_dim});
     const std::int64_t width = config.hidden_size_per_layer_input;
     if (width > 0) {
         this->embed_tokens_per_layer.emplace(
@@ -194,18 +195,15 @@ gemma4::gemma4(
             layout_id_base += static_cast<std::uint32_t>(heads.n_kv_heads * heads.n_kv_heads);
         }
 
-        const at::Tensor o_proj = weight("self_attn.o_proj.weight", {hidden_dim, query_rows});
         std::variant<gqa_attention, swa_attention> attention = sliding
             ? std::variant<gqa_attention, swa_attention>(
                   std::in_place_type<swa_attention>,
-                  o_proj,
                   config.sliding_rope,
                   1.0,
                   max_context_window
               )
             : std::variant<gqa_attention, swa_attention>(
                   std::in_place_type<gqa_attention>,
-                  o_proj,
                   this->full_layouts[layout_index],
                   this->descriptors,
                   config.full_rope,
@@ -281,10 +279,17 @@ gemma4::gemma4(
                 .layout_index = layout_index,
                 .writes_layouts = writes_layouts,
                 .attention = std::move(attention),
+                .o_proj = row_parallel_linear(
+                    linear::dense(weight("self_attn.o_proj.weight", {hidden_dim, query_rows}))
+                ),
                 .mlp = gated_mlp<ops::activation::gelu_tanh>(
-                    weight("mlp.gate_proj.weight", {intermediate_rows, hidden_dim}),
-                    weight("mlp.up_proj.weight", {intermediate_rows, hidden_dim}),
-                    weight("mlp.down_proj.weight", {hidden_dim, intermediate_rows})
+                    linear::dense(
+                        at::cat(
+                            {weight("mlp.gate_proj.weight", {intermediate_rows, hidden_dim}),
+                             weight("mlp.up_proj.weight", {intermediate_rows, hidden_dim})}
+                        )
+                    ),
+                    linear::dense(weight("mlp.down_proj.weight", {hidden_dim, intermediate_rows}))
                 ),
                 .moe = std::move(moe),
                 .per_layer = std::move(per_layer),
@@ -386,17 +391,17 @@ model_output gemma4::operator()(const batch& b, c10::cuda::CUDAStream stream) {
             }
         }
         const at::Tensor attention_output = sliding
-            ? std::get<swa_attention>(weights.attention)(q, this->sliding_layouts[weights.layout_index], b, this->comm)
+            ? std::get<swa_attention>(weights.attention)(q, this->sliding_layouts[weights.layout_index], b)
             : std::get<gqa_attention>(weights.attention)(
                   q,
                   this->full_layouts[weights.layout_index],
                   b,
                   this->gqa_counters,
                   sequence_mass,
-                  sequence_mass_norm,
-                  this->comm
+                  sequence_mass_norm
               );
-        x = x + ops::cuda::rmsnorm(attention_output, weights.post_attention_layernorm, eps);
+        const at::Tensor projected = weights.o_proj(attention_output.view({tokens, query_rows}), this->comm);
+        x = x + ops::cuda::rmsnorm(projected, weights.post_attention_layernorm, eps);
 
         at::Tensor mlp = weights.mlp(ops::cuda::rmsnorm(x, weights.pre_feedforward_layernorm, eps), this->comm);
         if (weights.moe) {
@@ -423,7 +428,7 @@ model_output gemma4::operator()(const batch& b, c10::cuda::CUDAStream stream) {
         x = x * weights.layer_scalar;
     }
     return model_output{
-        .hidden = x,
+        .hidden = ops::cuda::rmsnorm(x, this->norm, eps),
         .sequence_mass = sequence_mass,
         .sequence_mass_norm = sequence_mass_norm,
     };

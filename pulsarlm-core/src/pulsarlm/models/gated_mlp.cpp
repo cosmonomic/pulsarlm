@@ -4,22 +4,17 @@
 
 #include <ATen/ATen.h>
 
-#include <cassert>
+#include <utility>
 
 namespace pulsarlm::models {
 
 template <ops::activation a>
-gated_mlp<a>::gated_mlp(const at::Tensor& gate_proj, const at::Tensor& up_proj, const at::Tensor& down_proj)
-: gate_up_proj(at::cat({gate_proj, up_proj})),
-  down_proj(down_proj) {
-    assert(gate_proj.dim() == 2 && gate_proj.sizes() == up_proj.sizes());
-    assert(down_proj.dim() == 2 && down_proj.size(0) == gate_proj.size(1) && down_proj.size(1) == gate_proj.size(0));
-}
+gated_mlp<a>::gated_mlp(linear&& gate_up_proj, linear&& down_proj)
+: gate_up_proj(std::move(gate_up_proj)),
+  down_proj(std::move(down_proj)) {}
 
 template <ops::activation a> at::Tensor gated_mlp<a>::operator()(const at::Tensor& x, const communicator& comm) const {
-    at::Tensor output = at::linear(ops::cuda::gated_mul<a>(at::linear(x, this->gate_up_proj)), this->down_proj);
-    comm.all_reduce(output);
-    return output;
+    return this->down_proj(ops::cuda::gated_mul<a>(this->gate_up_proj.apply(x)), comm);
 }
 
 template class gated_mlp<ops::activation::silu>;

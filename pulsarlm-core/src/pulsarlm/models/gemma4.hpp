@@ -8,6 +8,7 @@
 #include "pulsarlm/models/gqa_attention.hpp"
 #include "pulsarlm/models/kv_layout_group.hpp"
 #include "pulsarlm/models/routed_expert_mlp.hpp"
+#include "pulsarlm/models/row_parallel_linear.hpp"
 #include "pulsarlm/models/sliding_window_layout.hpp"
 #include "pulsarlm/models/swa_attention.hpp"
 #include "pulsarlm/models/vocab_parallel_embedding.hpp"
@@ -96,6 +97,7 @@ class gemma4 final : public model {
         std::size_t layout_index;  // into full_layouts or sliding_layouts
         bool writes_layouts;
         std::variant<gqa_attention, swa_attention> attention;
+        row_parallel_linear o_proj;  // [hidden dim, local query heads × head_dim]
         gated_mlp<ops::activation::gelu_tanh> mlp;
         std::optional<moe_block> moe;
         std::optional<per_layer_input> per_layer;
@@ -110,6 +112,7 @@ class gemma4 final : public model {
     std::vector<kv_layout_group> full_layouts;
     std::vector<sliding_window_layout> sliding_layouts;
     vocab_parallel_embedding embed_tokens;
+    at::Tensor norm;  // [hidden dim], the weight of the final RMSNorm
     std::optional<vocab_parallel_embedding> embed_tokens_per_layer;
     at::Tensor per_layer_model_projection;  // [layers × per-layer input size, hidden dim], undefined without them
     at::Tensor per_layer_projection_norm;  // [per-layer input size], undefined without per-layer inputs

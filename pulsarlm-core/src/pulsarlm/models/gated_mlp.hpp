@@ -1,6 +1,8 @@
 #pragma once
 
 #include "pulsarlm/communicator.hpp"
+#include "pulsarlm/models/linear.hpp"
+#include "pulsarlm/models/row_parallel_linear.hpp"
 #include "pulsarlm/ops/activation.hpp"
 
 #include <ATen/core/Tensor.h>
@@ -14,11 +16,10 @@ namespace pulsarlm::models {
 template <ops::activation a> class gated_mlp {
   public:
     /*!
-     * @param gate_proj [local intermediate rows, hidden dim].
-     * @param up_proj [local intermediate rows, hidden dim].
-     * @param down_proj [hidden dim, local intermediate rows].
+     * @param gate_up_proj [2 × local intermediate rows, hidden dim], the gate rows, then the up rows, dense or fp8.
+     * @param down_proj [hidden dim, local intermediate rows], dense or fp8.
      */
-    gated_mlp(const at::Tensor& gate_proj, const at::Tensor& up_proj, const at::Tensor& down_proj);
+    gated_mlp(linear&& gate_up_proj, linear&& down_proj);
 
     /*!
      * @param x [tokens, hidden dim].
@@ -27,8 +28,8 @@ template <ops::activation a> class gated_mlp {
     at::Tensor operator()(const at::Tensor& x, const communicator& comm) const;
 
   private:
-    at::Tensor gate_up_proj;  // [2 × local intermediate rows, hidden dim], the gate rows, then the up rows
-    at::Tensor down_proj;  // [hidden dim, local intermediate rows]
+    linear gate_up_proj;  // [2 × local intermediate rows, hidden dim], the gate rows, then the up rows
+    row_parallel_linear down_proj;  // [hidden dim, local intermediate rows]
 };
 
 extern template class gated_mlp<ops::activation::silu>;

@@ -561,7 +561,7 @@ swiglu_mlp(const at::Tensor& x, const at::Tensor& gate_proj, const at::Tensor& u
  * @brief The dense reference of one sequence, in fp32.
  */
 struct dense_output {
-    at::Tensor hidden;  // [tokens, hidden dim], before the final norm
+    at::Tensor hidden;  // [tokens, hidden dim], after the final norm
     at::Tensor logits;  // [tokens, vocabulary]
     std::vector<at::Tensor> keys;  // [layers] of [tokens, KV heads, head_dim], unrotated, as stored in the blocks
     std::vector<at::Tensor> values;  // [layers] of [tokens, KV heads, head_dim]
