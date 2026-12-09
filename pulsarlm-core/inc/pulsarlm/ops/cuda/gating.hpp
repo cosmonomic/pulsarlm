@@ -15,4 +15,7 @@ at::Tensor sigmoid_gated(const at::Tensor& y, const at::Tensor& gate_logits);
 // silu(x[:, :n]) * x[:, n:] for contiguous x [tokens, 2 * n], silu rounded to the dtype before the product.
 at::Tensor silu_mul(const at::Tensor& x);
 
+// gelu_tanh(x[:, :n]) * x[:, n:] for contiguous x [tokens, 2 * n], gelu_tanh rounded to the dtype before the product.
+at::Tensor gelu_tanh_mul(const at::Tensor& x);
+
 }  // namespace pulsarlm::ops::cuda

@@ -13,12 +13,14 @@ rms_norm_lm_head::rms_norm_lm_head(
     const at::Tensor& norm,
     const at::Tensor& head,
     double eps,
+    const std::optional<double>& softcap,
     std::int64_t vocab_size,
     const communicator& comm
 )
 : norm(norm),
   head(head),
   eps(eps),
+  softcap(softcap),
   token_ids(
       static_cast<std::int64_t>(comm.rank()) * head.size(0),
       std::min((static_cast<std::int64_t>(comm.rank()) + 1) * head.size(0), vocab_size)

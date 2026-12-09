@@ -7,6 +7,7 @@
 #include "pulsarlm/models/weights.hpp"
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -60,6 +61,7 @@ model_modules make_dense_model(
         models::required_weight(weights, config.architecture, "model.norm.weight"),
         head,
         dense.rms_norm_eps,
+        std::nullopt,
         dense.vocab_size,
         comm
     );
