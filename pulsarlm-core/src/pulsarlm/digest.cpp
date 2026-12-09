@@ -15,6 +15,11 @@ namespace pulsarlm {
 
 namespace {
 
+static_assert(
+    std::endian::native == std::endian::little,
+    "append_u64 writes an integer in the byte order of the host, and the seed of a digest is little-endian"
+);
+
 void append_u64(std::vector<std::byte>& seed, std::uint64_t value) {
     auto bytes = std::bit_cast<std::array<std::byte, sizeof(value)>>(value);
     seed.insert(seed.end(), bytes.begin(), bytes.end());
