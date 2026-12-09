@@ -8,7 +8,9 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/StringUtil.h>
 
+#include <cmath>
 #include <format>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -74,6 +76,24 @@ qwen2::qwen2(
             layer_weight_name(layer_index, "mlp.gate_proj.weight")
         );
         const std::int64_t intermediate_rows = gate_proj.dim() == 2 ? gate_proj.size(0) : 0;
+        kv_layout_group layouts = kv_layout_group::keys_and_values(
+            this->heads,
+            config.head_dim,
+            embedding.scalar_type(),
+            page_size,
+            static_cast<std::uint32_t>(layer_index * config.n_kv_heads),
+            this->descriptors
+        );
+        gqa_attention attention(
+            weight("self_attn.o_proj.weight", {hidden_dim, query_rows}),
+            layouts,
+            this->descriptors,
+            config.rope,
+            1.0 / std::sqrt(static_cast<double>(config.head_dim)),
+            std::nullopt,
+            draft_slots,
+            max_context_window
+        );
         this->layers.push_back(
             layer{
                 .input_layernorm = weight("input_layernorm.weight", {hidden_dim}),
@@ -88,17 +108,8 @@ qwen2::qwen2(
                      weight("self_attn.k_proj.bias", {kv_rows}),
                      weight("self_attn.v_proj.bias", {kv_rows})}
                 ),
-                .attention = gqa_attention(
-                    weight("self_attn.o_proj.weight", {hidden_dim, query_rows}),
-                    this->heads,
-                    config.head_dim,
-                    config.rope,
-                    page_size,
-                    draft_slots,
-                    max_context_window,
-                    static_cast<std::uint32_t>(layer_index * config.n_kv_heads),
-                    this->descriptors
-                ),
+                .layouts = std::move(layouts),
+                .attention = std::move(attention),
                 .mlp = swiglu_mlp(
                     weight("mlp.gate_proj.weight", {intermediate_rows, hidden_dim}),
                     weight("mlp.up_proj.weight", {intermediate_rows, hidden_dim}),
@@ -141,7 +152,8 @@ model_output qwen2::operator()(const batch& b, c10::cuda::CUDAStream stream) {
         const at::Tensor k = qkv.narrow(1, query_rows, kv_rows).view({tokens, this->heads.local_kv_heads, c.head_dim});
         const at::Tensor v = qkv.narrow(1, query_rows + kv_rows, kv_rows)
                                  .view({tokens, this->heads.local_kv_heads, c.head_dim});
-        x = x + weights.attention(q, k, v, b, this->counters, sequence_mass, sequence_mass_norm, this->comm);
+        weights.layouts.write(k, v, b);
+        x = x + weights.attention(q, weights.layouts, b, this->counters, sequence_mass, sequence_mass_norm, this->comm);
         x = x + weights.mlp(ops::cuda::rmsnorm(x, weights.post_attention_layernorm, c.rms_norm_eps), this->comm);
     }
     return model_output{

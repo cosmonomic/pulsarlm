@@ -5,6 +5,7 @@
 #include "pulsarlm/models/attention_heads.hpp"
 #include "pulsarlm/models/dense_config.hpp"
 #include "pulsarlm/models/gqa_attention.hpp"
+#include "pulsarlm/models/kv_layout_group.hpp"
 #include "pulsarlm/models/swiglu_mlp.hpp"
 #include "pulsarlm/models/vocab_parallel_embedding.hpp"
 
@@ -57,6 +58,7 @@ class qwen3 final : public model {
         at::Tensor qkv_proj;  // [(local query heads + 2 × local KV heads) × head_dim, hidden dim], q, then k, then v
         at::Tensor q_norm;  // [head_dim]
         at::Tensor k_norm;  // [head_dim]
+        kv_layout_group layouts;
         gqa_attention attention;
         swiglu_mlp mlp;
     };
