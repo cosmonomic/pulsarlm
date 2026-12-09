@@ -49,7 +49,7 @@ at::Tensor run_swa(const attention_batch& b) {
         cuda::block_list{
             .sequence_block_ptrs = b.sequence.block_ptrs,
             .sequence_rope_positions = b.sequence.rope_positions,
-            .sequence_offsets = b.offset_rows().select(0, 0),
+            .sequence_offsets = b.offset_rows().narrow(0, 0, 1),
             .page_size = c.page_size,
         },
         c.kv_heads,

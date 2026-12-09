@@ -586,7 +586,7 @@ void bench_swa() {
         const attention_batch batch = make_attention_batch(s, 1, kv_heads);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
         const cuda_ops::token_list tokens = attention_tokens(batch);
-        const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.select(0, 0));
+        const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.narrow(0, 0, 1));
         time_op("swa", s.phase, s.name, [&] {
             cuda_ops::attention::swa(
                 q,
@@ -715,7 +715,7 @@ void bench_write_index_keys() {
         const attention_batch batch = make_attention_batch(s, 1, 1);
         const at::Tensor index_keys = at::randn({batch.tokens, index_head_dim}, on_gpu(at::kBFloat16));
         const cuda_ops::token_list tokens = attention_tokens(batch);
-        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks.select(0, 0));
+        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks.narrow(0, 0, 1));
         time_op("write_index_keys", s.phase, s.name, [&] {
             cuda_ops::write_index_keys(index_keys, tokens, blocks, batch.key_offset);
         });
@@ -727,7 +727,7 @@ void bench_write_hidden_states() {
         const attention_batch batch = make_attention_batch(s, 1, 1);
         const at::Tensor hidden_states = at::randn({batch.tokens, hidden}, on_gpu(at::kBFloat16));
         const cuda_ops::token_list tokens = attention_tokens(batch);
-        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks.select(0, 0));
+        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks.narrow(0, 0, 1));
         time_op("write_hidden_states", s.phase, s.name, [&] {
             cuda_ops::write_hidden_states(hidden_states, tokens, blocks, batch.key_offset);
         });
@@ -739,7 +739,7 @@ void bench_write_key_groups() {
         const attention_batch batch = make_attention_batch(s, 1, 1);
         const at::Tensor norm_weight = at::ones({index_head_dim}, on_gpu(at::kFloat));
         const cuda_ops::token_list tokens = attention_tokens(batch);
-        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks.select(0, 0));
+        const cuda_ops::written_block_list blocks = written_blocks(batch, batch.first_token_blocks.narrow(0, 0, 1));
         time_op("write_key_groups", s.phase, s.name, [&] {
             cuda_ops::write_key_groups(
                 tokens,

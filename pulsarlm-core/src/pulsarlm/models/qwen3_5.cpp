@@ -322,7 +322,7 @@ model_output qwen3_5_model<config_type>::operator()(const batch& b, c10::cuda::C
                 .request_rope_positions = b.request_rope_positions,
             },
             ops::cuda::written_block_list{
-                .request_block_offsets = b.request_block_offsets.select(0, *this->hidden_state_row),
+                .request_block_offsets = b.request_block_offsets.narrow(0, *this->hidden_state_row, 1),
                 .sequence_block_ptrs = b.sequence_block_ptrs,
                 .page_size = this->page_size,
             },

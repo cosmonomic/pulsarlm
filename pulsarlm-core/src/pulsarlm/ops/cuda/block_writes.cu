@@ -325,7 +325,7 @@ kernel::entry_list check_entries(const char* op, const char* name, const at::Ten
 
 /*!
  * @brief Checks the tensors of tokens and blocks of op, where blocks.request_block_offsets is int32 [rows,
- * max_running_requests] when rows is above 0 and int32 [max_running_requests] when rows is 0.
+ * max_running_requests].
  * @return The blocks of the input tokens.
  */
 kernel::token_blocks
@@ -354,14 +354,11 @@ check_token_blocks(const char* op, const token_list& tokens, const written_block
         op,
         ": request_rope_positions must be contiguous int64 [max_running_requests]"
     );
-    const bool shaped = rows > 0 ? request_block_offsets.dim() == 2 && request_block_offsets.size(0) == rows &&
-            request_block_offsets.size(1) == requests
-                                 : request_block_offsets.dim() == 1 && request_block_offsets.size(0) == requests;
     TORCH_CHECK(
-        request_block_offsets.scalar_type() == at::kInt && request_block_offsets.is_contiguous() && shaped,
+        contiguous_of(request_block_offsets, at::kInt, 2) && request_block_offsets.size(0) == rows &&
+            request_block_offsets.size(1) == requests,
         op,
-        rows > 0 ? ": request_block_offsets must be contiguous int32 [rows, max_running_requests]"
-                 : ": request_block_offsets must be contiguous int32 [max_running_requests]"
+        ": request_block_offsets must be contiguous int32 [rows, max_running_requests]"
     );
     TORCH_CHECK(
         sequence_block_ptrs.scalar_type() == at::kLong && sequence_block_ptrs.dim() == 1 &&
@@ -378,7 +375,7 @@ check_token_blocks(const char* op, const token_list& tokens, const written_block
         .tokens = make_token_list(tokens),
         .block_offsets = request_block_offsets.data_ptr<std::int32_t>(),
         .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
-        .rows = static_cast<int>(rows > 0 ? rows : 1),
+        .rows = static_cast<int>(rows),
         .page_size = static_cast<int>(blocks.page_size),
     };
 }
@@ -469,7 +466,7 @@ void write_index_keys(
 ) {
     const char* op = "write_index_keys";
     const kernel::entry_list entries = check_entries(op, "index_keys", index_keys, 0);
-    const kernel::token_blocks device_blocks = check_token_blocks(op, tokens, blocks, 0);
+    const kernel::token_blocks device_blocks = check_token_blocks(op, tokens, blocks, 1);
     check_offset(op, index_key_offset);
     const int ctas = write_ctas(op, index_keys.size(0), 1, device_blocks);
     if (ctas == 0) {
@@ -495,7 +492,7 @@ void write_hidden_states(
 ) {
     const char* op = "write_hidden_states";
     const kernel::entry_list entries = check_entries(op, "hidden_states", hidden_states, 0);
-    const kernel::token_blocks device_blocks = check_token_blocks(op, tokens, blocks, 0);
+    const kernel::token_blocks device_blocks = check_token_blocks(op, tokens, blocks, 1);
     check_offset(op, offset);
     const int ctas = write_ctas(op, hidden_states.size(0), 1, device_blocks);
     if (ctas == 0) {
@@ -542,9 +539,10 @@ at::Tensor read_hidden_states(
         ": request_rope_positions must be contiguous int64 [max_running_requests]"
     );
     TORCH_CHECK(
-        contiguous_of(request_block_offsets, at::kInt, 1) && request_block_offsets.size(0) == requests,
+        contiguous_of(request_block_offsets, at::kInt, 2) && request_block_offsets.size(0) == 1 &&
+            request_block_offsets.size(1) == requests,
         op,
-        ": request_block_offsets must be contiguous int32 [max_running_requests]"
+        ": request_block_offsets must be contiguous int32 [1, max_running_requests]"
     );
     TORCH_CHECK(
         contiguous_of(sequence_block_ptrs, at::kLong, 1),
@@ -613,9 +611,10 @@ void write_key_groups(
         ": request_rope_positions must be contiguous int64 [max_running_requests]"
     );
     TORCH_CHECK(
-        contiguous_of(request_block_offsets, at::kInt, 1) && request_block_offsets.size(0) == requests,
+        contiguous_of(request_block_offsets, at::kInt, 2) && request_block_offsets.size(0) == 1 &&
+            request_block_offsets.size(1) == requests,
         op,
-        ": request_block_offsets must be contiguous int32 [max_running_requests]"
+        ": request_block_offsets must be contiguous int32 [1, max_running_requests]"
     );
     TORCH_CHECK(
         contiguous_of(sequence_block_ptrs, at::kLong, 1),

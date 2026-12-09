@@ -115,7 +115,7 @@ draft_output draft_sampler::operator()(
     const at::Tensor block_hidden = ops::cuda::read_hidden_states(
         reads,
         b.request_rope_positions,
-        b.request_block_offsets.select(0, static_cast<std::int64_t>(this->hidden_state_layout)),
+        b.request_block_offsets.narrow(0, static_cast<std::int64_t>(this->hidden_state_layout), 1),
         b.sequence_block_ptrs,
         0,
         hidden_dim,

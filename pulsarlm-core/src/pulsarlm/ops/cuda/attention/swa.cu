@@ -138,14 +138,8 @@ swa(const at::Tensor& q,
     double scale,
     std::int64_t window) {
     TORCH_CHECK(window >= 1 && window <= int32_max, "swa: window must be at least 1 and fit a 32-bit index");
-    TORCH_CHECK(blocks.sequence_offsets.dim() == 1, "swa: sequence_offsets must be the 1-D row of the layout");
-    const block_list block_rows{
-        .sequence_block_ptrs = blocks.sequence_block_ptrs,
-        .sequence_rope_positions = blocks.sequence_rope_positions,
-        .sequence_offsets = blocks.sequence_offsets.unsqueeze(0),
-        .page_size = blocks.page_size,
-    };
-    check_attention_inputs("swa", q, tokens, block_rows, local_kv_heads, key_offset, value_offset, max_context_window);
+    check_attention_inputs("swa", q, tokens, blocks, local_kv_heads, key_offset, value_offset, max_context_window);
+    TORCH_CHECK(blocks.sequence_offsets.size(0) == 1, "swa: sequence_offsets must have one row");
     at::Tensor o = at::empty_like(q);
     const at::Tensor rope_turns = rope_turns_per_position(rope, q.size(2), q.device());
     if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
@@ -195,7 +189,7 @@ swa(const at::Tensor& q,
                     .q = q.data_ptr<scalar_type>(),
                     .output = output,
                     .tokens = request_tokens,
-                    .blocks = make_block_list(block_rows),
+                    .blocks = make_block_list(blocks),
                     .rope_turns = static_cast<const std::uint64_t*>(rope_turns.data_ptr()),
                     .key_offset = key_offset,
                     .value_offset = value_offset,

@@ -89,7 +89,7 @@ struct write_batch {
      */
     cuda::written_block_list first_row_blocks() const {
         return cuda::written_block_list{
-            .request_block_offsets = this->block_offsets.select(0, 0),
+            .request_block_offsets = this->block_offsets.narrow(0, 0, 1),
             .sequence_block_ptrs = this->sequence.block_ptrs,
             .page_size = this->c.page_size,
         };
@@ -274,7 +274,7 @@ struct key_group_batch {
                 .request_rope_positions = int64_device(rope_positions),
             },
             cuda::written_block_list{
-                .request_block_offsets = request_block_offsets.select(0, 0),
+                .request_block_offsets = request_block_offsets.narrow(0, 0, 1),
                 .sequence_block_ptrs = this->sequence.block_ptrs,
                 .page_size = page_size,
             },
@@ -454,7 +454,7 @@ TEST_CASE("read_hidden_states reads the hidden states that write_hidden_states w
                                               next_rope_positions,
                                               c.page_size
     )
-                                              .select(0, 0);
+                                              .narrow(0, 0, 1);
     const at::Tensor read = cuda::read_hidden_states(
         at::ones({3}, at::device(device).dtype(at::kBool)),
         int64_device(next_rope_positions),

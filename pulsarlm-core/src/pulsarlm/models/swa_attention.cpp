@@ -22,7 +22,7 @@ at::Tensor swa_attention::operator()(const at::Tensor& q, const sliding_window_l
         ops::cuda::block_list{
             .sequence_block_ptrs = b.sequence_block_ptrs,
             .sequence_rope_positions = b.sequence_rope_positions,
-            .sequence_offsets = b.sequence_offsets.select(0, layout.row()),
+            .sequence_offsets = b.sequence_offsets.narrow(0, layout.row(), 1),
             .page_size = layout.page_size(),
         },
         heads.local_kv_heads,

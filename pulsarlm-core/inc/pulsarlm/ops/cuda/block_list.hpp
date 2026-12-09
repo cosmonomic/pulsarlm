@@ -37,9 +37,7 @@ struct block_list {
  * The input tokens of request r lie in consecutive blocks of row d from sequence_block_ptrs[request_block_offsets[d,
  * r]] on, one block per page, and a block contains page_size positions. With j = request_rope_positions[r] mod
  * page_size, input token i of request r lies in row d in the block sequence_block_ptrs[request_block_offsets[d, r] +
- * (j + i) / page_size], at the index P mod page_size, where P is the RoPE position of the input token. An op that
- * writes a single row takes request_block_offsets as int32 [max_running_requests], and the row of each request r is
- * request_block_offsets[r].
+ * (j + i) / page_size], at the index P mod page_size, where P is the RoPE position of the input token.
  */
 struct written_block_list {
     at::Tensor request_block_offsets;  // int32 [rows, max_running_requests]

@@ -71,11 +71,11 @@ void write_keys(
  *
  * @param index_keys [input tokens, index_head_dim]. Each row is contiguous.
  * @param tokens The input tokens of the batch.
- * @param blocks The blocks of the index key layout, with request_block_offsets int32 [max_running_requests], the row
- * of the index key layout.
+ * @param blocks The blocks of the index key layout.
  * @param index_key_offset The byte offset of the index keys in a block.
- * @pre The input tokens of each request lie in consecutive blocks from blocks.request_block_offsets[r] on, one block
- * per page.
+ * @pre blocks.request_block_offsets has one row.
+ * @pre The input tokens of each request lie in consecutive blocks from blocks.request_block_offsets[0, r] on, one
+ * block per page.
  * @pre Every block pointer plus index_key_offset, and the bytes of index_keys[0], are multiples of 16 bytes.
  * @throws c10::Error When a tensor has another dtype, shape or device, or when a row of index_keys is not contiguous.
  */
@@ -97,11 +97,11 @@ void write_index_keys(
  *
  * @param hidden_states [input tokens, hidden dim]. Each row is contiguous.
  * @param tokens The input tokens of the batch.
- * @param blocks The blocks of the hidden state layout, with request_block_offsets int32 [max_running_requests], the
- * row of the hidden state layout, and with page_size the number of positions in one page.
+ * @param blocks The blocks of the hidden state layout, with page_size the number of positions in one page.
  * @param offset The byte offset of the hidden state in a block.
- * @pre The input tokens of each request lie in consecutive blocks from blocks.request_block_offsets[r] on, one block
- * per page.
+ * @pre blocks.request_block_offsets has one row.
+ * @pre The input tokens of each request lie in consecutive blocks from blocks.request_block_offsets[0, r] on, one
+ * block per page.
  * @pre Every block pointer plus offset, and the bytes of hidden_states[0], are multiples of 16 bytes.
  * @throws c10::Error When a tensor has another dtype, shape or device, or when a row of hidden_states is not
  * contiguous.
@@ -117,17 +117,17 @@ void write_hidden_states(
  * @brief Queues on the current stream one kernel that reads, for each request r with reads[r] set, the hidden state
  * at the position before its first input token from the block of the hidden state layout for that page.
  *
- * The block is sequence_block_ptrs[request_block_offsets[r] - 1], and the hidden state lies at offset bytes in it. A
+ * The block is sequence_block_ptrs[request_block_offsets[0, r] - 1], and the hidden state lies at offset bytes in it. A
  * request whose first input token is at RoPE position 0 reads zeros, and a request without reads[r] has undefined
  * contents.
  *
  * @param reads bool [max_running_requests].
  * @param request_rope_positions int64 [max_running_requests].
- * @param request_block_offsets int32 [max_running_requests], the row of the hidden state layout.
+ * @param request_block_offsets int32 [1, max_running_requests], the row of the hidden state layout.
  * @param sequence_block_ptrs int64 [sequence blocks].
  * @param offset The byte offset of the hidden state in a block.
  * @pre For each request r with reads[r] set and a first input token past position 0, that token starts a page, and
- * the block of the page before it lies right before request_block_offsets[r] in sequence_block_ptrs.
+ * the block of the page before it lies right before request_block_offsets[0, r] in sequence_block_ptrs.
  * @pre Every block pointer plus offset is a multiple of 16 bytes.
  * @return [max_running_requests, hidden_dim] in dtype.
  * @throws c10::Error When a tensor has another dtype, shape or device.
@@ -155,8 +155,7 @@ at::Tensor read_hidden_states(
  * that rejected drafts completed is computed again from the corrected index keys.
  *
  * @param tokens The input tokens of the batch.
- * @param blocks The blocks of the index key layout of the layer, with request_block_offsets int32
- * [max_running_requests], the row of the index key layout.
+ * @param blocks The blocks of the index key layout of the layer.
  * @param ratio The number of index keys in one key group.
  * @param index_key_offset The byte offset of the index keys, [page_size, index_head_dim], in a block.
  * @param key_group_offset The byte offset of the key groups, [page_size / ratio, index_head_dim], in a block.
@@ -164,8 +163,9 @@ at::Tensor read_hidden_states(
  * @param eps The epsilon of the RMSNorm.
  * @param dtype The dtype of the index keys and of the key groups, float16 or bfloat16.
  * @pre ratio divides blocks.page_size.
- * @pre The input tokens of each request lie in consecutive blocks from blocks.request_block_offsets[r] on, one block
- * per page.
+ * @pre blocks.request_block_offsets has one row.
+ * @pre The input tokens of each request lie in consecutive blocks from blocks.request_block_offsets[0, r] on, one
+ * block per page.
  * @pre ops::cuda::write_index_keys has written the index keys of the batch before this op runs on the stream, and qsa
  * reads the key groups after this op.
  * @pre Every block pointer plus index_key_offset and plus key_group_offset is a multiple of 16 bytes.
