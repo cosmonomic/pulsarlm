@@ -2,6 +2,7 @@
 
 #include "pulsarlm/model.hpp"
 #include "pulsarlm/models/linear.hpp"
+#include "pulsarlm/ops/activation.hpp"
 
 #include <ATen/core/Tensor.h>
 #include <c10/core/ScalarType.h>
@@ -13,9 +14,10 @@ namespace pulsarlm::models {
 
 /*!
  * @brief A Gated DeltaNet layer over one recurrent state layout, whose block holds the delta rule state and the input
- * window of the convolution, with the key heads and the value heads of this GPU.
+ * window of the convolution, with the key heads and the value heads of this GPU, and gate_activation as the activation
+ * of the output gate.
  */
-class gated_delta_net {
+template <ops::activation gate_activation> class gated_delta_net {
   public:
     struct weights {
         linear in_proj_qkv;  // [local conv channels, hidden dim], the local query, key and value rows
@@ -64,5 +66,8 @@ class gated_delta_net {
     std::int64_t state_offset;
     std::int64_t window_offset;
 };
+
+extern template class gated_delta_net<ops::activation::silu>;
+extern template class gated_delta_net<ops::activation::sigmoid>;
 
 }  // namespace pulsarlm::models

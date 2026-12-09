@@ -88,7 +88,7 @@ template <typename config_type> class qwen3_5_model final : public model {
     };
 
     struct linear_attention {
-        gated_delta_net delta_net;
+        gated_delta_net<ops::activation::silu> delta_net;
         row_parallel_linear out_proj;  // [hidden dim, local value heads × value head dim]
     };
 

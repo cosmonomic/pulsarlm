@@ -175,8 +175,10 @@ qwen3_5_mtp_model<config_type>::operator()(const batch& pass, const at::Tensor& 
     const at::Tensor gated = ops::cuda::sigmoid_gated(o, gate);
     x = x + this->o_proj(gated.view({o.size(0), -1}), this->comm);
     x = x + this->mlp(ops::cuda::rmsnorm(x, this->post_attention_layernorm, eps), this->comm);
+    const at::Tensor normed = ops::cuda::rmsnorm(x, this->norm, eps);
     return model_output{
-        .hidden = ops::cuda::rmsnorm(x, this->norm, eps),
+        .hidden = normed,
+        .draft_hidden = normed,
         .sequence_mass = at::Tensor(),
         .sequence_mass_norm = at::Tensor(),
     };

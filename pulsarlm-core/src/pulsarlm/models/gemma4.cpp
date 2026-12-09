@@ -427,8 +427,10 @@ model_output gemma4::operator()(const batch& b, c10::cuda::CUDAStream stream) {
         }
         x = x * weights.layer_scalar;
     }
+    const at::Tensor hidden = ops::cuda::rmsnorm(x, this->norm, eps);
     return model_output{
-        .hidden = ops::cuda::rmsnorm(x, this->norm, eps),
+        .hidden = hidden,
+        .draft_hidden = hidden,
         .sequence_mass = sequence_mass,
         .sequence_mass_norm = sequence_mass_norm,
     };

@@ -204,8 +204,8 @@ qwen3_5_model<config_type>::qwen3_5_model(
             layout_id_base += static_cast<std::uint32_t>(config.linear_n_value_heads * config.linear_n_value_heads);
             const std::int64_t value_rows = local_value_heads * config.linear_value_head_dim;
             return linear_attention{
-                .delta_net = gated_delta_net(
-                    gated_delta_net::weights{
+                .delta_net = gated_delta_net<ops::activation::silu>(
+                    gated_delta_net<ops::activation::silu>::weights{
                         .in_proj_qkv = device_linear(
                             linear_part("linear_attn.in_proj_qkv.weight", {local_channels, hidden_dim}),
                             config.fp8_weight_block,
@@ -342,6 +342,7 @@ model_output qwen3_5_model<config_type>::operator()(const batch& b, c10::cuda::C
     }
     return model_output{
         .hidden = hidden,
+        .draft_hidden = hidden,
         .sequence_mass = sequence_mass,
         .sequence_mass_norm = sequence_mass_norm,
     };

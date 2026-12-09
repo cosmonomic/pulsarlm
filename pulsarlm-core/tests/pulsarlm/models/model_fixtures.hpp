@@ -600,7 +600,7 @@ run_schedule(const any_model_config& config, const std::vector<weight_map>& weig
             at::Tensor draft_hidden;
             at::Tensor draft_logits;
             if (modules.draft_model) {
-                at::Tensor before = at::zeros_like(output.hidden);
+                at::Tensor before = at::zeros_like(output.draft_hidden);
                 for (std::size_t request = 0; request < step.size(); request++) {
                     const std::int64_t first_row = batch.request_offsets[request];
                     const std::int64_t count = batch.request_offsets[request + 1] - first_row;
@@ -610,8 +610,9 @@ run_schedule(const any_model_config& config, const std::vector<weight_map>& weig
                     if (previous_hidden[request].defined()) {
                         before[first_row].copy_(previous_hidden[request]);
                     }
-                    before.narrow(0, first_row + 1, count - 1).copy_(output.hidden.narrow(0, first_row, count - 1));
-                    previous_hidden[request] = output.hidden[first_row + count - 1].clone();
+                    before.narrow(0, first_row + 1, count - 1)
+                        .copy_(output.draft_hidden.narrow(0, first_row, count - 1));
+                    previous_hidden[request] = output.draft_hidden[first_row + count - 1].clone();
                 }
                 const model_output drafted = (*modules.draft_model)(batch.b, before, stream);
                 draft_hidden = drafted.hidden.cpu().to(at::kFloat);

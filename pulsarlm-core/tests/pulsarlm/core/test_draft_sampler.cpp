@@ -123,7 +123,7 @@ std::vector<std::vector<step_drafts>> run(std::int64_t size, const std::vector<d
             const draft_output drafted = drafts(
                 batch.b,
                 draft_inputs{
-                    .hidden = output.hidden,
+                    .draft_hidden = output.draft_hidden,
                     .next_tokens = ops::testing::int64_device(next_tokens),
                     .accepted_count = ops::testing::int32_device(accepted),
                     .reads_hidden_state_block = ops::testing::int64_device(reads).to(at::kBool),
@@ -148,7 +148,10 @@ std::vector<std::vector<step_drafts>> run(std::int64_t size, const std::vector<d
                 schedule,
                 std::vector<request_chunk>(requests, request_chunk{pass_first, last + 1})
             );
-            at::Tensor hidden = at::zeros({pass.b.request_token_ids.size(0), hidden_dim}, output.hidden.options());
+            at::Tensor hidden = at::zeros(
+                {pass.b.request_token_ids.size(0), hidden_dim},
+                output.draft_hidden.options()
+            );
             for (std::int64_t request = 0; request < requests; request++) {
                 const std::int64_t row = pass.request_offsets[static_cast<std::size_t>(request)];
                 const std::int64_t step_row = batch.request_offsets[static_cast<std::size_t>(request)];
@@ -156,11 +159,13 @@ std::vector<std::vector<step_drafts>> run(std::int64_t size, const std::vector<d
                     if (first > 0) {
                         hidden[row].copy_(previous_hidden[static_cast<std::size_t>(request)]);
                     }
-                    hidden.narrow(0, row + 1, last - first).copy_(output.hidden.narrow(0, step_row, last - first));
+                    hidden.narrow(0, row + 1, last - first)
+                        .copy_(output.draft_hidden.narrow(0, step_row, last - first));
                 } else {
-                    hidden.narrow(0, row, last - first).copy_(output.hidden.narrow(0, step_row, last - first));
+                    hidden.narrow(0, row, last - first).copy_(output.draft_hidden.narrow(0, step_row, last - first));
                 }
-                previous_hidden[static_cast<std::size_t>(request)] = output.hidden[step_row + last - first - 1].clone();
+                previous_hidden[static_cast<std::size_t>(request)] = output.draft_hidden[step_row + last - first - 1]
+                                                                         .clone();
             }
             model_schedule drafted_schedule = schedule;
             std::vector<at::Tensor> expected_tokens;
@@ -195,7 +200,7 @@ std::vector<std::vector<step_drafts>> run(std::int64_t size, const std::vector<d
                     drafted_schedule,
                     std::vector<request_chunk>(requests, request_chunk{last + 1 + draft, last + 2 + draft})
                 );
-                pass_hidden = passed.hidden.index_select(0, rows.narrow(0, 0, requests));
+                pass_hidden = passed.draft_hidden.index_select(0, rows.narrow(0, 0, requests));
                 pass_hidden = at::cat(
                     {pass_hidden,
                      at::zeros({pass.b.request_token_ids.size(0) - requests, hidden_dim}, pass_hidden.options())}

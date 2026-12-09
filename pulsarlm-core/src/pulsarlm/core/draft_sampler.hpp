@@ -18,9 +18,9 @@ namespace pulsarlm::core {
  */
 struct draft_inputs {
     /*!
-     * @brief The model_output::hidden of the step.
+     * @brief The model_output::draft_hidden of the step.
      */
-    at::Tensor hidden;  // [input tokens, hidden dim]
+    at::Tensor draft_hidden;  // [input tokens, draft hidden dim]
     /*!
      * @brief The token after the kept tokens of each request: the sampled token, or for a prefill chunk that is not the
      * last of its prompt, the next prompt token.

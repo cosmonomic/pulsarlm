@@ -9,7 +9,8 @@
 
 namespace pulsarlm::models {
 
-gated_delta_net::gated_delta_net(
+template <ops::activation gate_activation>
+gated_delta_net<gate_activation>::gated_delta_net(
     weights&& layer_weights,
     std::int64_t local_key_heads,
     std::int64_t key_head_dim,
@@ -39,7 +40,9 @@ gated_delta_net::gated_delta_net(
     descriptors.emplace_back(recurrent_state_block_descriptor{.bytes = offsets[2], .layout_id = layout_id});
 }
 
-at::Tensor gated_delta_net::operator()(const at::Tensor& h, const batch& b, at::Tensor& counters) const {
+template <ops::activation gate_activation>
+at::Tensor
+gated_delta_net<gate_activation>::operator()(const at::Tensor& h, const batch& b, at::Tensor& counters) const {
     const weights& w = this->layer_weights;
     const ops::cuda::recurrent_state_block_list blocks{
         .request_offsets = b.request_offsets,
@@ -50,7 +53,7 @@ at::Tensor gated_delta_net::operator()(const at::Tensor& h, const batch& b, at::
         .draft_slots = this->draft_slots,
     };
     const at::Tensor convolved = ops::cuda::causal_conv(w.in_proj_qkv.apply(h), w.conv, blocks, this->window_offset, 1);
-    return ops::cuda::gated_delta_rule<ops::activation::silu>(
+    return ops::cuda::gated_delta_rule<gate_activation>(
         convolved,
         w.in_proj_a.apply(h),
         w.in_proj_b.apply(h),
@@ -65,5 +68,8 @@ at::Tensor gated_delta_net::operator()(const at::Tensor& h, const batch& b, at::
         counters
     );
 }
+
+template class gated_delta_net<ops::activation::silu>;
+template class gated_delta_net<ops::activation::sigmoid>;
 
 }  // namespace pulsarlm::models

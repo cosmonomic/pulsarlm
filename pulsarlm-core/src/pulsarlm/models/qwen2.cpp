@@ -165,8 +165,10 @@ model_output qwen2::operator()(const batch& b, c10::cuda::CUDAStream stream) {
         x = x + weights.o_proj(o.view({tokens, query_rows}), this->comm);
         x = x + weights.mlp(ops::cuda::rmsnorm(x, weights.post_attention_layernorm, c.rms_norm_eps), this->comm);
     }
+    const at::Tensor hidden = ops::cuda::rmsnorm(x, this->norm, c.rms_norm_eps);
     return model_output{
-        .hidden = ops::cuda::rmsnorm(x, this->norm, c.rms_norm_eps),
+        .hidden = hidden,
+        .draft_hidden = hidden,
         .sequence_mass = sequence_mass,
         .sequence_mass_norm = sequence_mass_norm,
     };

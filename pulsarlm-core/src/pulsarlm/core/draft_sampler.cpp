@@ -90,7 +90,7 @@ draft_output draft_sampler::operator()(
     const auto page = static_cast<std::int64_t>(this->page_size);
     const std::int64_t requests = b.request_offsets.size(0) - 1;
     const std::int64_t tokens = b.request_token_ids.size(0);
-    const std::int64_t hidden_dim = inputs.hidden.size(1);
+    const std::int64_t hidden_dim = inputs.draft_hidden.size(1);
     const at::Tensor step_offsets = b.request_offsets.to(at::kLong);
     const at::Tensor active = (step_offsets.narrow(0, 1, requests) - step_offsets.narrow(0, 0, requests)) > 0;
     const at::Tensor kept = inputs.accepted_count.to(at::kLong);
@@ -119,13 +119,17 @@ draft_output draft_sampler::operator()(
         b.sequence_block_ptrs,
         0,
         hidden_dim,
-        inputs.hidden.scalar_type()
+        inputs.draft_hidden.scalar_type()
     );
     const at::Tensor before_rows = (step_offsets.index_select(0, owners) + input_index - 1).clamp(0, tokens - 1);
     const at::Tensor hidden = at::where(
         (valid & input_index.gt(0)).unsqueeze(1),
-        inputs.hidden.index_select(0, before_rows),
-        at::where(valid.unsqueeze(1), block_hidden.index_select(0, owners), at::zeros({1}, inputs.hidden.options()))
+        inputs.draft_hidden.index_select(0, before_rows),
+        at::where(
+            valid.unsqueeze(1),
+            block_hidden.index_select(0, owners),
+            at::zeros({1}, inputs.draft_hidden.options())
+        )
     );
 
     std::vector<at::Tensor> draft_tokens;
@@ -146,7 +150,7 @@ draft_output draft_sampler::operator()(
             break;
         }
         // The next pass runs on the draft token of each request, with the hidden state of the draft model before it.
-        const at::Tensor last_hidden = passed.hidden.index_select(0, last_rows);
+        const at::Tensor last_hidden = passed.draft_hidden.index_select(0, last_rows);
         pass_hidden = at::where(
             single_valid.unsqueeze(1),
             last_hidden.index_select(0, single_owners),

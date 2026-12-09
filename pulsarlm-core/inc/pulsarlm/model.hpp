@@ -92,11 +92,11 @@ struct draft_kv_block_descriptor {
 };
 
 /*!
- * @brief A layout of blocks that contain the final hidden state of the model at the last position of one page, which
- * the draft model reads.
+ * @brief A layout of blocks that contain the model_output::draft_hidden of the model at the last position of one page,
+ * which the draft model reads.
  *
- * The model reports this layout only when make_model builds it with a draft model and draft_slots is above 1. A block of this
- * layout stays as long as a block of one of followed_layout_ids for the same page stays.
+ * The model reports this layout only when make_model builds it with a draft model and draft_slots is above 1. A block of
+ * this layout stays as long as a block of one of followed_layout_ids for the same page stays.
  */
 struct hidden_state_block_descriptor {
     std::size_t bytes;
@@ -205,10 +205,14 @@ struct batch {
 
 struct model_output {
     /*!
-     * @brief The hidden state of each input token after the final norm, including the padding tokens. lm_head and
-     * the draft model read this tensor.
+     * @brief The hidden state of each input token that lm_head reads, including the padding tokens.
      */
     at::Tensor hidden;  // [input tokens, hidden dim]
+    /*!
+     * @brief The state of each input token that the draft model reads, including the padding tokens. The tensor is
+     * hidden itself unless the architecture gives the draft model another state.
+     */
+    at::Tensor draft_hidden;  // [input tokens, draft hidden dim]
     /*!
      * @brief The mass of the blocks of every kv layout, one segment per kv layout in the order of the layouts.
      *
@@ -250,7 +254,7 @@ class model {
      * @brief Queues the work of the batch on stream, and returns before the work runs.
      *
      * The call reads nothing on the host, so the shard can capture it in one CUDA graph per size bucket. When the
-     * model reports a hidden_state_block_descriptor, the call also writes the final hidden state of each input token
+     * model reports a hidden_state_block_descriptor, the call also writes the draft_hidden of each input token
      * at the last position of a page into the block of that layout for the page. The call can queue work on streams
      * of the model, and joins all of that work into stream before it returns.
      */
@@ -293,9 +297,10 @@ class draft_model {
      * weights of pass are empty and the pass measures no mass, so the mass and the norm in the result are undefined.
      *
      * @param pass One input token per request with a draft, with the block tensors of the step.
-     * @param hidden [input tokens of pass, hidden dim], the hidden state after the final norm at the position before
+     * @param hidden [input tokens of pass, draft hidden dim], the model_output::draft_hidden at the position before
      * each input token of pass, from the model or from the previous pass of the draft model.
-     * @return The hidden state of each input token after the final norm of the draft model, and undefined mass.
+     * @return The hidden state of each input token that lm_head reads, the state that the next pass reads, and
+     * undefined mass.
      */
     virtual model_output operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) = 0;
 };
