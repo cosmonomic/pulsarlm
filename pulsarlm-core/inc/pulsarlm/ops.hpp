@@ -11,6 +11,7 @@
 #include "pulsarlm/ops/cuda/gumbel_race.hpp"
 #include "pulsarlm/ops/cuda/hyper_connection.hpp"
 #include "pulsarlm/ops/cuda/marlin.hpp"
+#include "pulsarlm/ops/cuda/ngram_ids.hpp"
 #include "pulsarlm/ops/cuda/p2p_collectives.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
 #include "pulsarlm/ops/cuda/routed_experts.hpp"
