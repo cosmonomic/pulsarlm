@@ -9,6 +9,8 @@
 #include "pulsarlm/models/kv_layout_group.hpp"
 #include "pulsarlm/models/linear.hpp"
 #include "pulsarlm/models/qwen3_5_config.hpp"
+#include "pulsarlm/models/qwen3_5_moe_config.hpp"
+#include "pulsarlm/models/qwen3_5_moe_mlp.hpp"
 #include "pulsarlm/models/row_parallel_linear.hpp"
 #include "pulsarlm/models/vocab_parallel_embedding.hpp"
 #include "pulsarlm/ops/rope_parameters.hpp"
@@ -20,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -27,14 +30,20 @@
 namespace pulsarlm::models {
 
 /*!
- * @brief Qwen3.5: Gated DeltaNet layers and full attention layers with a gated query, zero-centered RMSNorms and a
- * SwiGLU MLP, with dense or fp8 linears.
+ * @brief Qwen3.5 and Qwen3.5-MoE: Gated DeltaNet layers and full attention layers with a gated query, zero-centered
+ * RMSNorms, and a SwiGLU MLP with dense or fp8 linears for qwen3_5_config or a qwen3_5_moe_mlp for qwen3_5_moe_config.
  *
  * With more than one GPU, each GPU holds the query heads, the KV heads, the key heads and value heads of the Gated
- * DeltaNet layers, the intermediate rows and the vocabulary rows of its rank.
+ * DeltaNet layers, the intermediate rows and the vocabulary rows of its rank, and either the intermediate rows of every
+ * expert or the experts of its rank.
  */
-class qwen3_5 final : public model {
+template <typename config_type> class qwen3_5_model final : public model {
   public:
+    using mlp_type = std::conditional_t<
+        std::is_same_v<config_type, qwen3_5_moe_config>,
+        qwen3_5_moe_mlp,
+        gated_mlp<ops::activation::silu>>;
+
     /*!
      * @param weights The weights with the names of Hugging Face under model.language_model, sliced for the rank of
      * comm. An fp8 linear has its scales beside it, named with the suffix _scale_inv.
@@ -43,8 +52,8 @@ class qwen3_5 final : public model {
      * @throws std::invalid_argument When a weight is missing or has another shape than config and the size of comm
      * give, or when an fp8 weight has no fp8_weight_block in config.
      */
-    qwen3_5(
-        const qwen3_5_config& config,
+    qwen3_5_model(
+        const config_type& config,
         const std::unordered_map<std::string, at::Tensor>& weights,
         communicator&& comm,
         std::int64_t page_size,
@@ -86,7 +95,7 @@ class qwen3_5 final : public model {
         at::Tensor input_layernorm;  // fp32 [hidden dim], 1 + weight
         at::Tensor post_attention_layernorm;  // fp32 [hidden dim], 1 + weight
         std::variant<full_attention, linear_attention> mixer;
-        gated_mlp<ops::activation::silu> mlp;
+        mlp_type mlp;
     };
 
     qwen3_5_config config;
@@ -103,5 +112,11 @@ class qwen3_5 final : public model {
     at::Tensor gqa_counters;  // int32, zero between the calls of gqa_attention
     at::Tensor delta_rule_counters;  // int32, zero between the calls of gated_delta_net
 };
+
+extern template class qwen3_5_model<qwen3_5_config>;
+extern template class qwen3_5_model<qwen3_5_moe_config>;
+
+using qwen3_5 = qwen3_5_model<qwen3_5_config>;
+using qwen3_5_moe = qwen3_5_model<qwen3_5_moe_config>;
 
 }  // namespace pulsarlm::models

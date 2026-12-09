@@ -1,10 +1,13 @@
 #pragma once
 
+#include "pulsarlm/communicator.hpp"
 #include "pulsarlm/models/attention_heads.hpp"
 #include "pulsarlm/models/fp8_block.hpp"
 #include "pulsarlm/models/gated_mlp.hpp"
 #include "pulsarlm/models/linear.hpp"
 #include "pulsarlm/models/qwen3_5_config.hpp"
+#include "pulsarlm/models/qwen3_5_moe_config.hpp"
+#include "pulsarlm/models/qwen3_5_moe_mlp.hpp"
 #include "pulsarlm/ops/rope_parameters.hpp"
 
 #include <ATen/core/Tensor.h>
@@ -18,6 +21,11 @@
 #include <utility>
 
 namespace pulsarlm::models {
+
+/*!
+ * @return The fields of config that Qwen3.5 and Qwen3.5-MoE share, as a qwen3_5_config without fp8 linears.
+ */
+qwen3_5_config qwen3_5_base_config(const qwen3_5_moe_config& config);
 
 /*!
  * @return fp32 1 + weight, the scale of a zero-centered RMSNorm.
@@ -74,6 +82,21 @@ gated_mlp<ops::activation::silu> swiglu_mlp(
     const std::optional<fp8_block>& block,
     std::int64_t hidden_dim,
     at::Device device
+);
+
+/*!
+ * @brief The MoE MLP named with prefix: the router gate, the routed experts experts.gate_up_proj and experts.down_proj,
+ * the shared expert shared_expert.* and its gate shared_expert_gate, with dense weights.
+ *
+ * @throws std::invalid_argument When a weight is missing or has other sizes than hidden_dim and the router give, or when
+ * the held experts are neither all experts nor their share over the GPUs of comm.
+ */
+qwen3_5_moe_mlp moe_mlp(
+    const std::unordered_map<std::string, at::Tensor>& weights,
+    const std::string& prefix,
+    std::int64_t top_k,
+    std::int64_t hidden_dim,
+    const communicator& comm
 );
 
 }  // namespace pulsarlm::models

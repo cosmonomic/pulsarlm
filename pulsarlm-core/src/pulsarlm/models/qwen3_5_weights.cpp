@@ -90,6 +90,26 @@ on_device(std::pair<at::Tensor, std::optional<at::Tensor>>&& weight, at::Device 
 
 }  // namespace
 
+qwen3_5_config qwen3_5_base_config(const qwen3_5_moe_config& config) {
+    return qwen3_5_config{
+        .vocab_size = config.vocab_size,
+        .hidden_size = config.hidden_size,
+        .layer_types = config.layer_types,
+        .n_heads = config.n_heads,
+        .n_kv_heads = config.n_kv_heads,
+        .head_dim = config.head_dim,
+        .rope_theta = config.rope_theta,
+        .partial_rotary_factor = config.partial_rotary_factor,
+        .linear_n_key_heads = config.linear_n_key_heads,
+        .linear_n_value_heads = config.linear_n_value_heads,
+        .linear_key_head_dim = config.linear_key_head_dim,
+        .linear_value_head_dim = config.linear_value_head_dim,
+        .linear_conv_kernel = config.linear_conv_kernel,
+        .rms_norm_eps = config.rms_norm_eps,
+        .fp8_weight_block = std::nullopt,
+    };
+}
+
 at::Tensor zero_centered(const at::Tensor& weight) {
     return weight.to(at::kFloat) + 1.0;
 }
@@ -225,6 +245,45 @@ gated_mlp<ops::activation::silu> swiglu_mlp(
             block,
             device
         )
+    );
+}
+
+qwen3_5_moe_mlp moe_mlp(
+    const std::unordered_map<std::string, at::Tensor>& weights,
+    const std::string& prefix,
+    std::int64_t top_k,
+    std::int64_t hidden_dim,
+    const communicator& comm
+) {
+    const at::Tensor router = required_weight(weights, model_name, prefix + "gate.weight");
+    const std::int64_t experts = router.dim() == 2 ? router.size(0) : 0;
+    const at::Tensor stored_gate_up = required_weight(weights, model_name, prefix + "experts.gate_up_proj");
+    const std::int64_t held = stored_gate_up.dim() == 3 ? stored_gate_up.size(0) : 0;
+    const std::int64_t expert_rows = stored_gate_up.dim() == 3 ? stored_gate_up.size(1) / 2 : 0;
+    const at::Tensor shared_gate = required_weight(weights, model_name, prefix + "shared_expert.gate_proj.weight");
+    const std::int64_t shared_rows = shared_gate.dim() == 2 ? shared_gate.size(0) : 0;
+    auto weight = [&](const std::string& name, at::IntArrayRef sizes) {
+        return shaped_weight(weights, model_name, prefix + name, sizes);
+    };
+    return qwen3_5_moe_mlp(
+        weight("gate.weight", {experts, hidden_dim}),
+        routed_expert_mlp<ops::activation::silu>(
+            weight("experts.gate_up_proj", {held, 2 * expert_rows, hidden_dim}),
+            weight("experts.down_proj", {held, hidden_dim, expert_rows}),
+            experts,
+            top_k,
+            comm
+        ),
+        gated_mlp<ops::activation::silu>(
+            linear::dense(
+                at::cat(
+                    {weight("shared_expert.gate_proj.weight", {shared_rows, hidden_dim}),
+                     weight("shared_expert.up_proj.weight", {shared_rows, hidden_dim})}
+                )
+            ),
+            linear::dense(weight("shared_expert.down_proj.weight", {hidden_dim, shared_rows}))
+        ),
+        weight("shared_expert_gate.weight", {1, hidden_dim})
     );
 }
 

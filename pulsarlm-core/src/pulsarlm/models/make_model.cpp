@@ -47,6 +47,48 @@ std::unique_ptr<model> make_dense(
     );
 }
 
+template <typename config_type>
+model_modules make_qwen3_5(
+    const config_type& config,
+    const std::unordered_map<std::string, at::Tensor>& weights,
+    communicator&& comm,
+    std::size_t page_size,
+    std::size_t draft_slots,
+    std::size_t max_running_requests,
+    std::size_t max_context_window
+) {
+    const bool drafts = weights.contains("mtp.fc.weight");
+    const at::Tensor head = weights.contains("lm_head.weight")
+        ? weights.at("lm_head.weight")
+        : models::required_weight(weights, "qwen3_5", "model.language_model.embed_tokens.weight");
+    auto lm_head = std::make_unique<models::vocab_parallel_lm_head>(head, std::nullopt, config.vocab_size, comm);
+    communicator draft_comm = comm;
+    auto model = std::make_unique<models::qwen3_5_model<config_type>>(
+        config,
+        weights,
+        std::move(comm),
+        static_cast<std::int64_t>(page_size),
+        static_cast<std::int64_t>(draft_slots),
+        static_cast<std::int64_t>(max_running_requests),
+        static_cast<std::int64_t>(max_context_window),
+        drafts && draft_slots > 1
+    );
+    std::unique_ptr<pulsarlm::draft_model> draft = drafts ? std::make_unique<models::qwen3_5_mtp_model<config_type>>(
+                                                                config,
+                                                                weights,
+                                                                model->block_descriptors(),
+                                                                std::move(draft_comm),
+                                                                static_cast<std::int64_t>(page_size),
+                                                                static_cast<std::int64_t>(max_context_window)
+                                                            )
+                                                          : nullptr;
+    return model_modules{
+        .model = std::move(model),
+        .lm_head = std::move(lm_head),
+        .draft_model = std::move(draft),
+    };
+}
+
 model_modules make_dense_model(
     const model_config& config,
     const std::unordered_map<std::string, at::Tensor>& weights,
@@ -159,39 +201,26 @@ model_modules make_model(
         };
     }
     if (const auto* qwen = std::get_if<models::qwen3_5_config>(&config)) {
-        const bool drafts = weights.contains("mtp.fc.weight");
-        const at::Tensor head = weights.contains("lm_head.weight")
-            ? weights.at("lm_head.weight")
-            : models::required_weight(weights, "qwen3_5", "model.language_model.embed_tokens.weight");
-        auto lm_head = std::make_unique<models::vocab_parallel_lm_head>(head, std::nullopt, qwen->vocab_size, comm);
-        communicator draft_comm = comm;
-        auto model = std::make_unique<models::qwen3_5>(
+        return make_qwen3_5(
             *qwen,
             weights,
             std::move(comm),
-            static_cast<std::int64_t>(page_size),
-            static_cast<std::int64_t>(draft_slots),
-            static_cast<std::int64_t>(max_running_requests),
-            static_cast<std::int64_t>(max_context_window),
-            drafts && draft_slots > 1
+            page_size,
+            draft_slots,
+            max_running_requests,
+            max_context_window
         );
-        std::unique_ptr<pulsarlm::draft_model> draft = drafts ? std::make_unique<models::qwen3_5_mtp>(
-                                                                    *qwen,
-                                                                    weights,
-                                                                    model->block_descriptors(),
-                                                                    std::move(draft_comm),
-                                                                    static_cast<std::int64_t>(page_size),
-                                                                    static_cast<std::int64_t>(max_context_window)
-                                                                )
-                                                              : nullptr;
-        return model_modules{
-            .model = std::move(model),
-            .lm_head = std::move(lm_head),
-            .draft_model = std::move(draft),
-        };
     }
-    if (std::holds_alternative<models::qwen3_5_moe_config>(config)) {
-        throw not_ported("qwen3_5_moe");
+    if (const auto* qwen = std::get_if<models::qwen3_5_moe_config>(&config)) {
+        return make_qwen3_5(
+            *qwen,
+            weights,
+            std::move(comm),
+            page_size,
+            draft_slots,
+            max_running_requests,
+            max_context_window
+        );
     }
     throw not_ported("qwen4_exp");
 }

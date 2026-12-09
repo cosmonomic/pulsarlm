@@ -49,51 +49,82 @@ at::Tensor embedding_weight(const std::unordered_map<std::string, at::Tensor>& w
     return required_weight(weights, model_name, "model.language_model.embed_tokens.weight");
 }
 
+const qwen3_5_config& base_config(const qwen3_5_config& config) {
+    return config;
+}
+
+qwen3_5_config base_config(const qwen3_5_moe_config& config) {
+    return qwen3_5_base_config(config);
+}
+
+gated_mlp<ops::activation::silu> layer_mlp(
+    const std::unordered_map<std::string, at::Tensor>& weights,
+    const qwen3_5_config& config,
+    at::Device device,
+    const communicator&
+) {
+    return swiglu_mlp(weights, layer_prefix + "mlp.", config.fp8_weight_block, config.hidden_size, device);
+}
+
+qwen3_5_moe_mlp layer_mlp(
+    const std::unordered_map<std::string, at::Tensor>& weights,
+    const qwen3_5_moe_config& config,
+    at::Device,
+    const communicator& comm
+) {
+    return moe_mlp(weights, layer_prefix + "mlp.", config.num_experts_per_tok, config.hidden_size, comm);
+}
+
 }  // namespace
 
-qwen3_5_mtp::qwen3_5_mtp(
-    const qwen3_5_config& config,
+template <typename config_type>
+qwen3_5_mtp_model<config_type>::qwen3_5_mtp_model(
+    const config_type& model_config,
     const std::unordered_map<std::string, at::Tensor>& weights,
     std::span<const block_descriptor> model_descriptors,
     communicator&& comm,
     std::int64_t page_size,
     std::int64_t max_context_window
 )
-: config(config),
+: config(base_config(model_config)),
   comm(std::move(comm)),
-  heads(config.n_heads, config.n_kv_heads, this->comm),
+  heads(this->config.n_heads, this->config.n_kv_heads, this->comm),
   descriptors(model_descriptors.begin(), model_descriptors.end()),
   model_layouts(model_descriptors.size()),
   embed_tokens(embedding_weight(weights), this->comm),
   pre_fc_norm_embedding(
-      zero_centered(shaped_weight(weights, model_name, "mtp.pre_fc_norm_embedding.weight", {config.hidden_size}))
+      zero_centered(shaped_weight(weights, model_name, "mtp.pre_fc_norm_embedding.weight", {this->config.hidden_size}))
   ),
   pre_fc_norm_hidden(
-      zero_centered(shaped_weight(weights, model_name, "mtp.pre_fc_norm_hidden.weight", {config.hidden_size}))
+      zero_centered(shaped_weight(weights, model_name, "mtp.pre_fc_norm_hidden.weight", {this->config.hidden_size}))
   ),
-  fc(shaped_weight(weights, model_name, "mtp.fc.weight", {config.hidden_size, 2 * config.hidden_size})),
-  input_layernorm(
-      zero_centered(shaped_weight(weights, model_name, layer_prefix + "input_layernorm.weight", {config.hidden_size}))
-  ),
+  fc(shaped_weight(weights, model_name, "mtp.fc.weight", {this->config.hidden_size, 2 * this->config.hidden_size})),
+  input_layernorm(zero_centered(
+      shaped_weight(weights, model_name, layer_prefix + "input_layernorm.weight", {this->config.hidden_size})
+  )),
   post_attention_layernorm(zero_centered(
-      shaped_weight(weights, model_name, layer_prefix + "post_attention_layernorm.weight", {config.hidden_size})
+      shaped_weight(weights, model_name, layer_prefix + "post_attention_layernorm.weight", {this->config.hidden_size})
   )),
   qkv_proj(gated_query_qkv_proj(
       weights,
       layer_prefix + "self_attn.",
-      config,
+      this->config,
       this->heads,
-      config.hidden_size,
-      qwen3_5_rope_permutation(config, embedding_weight(weights).device())
+      this->config.hidden_size,
+      qwen3_5_rope_permutation(this->config, embedding_weight(weights).device())
   )),
-  q_norm(zero_centered(shaped_weight(weights, model_name, layer_prefix + "self_attn.q_norm.weight", {config.head_dim}))
-             .index_select(0, qwen3_5_rope_permutation(config, embedding_weight(weights).device()))),
-  k_norm(zero_centered(shaped_weight(weights, model_name, layer_prefix + "self_attn.k_norm.weight", {config.head_dim}))
-             .index_select(0, qwen3_5_rope_permutation(config, embedding_weight(weights).device()))),
+  q_norm(zero_centered(
+             shaped_weight(weights, model_name, layer_prefix + "self_attn.q_norm.weight", {this->config.head_dim})
+  )
+             .index_select(0, qwen3_5_rope_permutation(this->config, embedding_weight(weights).device()))),
+  k_norm(zero_centered(
+             shaped_weight(weights, model_name, layer_prefix + "self_attn.k_norm.weight", {this->config.head_dim})
+  )
+             .index_select(0, qwen3_5_rope_permutation(this->config, embedding_weight(weights).device()))),
   layouts(
       kv_layout_group::draft(
           this->heads,
-          config.head_dim,
+          this->config.head_dim,
           embedding_weight(weights).scalar_type(),
           page_size,
           first_free_layout_id(model_descriptors),
@@ -101,31 +132,32 @@ qwen3_5_mtp::qwen3_5_mtp(
           this->descriptors
       )
   ),
-  attention(qwen3_5_rope(config), 1.0 / std::sqrt(static_cast<double>(config.head_dim)), max_context_window),
+  attention(
+      qwen3_5_rope(this->config),
+      1.0 / std::sqrt(static_cast<double>(this->config.head_dim)),
+      max_context_window
+  ),
   o_proj(device_linear(
       linear_weight(
           weights,
           model_name,
           layer_prefix + "self_attn.o_proj.weight",
-          {config.hidden_size, this->heads.local_query_heads * config.head_dim}
+          {this->config.hidden_size, this->heads.local_query_heads * this->config.head_dim}
       ),
-      config.fp8_weight_block,
+      this->config.fp8_weight_block,
       embedding_weight(weights).device()
   )),
-  mlp(swiglu_mlp(
-      weights,
-      layer_prefix + "mlp.",
-      config.fp8_weight_block,
-      config.hidden_size,
-      embedding_weight(weights).device()
-  )),
-  norm(zero_centered(shaped_weight(weights, model_name, "mtp.norm.weight", {config.hidden_size}))) {}
+  mlp(layer_mlp(weights, model_config, embedding_weight(weights).device(), this->comm)),
+  norm(zero_centered(shaped_weight(weights, model_name, "mtp.norm.weight", {this->config.hidden_size}))) {}
 
-std::span<const block_descriptor> qwen3_5_mtp::block_descriptors() const {
+template <typename config_type>
+std::span<const block_descriptor> qwen3_5_mtp_model<config_type>::block_descriptors() const {
     return std::span<const block_descriptor>(this->descriptors).subspan(this->model_layouts);
 }
 
-model_output qwen3_5_mtp::operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) {
+template <typename config_type>
+model_output
+qwen3_5_mtp_model<config_type>::operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) {
     c10::cuda::CUDAStreamGuard guard(stream);
     const double eps = this->config.rms_norm_eps;
     const at::Tensor embedded = ops::cuda::rmsnorm(
@@ -149,5 +181,8 @@ model_output qwen3_5_mtp::operator()(const batch& pass, const at::Tensor& hidden
         .sequence_mass_norm = at::Tensor(),
     };
 }
+
+template class qwen3_5_mtp_model<qwen3_5_config>;
+template class qwen3_5_mtp_model<qwen3_5_moe_config>;
 
 }  // namespace pulsarlm::models

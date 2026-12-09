@@ -1,5 +1,5 @@
 """Each GPU's part of a checkpoint's weights under tensor parallelism, as vLLM
-v0.31.0 splits dense models, Gemma 4, Qwen3.5 and Qwen4-Exp: GPU rank of size
+v0.31.0 splits dense models, Gemma 4, Qwen3.5, Qwen3.5-MoE and Qwen4-Exp: GPU rank of size
 holds the rank-th of size equal parts of each split dimension, and every other
 weight whole. Under expert parallelism, a GPU holds the rank-th of size equal
 parts of the routed experts, each whole."""
@@ -23,9 +23,18 @@ from pulsarlm.checkpoint import (
 from pulsarlm.safetensors_file import SafetensorsFile
 
 # Architectures whose query projection holds a query and a gate row block per head.
-_GATED_QUERY_ARCHITECTURES = ("qwen3_5", "qwen3_5_text", "qwen4_exp")
-_SPLIT_ARCHITECTURES = DENSE + GEMMA4 + _GATED_QUERY_ARCHITECTURES
-_EXPERT_PARALLEL_ARCHITECTURES = GEMMA4 + ("qwen4_exp",)
+_GATED_QUERY_ARCHITECTURES = (
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "qwen4_exp",
+)
+_EXPERT_PARALLEL_ARCHITECTURES = GEMMA4 + (
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "qwen4_exp",
+)
 _GEMMA4_LAYER = re.compile(r"model\.language_model\.layers\.(\d+)\.")
 _NGRAM_SHARD = re.compile(r"(.*ngram_embedding\.)shard_(\d+)\.weight")
 _SCALE_SUFFIX = "_scale_inv"
@@ -306,10 +315,6 @@ def rank_weights(
     """GPU rank's part of each weight in files, on the host, one at a time. A PLE
     layer's n-gram table is one shard_0 of its rows of the table its shards make
     up."""
-    if config.architecture not in _SPLIT_ARCHITECTURES:
-        raise PulsarLMModelLoadingError(
-            f"{config.architecture} models do not split across GPUs"
-        )
     if expert_parallel and config.architecture not in _EXPERT_PARALLEL_ARCHITECTURES:
         raise PulsarLMModelLoadingError(
             f"{config.architecture} models do not split their experts across GPUs"

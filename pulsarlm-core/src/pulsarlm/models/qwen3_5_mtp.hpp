@@ -7,7 +7,9 @@
 #include "pulsarlm/models/gated_mlp.hpp"
 #include "pulsarlm/models/kv_layout_group.hpp"
 #include "pulsarlm/models/linear.hpp"
+#include "pulsarlm/models/qwen3_5.hpp"
 #include "pulsarlm/models/qwen3_5_config.hpp"
+#include "pulsarlm/models/qwen3_5_moe_config.hpp"
 #include "pulsarlm/models/row_parallel_linear.hpp"
 #include "pulsarlm/models/vocab_parallel_embedding.hpp"
 #include "pulsarlm/ops/rope_parameters.hpp"
@@ -25,11 +27,14 @@
 namespace pulsarlm::models {
 
 /*!
- * @brief The multi-token prediction layer of Qwen3.5: the normed embedding of the input token and the normed hidden
- * state before it through fc, one gated full attention layer over draft kv layouts, a SwiGLU MLP and a final norm.
+ * @brief The multi-token prediction layer of Qwen3.5 and Qwen3.5-MoE: the normed embedding of the input token and the
+ * normed hidden state before it through fc, one gated full attention layer over draft kv layouts, the MLP of the model
+ * and a final norm.
  */
-class qwen3_5_mtp final : public draft_model {
+template <typename config_type> class qwen3_5_mtp_model final : public draft_model {
   public:
+    using mlp_type = typename qwen3_5_model<config_type>::mlp_type;
+
     /*!
      * @param weights The weights named mtp.*, and model.language_model.embed_tokens.weight, which the draft model
      * shares with the model, sliced for the rank of comm.
@@ -38,8 +43,8 @@ class qwen3_5_mtp final : public draft_model {
      * @throws std::invalid_argument When a weight is missing or has another shape than config and the size of comm
      * give.
      */
-    qwen3_5_mtp(
-        const qwen3_5_config& config,
+    qwen3_5_mtp_model(
+        const config_type& config,
         const std::unordered_map<std::string, at::Tensor>& weights,
         std::span<const block_descriptor> model_descriptors,
         communicator&& comm,
@@ -70,8 +75,14 @@ class qwen3_5_mtp final : public draft_model {
     kv_layout_group layouts;
     draft_gqa_attention attention;
     row_parallel_linear o_proj;  // [hidden dim, local query heads × head_dim]
-    gated_mlp<ops::activation::silu> mlp;
+    mlp_type mlp;
     at::Tensor norm;  // fp32 [hidden dim], 1 + weight
 };
+
+extern template class qwen3_5_mtp_model<qwen3_5_config>;
+extern template class qwen3_5_mtp_model<qwen3_5_moe_config>;
+
+using qwen3_5_mtp = qwen3_5_mtp_model<qwen3_5_config>;
+using qwen3_5_moe_mtp = qwen3_5_mtp_model<qwen3_5_moe_config>;
 
 }  // namespace pulsarlm::models

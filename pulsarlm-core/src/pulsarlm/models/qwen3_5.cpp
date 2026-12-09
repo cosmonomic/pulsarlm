@@ -59,10 +59,41 @@ at::Tensor embedding_weight(
     return weight;
 }
 
+const qwen3_5_config& base_config(const qwen3_5_config& config) {
+    return config;
+}
+
+qwen3_5_config base_config(const qwen3_5_moe_config& config) {
+    return qwen3_5_base_config(config);
+}
+
+gated_mlp<ops::activation::silu> layer_mlp(
+    const std::unordered_map<std::string, at::Tensor>& weights,
+    const std::string& prefix,
+    const qwen3_5_config& config,
+    std::int64_t hidden_dim,
+    at::Device device,
+    const communicator&
+) {
+    return swiglu_mlp(weights, prefix, config.fp8_weight_block, hidden_dim, device);
+}
+
+qwen3_5_moe_mlp layer_mlp(
+    const std::unordered_map<std::string, at::Tensor>& weights,
+    const std::string& prefix,
+    const qwen3_5_moe_config& config,
+    std::int64_t hidden_dim,
+    at::Device,
+    const communicator& comm
+) {
+    return moe_mlp(weights, prefix, config.num_experts_per_tok, hidden_dim, comm);
+}
+
 }  // namespace
 
-qwen3_5::qwen3_5(
-    const qwen3_5_config& config,
+template <typename config_type>
+qwen3_5_model<config_type>::qwen3_5_model(
+    const config_type& model_config,
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
     std::int64_t page_size,
@@ -71,13 +102,14 @@ qwen3_5::qwen3_5(
     std::int64_t max_context_window,
     bool writes_hidden_states
 )
-: config(config),
+: config(base_config(model_config)),
   comm(std::move(comm)),
-  heads(config.n_heads, config.n_kv_heads, this->comm),
-  rope(qwen3_5_rope(config)),
+  heads(this->config.n_heads, this->config.n_kv_heads, this->comm),
+  rope(qwen3_5_rope(this->config)),
   page_size(page_size),
   draft_slots(draft_slots),
-  embed_tokens(embedding_weight(weights, config.vocab_size, this->comm), this->comm) {
+  embed_tokens(embedding_weight(weights, this->config.vocab_size, this->comm), this->comm) {
+    const qwen3_5_config& config = this->config;
     const at::Tensor embedding = weights.at(text_weight_name("embed_tokens.weight"));
     const at::ScalarType dtype = embedding.scalar_type();
     const at::Device device = embedding.device();
@@ -211,7 +243,7 @@ qwen3_5::qwen3_5(
                 .input_layernorm = zero_centered(weight("input_layernorm.weight", {hidden_dim})),
                 .post_attention_layernorm = zero_centered(weight("post_attention_layernorm.weight", {hidden_dim})),
                 .mixer = std::move(mixer),
-                .mlp = swiglu_mlp(weights, prefix + "mlp.", config.fp8_weight_block, hidden_dim, device),
+                .mlp = layer_mlp(weights, prefix + "mlp.", model_config, hidden_dim, device, this->comm),
             }
         );
     }
@@ -239,11 +271,13 @@ qwen3_5::qwen3_5(
     );
 }
 
-std::span<const block_descriptor> qwen3_5::block_descriptors() const {
+template <typename config_type>
+std::span<const block_descriptor> qwen3_5_model<config_type>::block_descriptors() const {
     return this->descriptors;
 }
 
-model_output qwen3_5::operator()(const batch& b, c10::cuda::CUDAStream stream) {
+template <typename config_type>
+model_output qwen3_5_model<config_type>::operator()(const batch& b, c10::cuda::CUDAStream stream) {
     c10::cuda::CUDAStreamGuard guard(stream);
     const qwen3_5_config& c = this->config;
     const double eps = c.rms_norm_eps;
@@ -297,5 +331,8 @@ model_output qwen3_5::operator()(const batch& b, c10::cuda::CUDAStream stream) {
         .sequence_mass_norm = sequence_mass_norm,
     };
 }
+
+template class qwen3_5_model<qwen3_5_config>;
+template class qwen3_5_model<qwen3_5_moe_config>;
 
 }  // namespace pulsarlm::models
