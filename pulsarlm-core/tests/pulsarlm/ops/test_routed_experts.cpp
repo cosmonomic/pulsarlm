@@ -10,6 +10,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <cmath>
+#include <stdexcept>
 #include <cstdint>
 #include <tuple>
 
@@ -29,7 +30,15 @@ at::TensorOptions cuda(at::ScalarType dtype) {
 }
 
 at::Tensor activated(const at::Tensor& x, pulsarlm::ops::activation activation) {
-    return activation == pulsarlm::ops::activation::silu ? at::silu(x) : at::gelu(x, "tanh");
+    switch (activation) {
+    case pulsarlm::ops::activation::silu:
+        return at::silu(x);
+    case pulsarlm::ops::activation::gelu_tanh:
+        return at::gelu(x, "tanh");
+    case pulsarlm::ops::activation::sigmoid:
+        return at::sigmoid(x);
+    }
+    throw std::logic_error("an activation without a reference");
 }
 
 at::Tensor reference(
@@ -65,7 +74,8 @@ at::Tensor routed_experts(
     const at::Tensor& down_proj,
     const at::Tensor& counters
 ) {
-    if (activation == pulsarlm::ops::activation::silu) {
+    switch (activation) {
+    case pulsarlm::ops::activation::silu:
         return pulsarlm::ops::cuda::routed_experts<pulsarlm::ops::activation::silu>(
             h,
             top_experts,
@@ -74,15 +84,19 @@ at::Tensor routed_experts(
             down_proj,
             counters
         );
+    case pulsarlm::ops::activation::gelu_tanh:
+        return pulsarlm::ops::cuda::routed_experts<pulsarlm::ops::activation::gelu_tanh>(
+            h,
+            top_experts,
+            top_weights,
+            gate_up_proj,
+            down_proj,
+            counters
+        );
+    case pulsarlm::ops::activation::sigmoid:
+        break;
     }
-    return pulsarlm::ops::cuda::routed_experts<pulsarlm::ops::activation::gelu_tanh>(
-        h,
-        top_experts,
-        top_weights,
-        gate_up_proj,
-        down_proj,
-        counters
-    );
+    throw std::logic_error("routed_experts has no instance for this activation");
 }
 
 std::tuple<at::Tensor, at::Tensor> routing(int64_t tokens, int64_t top_k) {
