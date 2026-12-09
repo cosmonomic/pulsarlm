@@ -113,6 +113,9 @@ class gemma4 final : public model {
     std::optional<vocab_parallel_embedding> embed_tokens_per_layer;
     at::Tensor per_layer_model_projection;  // [layers × per-layer input size, hidden dim], undefined without them
     at::Tensor per_layer_projection_norm;  // [per-layer input size], undefined without per-layer inputs
+    at::Tensor sliding_ones;  // [head_dim], the weight of the RMSNorm of the values of a sliding window layer
+    at::Tensor full_ones;  // [global_head_dim], the weight of the RMSNorm of the values of a full attention layer
+    at::Tensor hidden_ones;  // [hidden dim], the weight of the RMSNorm of the router input
     std::vector<layer> layers;
     at::Tensor gqa_counters;  // int32, zero between the calls of gqa_attention
     at::Tensor expert_counters;  // int32, zero between the calls of routed_expert_mlp, undefined without experts

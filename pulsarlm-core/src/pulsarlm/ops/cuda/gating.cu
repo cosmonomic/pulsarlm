@@ -67,9 +67,10 @@ __global__ void sigmoid_gated(
     ));
 }
 
-// One thread per output element: silu of the gate half, rounded, times the up half, rounded.
-template <typename scalar_type>
-__global__ void silu_mul(const scalar_type* __restrict__ x, scalar_type* __restrict__ y, int64_t tokens, int64_t n) {
+// One thread per output element: the activation of the gate half, rounded, times the up half, rounded.
+template <typename scalar_type, float (*activation)(float)>
+__global__ void
+activation_mul(const scalar_type* __restrict__ x, scalar_type* __restrict__ y, int64_t tokens, int64_t n) {
     wait_for_prior_kernels();
     allow_next_kernel();
     const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -79,7 +80,7 @@ __global__ void silu_mul(const scalar_type* __restrict__ x, scalar_type* __restr
     const int64_t token = index / n;
     const int64_t i = index % n;
     const float gate = static_cast<float>(x[token * 2 * n + i]);
-    const float activated = rounded<scalar_type>(silu(gate));
+    const float activated = rounded<scalar_type>(activation(gate));
     y[index] = static_cast<scalar_type>(__fmul_rn(activated, static_cast<float>(x[token * 2 * n + n + i])));
 }
 
@@ -157,11 +158,14 @@ at::Tensor sigmoid_gated(const at::Tensor& y, const at::Tensor& gate_logits) {
     return out;
 }
 
-at::Tensor silu_mul(const at::Tensor& x) {
-    check_on_current_device("silu_mul", {x});
+namespace {
+
+template <float (*activation)(float)> at::Tensor activation_mul(const char* name, const at::Tensor& x) {
+    check_on_current_device(name, {x});
     TORCH_CHECK(
         x.is_cuda() && x.dim() == 2 && x.is_contiguous() && x.size(1) % 2 == 0,
-        "silu_mul: x must be contiguous CUDA [tokens, 2 * n]"
+        name,
+        ": x must be contiguous CUDA [tokens, 2 * n]"
     );
     const int64_t tokens = x.size(0);
     const int64_t n = x.size(1) / 2;
@@ -169,9 +173,9 @@ at::Tensor silu_mul(const at::Tensor& x) {
     if (y.numel() == 0) {
         return y;
     }
-    dispatch<floating_dtypes>("silu_mul", {x.scalar_type()}, [&](auto dtype) {
+    dispatch<floating_dtypes>(name, {x.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch<&kernel::silu_mul<scalar_type>>(
+        launch<&kernel::activation_mul<scalar_type, activation>>(
             dependent,
             cta_count(y.numel(), cta_threads),
             cta_threads,
@@ -183,6 +187,16 @@ at::Tensor silu_mul(const at::Tensor& x) {
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
     return y;
+}
+
+}  // namespace
+
+at::Tensor silu_mul(const at::Tensor& x) {
+    return activation_mul<kernel::silu>("silu_mul", x);
+}
+
+at::Tensor gelu_tanh_mul(const at::Tensor& x) {
+    return activation_mul<kernel::gelu_tanh>("gelu_tanh_mul", x);
 }
 
 }  // namespace pulsarlm::ops::cuda

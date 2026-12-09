@@ -1,5 +1,6 @@
 #include "pulsarlm/model.hpp"
 
+#include "pulsarlm/models/gemma4.hpp"
 #include "pulsarlm/models/llama.hpp"
 #include "pulsarlm/models/qwen2.hpp"
 #include "pulsarlm/models/qwen3.hpp"
@@ -141,8 +142,28 @@ model_modules make_model(
             max_context_window
         );
     }
-    if (std::holds_alternative<models::gemma4_config>(config)) {
-        throw not_ported("gemma4");
+    if (const auto* gemma = std::get_if<models::gemma4_config>(&config)) {
+        auto lm_head = std::make_unique<models::rms_norm_lm_head>(
+            models::required_weight(weights, "gemma4", "model.language_model.norm.weight"),
+            models::required_weight(weights, "gemma4", "model.language_model.embed_tokens.weight"),
+            gemma->rms_norm_eps,
+            gemma->final_logit_softcapping,
+            gemma->vocab_size,
+            comm
+        );
+        return model_modules{
+            .model = std::make_unique<models::gemma4>(
+                *gemma,
+                weights,
+                std::move(comm),
+                static_cast<std::int64_t>(page_size),
+                static_cast<std::int64_t>(draft_slots),
+                static_cast<std::int64_t>(max_running_requests),
+                static_cast<std::int64_t>(max_context_window)
+            ),
+            .lm_head = std::move(lm_head),
+            .draft_model = nullptr,
+        };
     }
     if (std::holds_alternative<models::qwen3_5_config>(config)) {
         throw not_ported("qwen3_5");

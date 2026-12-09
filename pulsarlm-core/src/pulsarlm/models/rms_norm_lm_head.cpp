@@ -30,7 +30,11 @@ at::Tensor
 rms_norm_lm_head::operator()(const at::Tensor& hidden, const at::Tensor& rows, c10::cuda::CUDAStream stream) {
     c10::cuda::CUDAStreamGuard guard(stream);
     const at::Tensor normed = ops::cuda::rmsnorm(hidden.index_select(0, rows), this->norm, this->eps);
-    return at::linear(normed, this->head);
+    at::Tensor logits = at::linear(normed, this->head);
+    if (this->softcap) {
+        logits = at::tanh(logits / *this->softcap) * *this->softcap;
+    }
+    return logits;
 }
 
 std::pair<std::int64_t, std::int64_t> rms_norm_lm_head::vocab_rows() const {

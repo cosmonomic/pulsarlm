@@ -46,13 +46,7 @@ namespace kernel {
 
 // at::silu and at::gelu(x, "tanh") in fp32.
 __device__ __forceinline__ float activated(float x, expert_activation activation) {
-    if (activation == expert_activation::silu) {
-        return silu(x);
-    }
-    constexpr float beta = M_SQRT2 * M_2_SQRTPI * 0.5f;
-    constexpr float kappa = 0.044715f;
-    const float cube = x * x * x;
-    return 0.5f * x * (1.0f + tanhf(beta * (x + kappa * cube)));
+    return activation == expert_activation::silu ? silu(x) : gelu_tanh(x);
 }
 
 __device__ void warp_argmax(float& value, int& index) {
@@ -873,6 +867,14 @@ routed_experts_counters(int64_t tokens, int64_t top_k, int64_t held_experts, int
     const int64_t max_tiles = count_max_tiles(assignments, held_experts);
     const bool split = gate_up_splits(max_tiles, intermediate, hidden).first > 1;
     return std::max<int64_t>(1, split ? max_tiles * gate_up_column_blocks(intermediate) : 0);
+}
+
+int64_t routed_experts_max_counters(int64_t held_experts, int64_t intermediate, int64_t hidden) {
+    TORCH_CHECK(
+        held_experts >= 1 && intermediate >= 1 && hidden >= 1,
+        "routed_experts_max_counters: held_experts, intermediate and hidden must be at least 1"
+    );
+    return std::max<int64_t>(1, sm_count());
 }
 
 at::Tensor routed_experts(
