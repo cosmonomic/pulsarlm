@@ -9,6 +9,11 @@
 namespace pulsarlm::ops::cuda {
 
 /*!
+ * @brief The largest input window, (kernel - 1) × dilation, that causal_conv supports.
+ */
+inline constexpr std::int64_t max_causal_conv_window = 16;
+
+/*!
  * @brief Queues on the current stream the silu of the causal depthwise convolution of the input tokens of a batch,
  * continuing from the input window of each request, and writes the input windows after the input tokens into the
  * blocks of the request.
@@ -35,7 +40,7 @@ namespace pulsarlm::ops::cuda {
  * @param dilation The number of tokens between two taps of the convolution.
  * @pre Every block pointer plus window_offset is a multiple of 16 bytes.
  * @pre Every request with input tokens has the blocks that blocks describes in the row.
- * @pre window is at most 16.
+ * @pre window is at most max_causal_conv_window.
  * @return [input tokens, channels], the outputs in the dtype of x. The rows of the padding tokens have undefined
  * contents.
  * @throws c10::Error When a tensor has another dtype, shape or device, or is not contiguous where required.

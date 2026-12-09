@@ -50,7 +50,8 @@ template <typename config_type> class qwen3_5_model final : public model {
      * @param writes_hidden_states Whether the model reports a hidden_state_block_descriptor and writes the hidden
      * state at each page end into it, which make_model sets when it builds a draft model and draft_slots is above 1.
      * @throws std::invalid_argument When a weight is missing or has another shape than config and the size of comm
-     * give, or when an fp8 weight has no fp8_weight_block in config.
+     * give, when an fp8 weight has no fp8_weight_block in config, or when linear_conv_kernel - 1 exceeds
+     * ops::cuda::max_causal_conv_window.
      */
     qwen3_5_model(
         const config_type& config,
