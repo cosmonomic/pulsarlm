@@ -117,6 +117,16 @@ using block_descriptor = std::variant<
     hidden_state_block_descriptor>;
 
 /*!
+ * @brief Checks the block descriptors that a model and its draft model report on one GPU.
+ *
+ * @param descriptors The descriptors of the model followed by the descriptors of the draft model.
+ * @return true when the bytes of every descriptor are a positive multiple of 16, every layout id belongs to one
+ * descriptor only, every followed layout id names a descriptor of descriptors, and every chain of followed layouts
+ * has at most 2 links. A cycle of followed layouts is a chain with more than 2 links.
+ */
+bool check_block_descriptors(std::span<const block_descriptor> descriptors);
+
+/*!
  * @brief Places tensors one after another in a block. Each tensor starts at the smallest multiple of 16 bytes that is
  * not before the end of the previous tensor.
  *
@@ -247,7 +257,7 @@ class model {
      * model to its keys and values, and from those to the keys and values of the model. The engine throws
      * std::invalid_argument at construction when a chain is longer or when a followed layout id names no layout on
      * this GPU. The engine also throws std::invalid_argument at construction when the bytes of a descriptor are not a
-     * positive multiple of 16.
+     * positive multiple of 16, or when two descriptors of the model and the draft model have the same layout id.
      */
     virtual std::span<const block_descriptor> block_descriptors() const = 0;
     /*!
