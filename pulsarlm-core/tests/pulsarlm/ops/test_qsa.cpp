@@ -14,10 +14,14 @@ TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs over se
         SKIP("no CUDA device");
     }
     at::manual_seed(26);
-    const attention_case c = chunked_qsa_case();
-    const attention_batch b(c);
-    const expected_mass layout = make_expected_mass(b);
-    require_bitwise_equal(b, run_qsa(b, layout), run_qsa(b, layout));
+    for (at::ScalarType dtype : {at::kBFloat16, at::kFloat}) {
+        CAPTURE(dtype);
+        attention_case c = chunked_qsa_case();
+        c.dtype = dtype;
+        const attention_batch b(c);
+        const expected_mass layout = make_expected_mass(b);
+        require_bitwise_equal(b, run_qsa(b, layout), run_qsa(b, layout));
+    }
 }
 
 TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs, and draft_qsa returns the output of qsa") {

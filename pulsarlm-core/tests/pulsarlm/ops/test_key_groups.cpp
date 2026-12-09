@@ -183,6 +183,7 @@ TEST_CASE("qsa selects the complete key groups with the lowest positions when ev
     }
     at::manual_seed(11);
     check_qsa(qsa_case(at::kBFloat16, index_fill_type::zero_queries, 2));
+    check_qsa(qsa_case(at::kFloat, index_fill_type::zero_queries, 2));
 }
 
 TEST_CASE("qsa attends every earlier key when top_key_groups exceeds the number of complete key groups") {
@@ -191,6 +192,7 @@ TEST_CASE("qsa attends every earlier key when top_key_groups exceeds the number 
     }
     at::manual_seed(12);
     check_qsa(qsa_case(at::kBFloat16, index_fill_type::integer_scores, 100));
+    check_qsa(qsa_case(at::kFloat, index_fill_type::integer_scores, 100));
 }
 
 TEST_CASE("qsa attends only the key group that contains the position of an input token when top_key_groups is 0") {
@@ -199,6 +201,7 @@ TEST_CASE("qsa attends only the key group that contains the position of an input
     }
     at::manual_seed(23);
     check_qsa(qsa_case(at::kBFloat16, index_fill_type::integer_scores, 0));
+    check_qsa(qsa_case(at::kFloat, index_fill_type::integer_scores, 0));
 }
 
 TEST_CASE("qsa rotates the index queries to their positions and the key groups to their first positions") {
@@ -241,6 +244,21 @@ TEST_CASE("qsa scores for each KV head only the pages that its row keeps, and fi
     );
     const auto [expected_output, expected] = reference_attention(b, scale_of(c), selection_masks(b));
     require_real_rows_close(b, draft, expected_output);
+}
+
+TEST_CASE("qsa scores the key groups of rows longer than 512 bytes in key tiles of 16 key groups") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    at::manual_seed(30);
+    for (const auto [dtype, index_head_dim] :
+         {std::pair{at::kBFloat16, std::int64_t{512}}, std::pair{at::kFloat, std::int64_t{256}}}) {
+        CAPTURE(dtype, index_head_dim);
+        attention_case c = generated_qsa_case({{150, 1}, {120, 3}, {100, 9}, {0, 0}}, 4, 6, 256);
+        c.dtype = dtype;
+        c.index->index_head_dim = index_head_dim;
+        check_qsa(c);
+    }
 }
 
 TEST_CASE("qsa selects among more than 1024 complete key groups of one input token") {

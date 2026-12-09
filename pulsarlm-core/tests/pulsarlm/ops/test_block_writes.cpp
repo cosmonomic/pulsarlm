@@ -339,7 +339,9 @@ void require_key_groups(
     const std::vector<std::int64_t>& rope_positions,
     const std::vector<at::Tensor>& before
 ) {
-    const double tol = b.dtype == at::kBFloat16 ? 1e-2 : 2e-3;
+    // In fp32, the kernel and the reference add the keys and the squares in different orders and compute the rsqrt
+    // differently. The difference of an element stays below 2e-6 of the element plus 1e-6, a fifth of the tolerance.
+    const double tol = b.dtype == at::kBFloat16 ? 1e-2 : b.dtype == at::kHalf ? 2e-3 : 1e-5;
     std::size_t block_index = 0;
     for (const auto& row : b.lists) {
         for (std::size_t request = 0; request < row.size(); request++) {
@@ -410,14 +412,17 @@ TEST_CASE("write_index_keys writes the index key of each input token into its bl
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const std::int64_t entry_bytes = 32 * 2;
-    const std::int64_t index_key_offset = 32;
-    const write_case c = one_row_case(index_key_offset + 4 * entry_bytes + 16);
-    write_batch b(c);
-    const at::Tensor index_keys = at::randn({c.total_tokens(), 32}, at::device(device).dtype(at::kHalf));
-    cuda::write_index_keys(index_keys, b.tokens(), b.first_row_blocks(), index_key_offset);
-    b.write_expected(index_keys.unsqueeze(1), index_key_offset, false);
-    b.require_expected();
+    for (at::ScalarType dtype : {at::kHalf, at::kFloat}) {
+        CAPTURE(dtype);
+        const auto entry_bytes = static_cast<std::int64_t>(32 * c10::elementSize(dtype));
+        const std::int64_t index_key_offset = 32;
+        const write_case c = one_row_case(index_key_offset + 4 * entry_bytes + 16);
+        write_batch b(c);
+        const at::Tensor index_keys = at::randn({c.total_tokens(), 32}, at::device(device).dtype(dtype));
+        cuda::write_index_keys(index_keys, b.tokens(), b.first_row_blocks(), index_key_offset);
+        b.write_expected(index_keys.unsqueeze(1), index_key_offset, false);
+        b.require_expected();
+    }
 }
 
 TEST_CASE("write_hidden_states writes only the hidden states of the input tokens at the last position of a page") {
@@ -500,7 +505,8 @@ TEST_CASE("write_key_groups writes the key groups whose last position an input t
         SKIP("no CUDA device");
     }
     at::manual_seed(15);
-    for (at::ScalarType dtype : {at::kBFloat16, at::kHalf}) {
+    for (at::ScalarType dtype : {at::kBFloat16, at::kHalf, at::kFloat}) {
+        CAPTURE(dtype);
         const key_group_batch b(dtype);
         const std::vector<std::int64_t> token_counts{9, 1};
         const std::vector<std::int64_t> rope_positions{21, 19, 0};
