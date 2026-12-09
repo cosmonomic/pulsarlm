@@ -6,7 +6,7 @@
 #include "pulsarlm/models/dense_config.hpp"
 #include "pulsarlm/models/gqa_attention.hpp"
 #include "pulsarlm/models/kv_layout_group.hpp"
-#include "pulsarlm/models/swiglu_mlp.hpp"
+#include "pulsarlm/models/gated_mlp.hpp"
 #include "pulsarlm/models/vocab_parallel_embedding.hpp"
 
 #include <ATen/core/Tensor.h>
@@ -60,7 +60,7 @@ class qwen3 final : public model {
         at::Tensor k_norm;  // [head_dim]
         kv_layout_group layouts;
         gqa_attention attention;
-        swiglu_mlp mlp;
+        gated_mlp<ops::activation::silu> mlp;
     };
 
     dense_config config;

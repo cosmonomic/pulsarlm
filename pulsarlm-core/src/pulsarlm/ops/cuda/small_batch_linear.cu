@@ -28,9 +28,10 @@ constexpr int rows = 4;
 namespace kernel {
 
 // Each CTA takes rows output columns. With gated, each column c also takes weight row half + c, and the CTA writes
-// silu(x . row c) * (x . row half + c), each rounded as at::linear and ops::cuda::silu_mul round; otherwise x . row c.
+// activation_function(x . row c) * (x . row half + c), each rounded as at::linear and ops::cuda::gated_mul round;
+// otherwise x . row c.
 // The warps split the columns of x and their sums meet in shared memory.
-template <typename scalar_type, int tokens, bool gated>
+template <typename scalar_type, int tokens, bool gated, float (*activation_function)(float)>
 __global__ void __launch_bounds__(cta_threads) small_batch_linear(
     const scalar_type* __restrict__ x,
     int64_t x_stride,
@@ -96,7 +97,7 @@ __global__ void __launch_bounds__(cta_threads) small_batch_linear(
             if constexpr (gated) {
                 const float gate = rounded<scalar_type>(dots[0]);
                 const float up = rounded<scalar_type>(dots[1]);
-                value = __fmul_rn(rounded<scalar_type>(silu(gate)), up);
+                value = __fmul_rn(rounded<scalar_type>(activation_function(gate)), up);
             }
             out[t * columns + first + r] = static_cast<scalar_type>(value);
         }
@@ -117,7 +118,8 @@ bool fits(const at::Tensor& x, const at::Tensor& weight) {
         vector_rows(weight, weight.stride(0));
 }
 
-template <bool gated> at::Tensor launch(const at::Tensor& x, const at::Tensor& weight) {
+template <bool gated, float (*activation_function)(float)>
+at::Tensor launch(const at::Tensor& x, const at::Tensor& weight) {
     const int64_t tokens = x.size(0);
     const int64_t columns = gated ? weight.size(0) / 2 : weight.size(0);
     at::Tensor out = at::empty({tokens, columns}, x.options());
@@ -129,7 +131,7 @@ template <bool gated> at::Tensor launch(const at::Tensor& x, const at::Tensor& w
         {x.scalar_type(), tokens},
         [&](auto dtype, auto tokens) {
             using scalar_type = typename decltype(dtype)::type;
-            launch<&kernel::small_batch_linear<scalar_type, tokens, gated>>(
+            launch<&kernel::small_batch_linear<scalar_type, tokens, gated, activation_function>>(
                 dependent,
                 (columns + rows - 1) / rows,
                 cta_threads,
@@ -154,19 +156,32 @@ at::Tensor small_batch_linear(const at::Tensor& x, const at::Tensor& weight) {
     if (!fits(x, weight)) {
         return at::linear(x, weight);
     }
-    return launch<false>(x, weight);
+    return launch<false, nullptr>(x, weight);
 }
 
-at::Tensor small_batch_gated_linear(const at::Tensor& x, const at::Tensor& gate_up) {
+namespace {
+
+template <activation a, float (*activation_function)(float)>
+at::Tensor gated_linear(const at::Tensor& x, const at::Tensor& gate_up) {
     check_on_current_device("small_batch_gated_linear", {x, gate_up});
     TORCH_CHECK(
         gate_up.dim() == 2 && gate_up.size(0) % 2 == 0,
         "small_batch_gated_linear: gate_up must be [2 * out, in], the gate rows first"
     );
     if (!fits(x, gate_up)) {
-        return ops::cuda::silu_mul(at::linear(x, gate_up));
+        return ops::cuda::gated_mul<a>(at::linear(x, gate_up));
     }
-    return launch<true>(x, gate_up);
+    return launch<true, activation_function>(x, gate_up);
+}
+
+}  // namespace
+
+template <> at::Tensor small_batch_gated_linear<activation::silu>(const at::Tensor& x, const at::Tensor& gate_up) {
+    return gated_linear<activation::silu, kernel::silu>(x, gate_up);
+}
+
+template <> at::Tensor small_batch_gated_linear<activation::gelu_tanh>(const at::Tensor& x, const at::Tensor& gate_up) {
+    return gated_linear<activation::gelu_tanh, kernel::gelu_tanh>(x, gate_up);
 }
 
 }  // namespace pulsarlm::ops::cuda

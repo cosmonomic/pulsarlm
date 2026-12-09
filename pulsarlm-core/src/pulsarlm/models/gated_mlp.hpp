@@ -1,23 +1,24 @@
 #pragma once
 
 #include "pulsarlm/communicator.hpp"
+#include "pulsarlm/ops/activation.hpp"
 
 #include <ATen/core/Tensor.h>
 
 namespace pulsarlm::models {
 
 /*!
- * @brief The MLP down_proj(gelu_tanh(gate_proj(x)) × up_proj(x)), whose intermediate rows the GPUs of a communicator
+ * @brief The MLP down_proj(activation(gate_proj(x)) × up_proj(x)), whose intermediate rows the GPUs of a communicator
  * split.
  */
-class geglu_mlp {
+template <ops::activation a> class gated_mlp {
   public:
     /*!
      * @param gate_proj [local intermediate rows, hidden dim].
      * @param up_proj [local intermediate rows, hidden dim].
      * @param down_proj [hidden dim, local intermediate rows].
      */
-    geglu_mlp(const at::Tensor& gate_proj, const at::Tensor& up_proj, const at::Tensor& down_proj);
+    gated_mlp(const at::Tensor& gate_proj, const at::Tensor& up_proj, const at::Tensor& down_proj);
 
     /*!
      * @param x [tokens, hidden dim].
@@ -29,5 +30,8 @@ class geglu_mlp {
     at::Tensor gate_up_proj;  // [2 × local intermediate rows, hidden dim], the gate rows, then the up rows
     at::Tensor down_proj;  // [hidden dim, local intermediate rows]
 };
+
+extern template class gated_mlp<ops::activation::silu>;
+extern template class gated_mlp<ops::activation::gelu_tanh>;
 
 }  // namespace pulsarlm::models

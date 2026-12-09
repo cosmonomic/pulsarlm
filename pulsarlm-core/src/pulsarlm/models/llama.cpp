@@ -105,7 +105,7 @@ llama::llama(
                 ),
                 .layouts = std::move(layouts),
                 .attention = std::move(attention),
-                .mlp = swiglu_mlp(
+                .mlp = gated_mlp<ops::activation::silu>(
                     weight("mlp.gate_proj.weight", {intermediate_rows, hidden_dim}),
                     weight("mlp.up_proj.weight", {intermediate_rows, hidden_dim}),
                     weight("mlp.down_proj.weight", {hidden_dim, intermediate_rows})

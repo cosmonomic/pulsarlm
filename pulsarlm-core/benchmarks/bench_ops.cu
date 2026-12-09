@@ -219,10 +219,10 @@ void bench_hyper_connection_mix() {
     }
 }
 
-void bench_silu_mul() {
+void bench_gated_mul() {
     for (const token_shape& s : token_shapes) {
         const at::Tensor x = at::randn({s.tokens, 2 * intermediate}, on_gpu(at::kBFloat16));
-        time_op("silu_mul", s.phase, s.name, [&] { cuda_ops::silu_mul(x); });
+        time_op("gated_mul", s.phase, s.name, [&] { cuda_ops::gated_mul<pulsarlm::ops::activation::silu>(x); });
     }
 }
 
@@ -288,13 +288,12 @@ void bench_routed_experts() {
             on_gpu(at::kInt)
         );
         time_op("routed_experts", s.phase, s.name, [&] {
-            cuda_ops::routed_experts(
+            cuda_ops::routed_experts<pulsarlm::ops::activation::silu>(
                 h,
                 top_experts,
                 top_weights,
                 gate_up,
                 down,
-                pulsarlm::ops::expert_activation::silu,
                 counters
             );
         });
@@ -788,7 +787,7 @@ const std::vector<std::pair<std::string_view, void (*)()>> benchmarks = {
     {"stream_rmsnorm", bench_stream_rmsnorm},
     {"stream_rmsnorm_linear", bench_stream_rmsnorm_linear},
     {"hyper_connection_mix", bench_hyper_connection_mix},
-    {"silu_mul", bench_silu_mul},
+    {"gated_mul", bench_gated_mul},
     {"sigmoid_gated_add", bench_sigmoid_gated_add},
     {"gumbel_race", bench_gumbel_race},
     {"small_batch_linear", bench_small_batch_linear},

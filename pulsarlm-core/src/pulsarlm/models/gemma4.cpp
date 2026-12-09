@@ -246,12 +246,11 @@ gemma4::gemma4(
                     .pre_feedforward_layernorm_2 = weight("pre_feedforward_layernorm_2.weight", {hidden_dim}),
                     .post_feedforward_layernorm_1 = weight("post_feedforward_layernorm_1.weight", {hidden_dim}),
                     .post_feedforward_layernorm_2 = weight("post_feedforward_layernorm_2.weight", {hidden_dim}),
-                    .experts = routed_expert_mlp(
+                    .experts = routed_expert_mlp<ops::activation::gelu_tanh>(
                         gate_up_proj,
                         scaled_down_proj,
                         n_experts,
                         config.top_k_experts,
-                        ops::expert_activation::gelu_tanh,
                         this->comm
                     ),
                 }
@@ -282,7 +281,7 @@ gemma4::gemma4(
                 .layout_index = layout_index,
                 .writes_layouts = writes_layouts,
                 .attention = std::move(attention),
-                .mlp = geglu_mlp(
+                .mlp = gated_mlp<ops::activation::gelu_tanh>(
                     weight("mlp.gate_proj.weight", {intermediate_rows, hidden_dim}),
                     weight("mlp.up_proj.weight", {intermediate_rows, hidden_dim}),
                     weight("mlp.down_proj.weight", {hidden_dim, intermediate_rows})

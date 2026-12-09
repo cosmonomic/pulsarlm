@@ -36,27 +36,27 @@ TEST_CASE("sigmoid_gated_add and sigmoid_gated round as the ATen ops do", "[ops]
     );
 }
 
-TEST_CASE("silu_mul multiplies silu of the gate half by the up half", "[ops][cuda]") {
+TEST_CASE("gated_mul with silu multiplies silu of the gate half by the up half", "[ops][cuda]") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const auto dtype = GENERATE(at::kFloat, at::kBFloat16);
     at::Tensor x = at::randn({token_count, 2 * hidden_size}, at::device(at::kCUDA).dtype(dtype));
 
-    at::Tensor got = pulsarlm::ops::cuda::silu_mul(x);
+    at::Tensor got = pulsarlm::ops::cuda::gated_mul<pulsarlm::ops::activation::silu>(x);
 
     at::Tensor expected = at::silu(x.narrow(1, 0, hidden_size)) * x.narrow(1, hidden_size, hidden_size);
     CHECK(at::allclose(got.to(at::kFloat), expected.to(at::kFloat), tolerance(dtype), tolerance(dtype)));
 }
 
-TEST_CASE("gelu_tanh_mul multiplies gelu_tanh of the gate half by the up half", "[ops][cuda]") {
+TEST_CASE("gated_mul with gelu_tanh multiplies gelu_tanh of the gate half by the up half", "[ops][cuda]") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const auto dtype = GENERATE(at::kFloat, at::kBFloat16);
     at::Tensor x = at::randn({token_count, 2 * hidden_size}, at::device(at::kCUDA).dtype(dtype));
 
-    at::Tensor got = pulsarlm::ops::cuda::gelu_tanh_mul(x);
+    at::Tensor got = pulsarlm::ops::cuda::gated_mul<pulsarlm::ops::activation::gelu_tanh>(x);
 
     at::Tensor expected = at::gelu(x.narrow(1, 0, hidden_size), "tanh") * x.narrow(1, hidden_size, hidden_size);
     CHECK(at::allclose(got.to(at::kFloat), expected.to(at::kFloat), tolerance(dtype), tolerance(dtype)));

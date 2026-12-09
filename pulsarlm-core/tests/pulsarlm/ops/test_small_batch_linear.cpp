@@ -35,8 +35,8 @@ TEST_CASE("small_batch_linear and small_batch_gated_linear match at::linear", "[
     at::Tensor projected = at::linear(x.to(at::kFloat), gate_up.to(at::kFloat)).to(dtype);
     CHECK(
         at::allclose(
-            pulsarlm::ops::cuda::small_batch_gated_linear(x, gate_up).to(at::kFloat),
-            pulsarlm::ops::cuda::silu_mul(projected).to(at::kFloat),
+            pulsarlm::ops::cuda::small_batch_gated_linear<pulsarlm::ops::activation::silu>(x, gate_up).to(at::kFloat),
+            pulsarlm::ops::cuda::gated_mul<pulsarlm::ops::activation::silu>(projected).to(at::kFloat),
             tolerance(dtype),
             tolerance(dtype)
         )

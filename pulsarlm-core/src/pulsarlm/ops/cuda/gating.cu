@@ -68,9 +68,8 @@ __global__ void sigmoid_gated(
 }
 
 // One thread per output element: the activation of the gate half, rounded, times the up half, rounded.
-template <typename scalar_type, float (*activation)(float)>
-__global__ void
-activation_mul(const scalar_type* __restrict__ x, scalar_type* __restrict__ y, int64_t tokens, int64_t n) {
+template <typename scalar_type, float (*activation_function)(float)>
+__global__ void gated_mul(const scalar_type* __restrict__ x, scalar_type* __restrict__ y, int64_t tokens, int64_t n) {
     wait_for_prior_kernels();
     allow_next_kernel();
     const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -80,7 +79,7 @@ activation_mul(const scalar_type* __restrict__ x, scalar_type* __restrict__ y, i
     const int64_t token = index / n;
     const int64_t i = index % n;
     const float gate = static_cast<float>(x[token * 2 * n + i]);
-    const float activated = rounded<scalar_type>(activation(gate));
+    const float activated = rounded<scalar_type>(activation_function(gate));
     y[index] = static_cast<scalar_type>(__fmul_rn(activated, static_cast<float>(x[token * 2 * n + n + i])));
 }
 
@@ -160,7 +159,8 @@ at::Tensor sigmoid_gated(const at::Tensor& y, const at::Tensor& gate_logits) {
 
 namespace {
 
-template <float (*activation)(float)> at::Tensor activation_mul(const char* name, const at::Tensor& x) {
+template <float (*activation_function)(float)> at::Tensor launch_gated_mul(const at::Tensor& x) {
+    const char* name = "gated_mul";
     check_on_current_device(name, {x});
     TORCH_CHECK(
         x.is_cuda() && x.dim() == 2 && x.is_contiguous() && x.size(1) % 2 == 0,
@@ -175,7 +175,7 @@ template <float (*activation)(float)> at::Tensor activation_mul(const char* name
     }
     dispatch<floating_dtypes>(name, {x.scalar_type()}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
-        launch<&kernel::activation_mul<scalar_type, activation>>(
+        launch<&kernel::gated_mul<scalar_type, activation_function>>(
             dependent,
             cta_count(y.numel(), cta_threads),
             cta_threads,
@@ -191,12 +191,12 @@ template <float (*activation)(float)> at::Tensor activation_mul(const char* name
 
 }  // namespace
 
-at::Tensor silu_mul(const at::Tensor& x) {
-    return activation_mul<kernel::silu>("silu_mul", x);
+template <> at::Tensor gated_mul<activation::silu>(const at::Tensor& x) {
+    return launch_gated_mul<kernel::silu>(x);
 }
 
-at::Tensor gelu_tanh_mul(const at::Tensor& x) {
-    return activation_mul<kernel::gelu_tanh>("gelu_tanh_mul", x);
+template <> at::Tensor gated_mul<activation::gelu_tanh>(const at::Tensor& x) {
+    return launch_gated_mul<kernel::gelu_tanh>(x);
 }
 
 }  // namespace pulsarlm::ops::cuda

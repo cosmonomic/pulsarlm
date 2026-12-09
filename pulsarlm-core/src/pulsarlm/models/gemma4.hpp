@@ -4,7 +4,7 @@
 #include "pulsarlm/model.hpp"
 #include "pulsarlm/models/attention_heads.hpp"
 #include "pulsarlm/models/gemma4_config.hpp"
-#include "pulsarlm/models/geglu_mlp.hpp"
+#include "pulsarlm/models/gated_mlp.hpp"
 #include "pulsarlm/models/gqa_attention.hpp"
 #include "pulsarlm/models/kv_layout_group.hpp"
 #include "pulsarlm/models/routed_expert_mlp.hpp"
@@ -73,7 +73,7 @@ class gemma4 final : public model {
         at::Tensor pre_feedforward_layernorm_2;  // [hidden dim]
         at::Tensor post_feedforward_layernorm_1;  // [hidden dim]
         at::Tensor post_feedforward_layernorm_2;  // [hidden dim]
-        routed_expert_mlp experts;
+        routed_expert_mlp<ops::activation::gelu_tanh> experts;
     };
 
     struct per_layer_input {
@@ -96,7 +96,7 @@ class gemma4 final : public model {
         std::size_t layout_index;  // into full_layouts or sliding_layouts
         bool writes_layouts;
         std::variant<gqa_attention, swa_attention> attention;
-        geglu_mlp mlp;
+        gated_mlp<ops::activation::gelu_tanh> mlp;
         std::optional<moe_block> moe;
         std::optional<per_layer_input> per_layer;
     };

@@ -1,14 +1,10 @@
 #pragma once
 
+#include "pulsarlm/ops/activation.hpp"
+
 #include <ATen/core/Tensor.h>
 
 #include <cstdint>
-
-namespace pulsarlm::ops {
-
-enum class expert_activation { silu, gelu_tanh };
-
-}  // namespace pulsarlm::ops
 
 namespace pulsarlm::ops::cuda {
 
@@ -17,13 +13,31 @@ namespace pulsarlm::ops::cuda {
 // intermediate, hidden], gate rows first, and down_proj [experts, hidden, intermediate]. gate, up and each expert's
 // output are rounded to the dtype, the activation before the product with up, and the weighted outputs are summed in
 // fp32 in top_k order. Nothing is read back to the host. The op leaves the counters zero.
+template <activation a>
 at::Tensor routed_experts(
     const at::Tensor& h,
     const at::Tensor& top_experts,
     const at::Tensor& top_weights,
     const at::Tensor& gate_up_proj,
     const at::Tensor& down_proj,
-    expert_activation activation,
+    const at::Tensor& counters
+);
+template <>
+at::Tensor routed_experts<activation::silu>(
+    const at::Tensor& h,
+    const at::Tensor& top_experts,
+    const at::Tensor& top_weights,
+    const at::Tensor& gate_up_proj,
+    const at::Tensor& down_proj,
+    const at::Tensor& counters
+);
+template <>
+at::Tensor routed_experts<activation::gelu_tanh>(
+    const at::Tensor& h,
+    const at::Tensor& top_experts,
+    const at::Tensor& top_weights,
+    const at::Tensor& gate_up_proj,
+    const at::Tensor& down_proj,
     const at::Tensor& counters
 );
 
@@ -32,6 +46,7 @@ at::Tensor routed_experts(
 // weighted by their probabilities divided by their sum. gate_up_proj and down_proj hold the experts [first_expert,
 // first_expert + gate_up_proj.size(0)); the assignments to the other experts are left out of the sums. The op leaves the
 // counters zero.
+template <activation a>
 at::Tensor routed_experts(
     const at::Tensor& h,
     const at::Tensor& router_logits,
@@ -39,7 +54,26 @@ at::Tensor routed_experts(
     int64_t first_expert,
     const at::Tensor& gate_up_proj,
     const at::Tensor& down_proj,
-    expert_activation activation,
+    const at::Tensor& counters
+);
+template <>
+at::Tensor routed_experts<activation::silu>(
+    const at::Tensor& h,
+    const at::Tensor& router_logits,
+    int64_t top_k,
+    int64_t first_expert,
+    const at::Tensor& gate_up_proj,
+    const at::Tensor& down_proj,
+    const at::Tensor& counters
+);
+template <>
+at::Tensor routed_experts<activation::gelu_tanh>(
+    const at::Tensor& h,
+    const at::Tensor& router_logits,
+    int64_t top_k,
+    int64_t first_expert,
+    const at::Tensor& gate_up_proj,
+    const at::Tensor& down_proj,
     const at::Tensor& counters
 );
 

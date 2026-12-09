@@ -1,7 +1,7 @@
 #pragma once
 
 #include "pulsarlm/communicator.hpp"
-#include "pulsarlm/ops/cuda/routed_experts.hpp"
+#include "pulsarlm/ops/activation.hpp"
 
 #include <ATen/core/Tensor.h>
 
@@ -10,10 +10,11 @@
 namespace pulsarlm::models {
 
 /*!
- * @brief The top_k routed experts of each token, either split by intermediate rows or held whole by expert across
- * the GPUs of a communicator.
+ * @brief The top_k routed experts of each token, whose gated products use the activation a.
+ *
+ * The GPUs of a communicator either split the intermediate rows of every expert or hold whole experts by rank.
  */
-class routed_expert_mlp {
+template <ops::activation a> class routed_expert_mlp {
   public:
     /*!
      * @param gate_up_proj [held experts, 2 × local intermediate rows, hidden dim], the gate rows, then the up rows.
@@ -25,7 +26,6 @@ class routed_expert_mlp {
         const at::Tensor& down_proj,
         std::int64_t n_experts,
         std::int64_t top_k,
-        ops::expert_activation activation,
         const communicator& comm
     );
 
@@ -52,7 +52,9 @@ class routed_expert_mlp {
     at::Tensor down_proj;  // [held experts, hidden dim, local intermediate rows]
     std::int64_t top_k;
     std::int64_t first_expert;
-    ops::expert_activation activation;
 };
+
+extern template class routed_expert_mlp<ops::activation::silu>;
+extern template class routed_expert_mlp<ops::activation::gelu_tanh>;
 
 }  // namespace pulsarlm::models

@@ -28,8 +28,8 @@ at::TensorOptions cuda(at::ScalarType dtype) {
     return at::device(at::kCUDA).dtype(dtype);
 }
 
-at::Tensor activated(const at::Tensor& x, pulsarlm::ops::expert_activation activation) {
-    return activation == pulsarlm::ops::expert_activation::silu ? at::silu(x) : at::gelu(x, "tanh");
+at::Tensor activated(const at::Tensor& x, pulsarlm::ops::activation activation) {
+    return activation == pulsarlm::ops::activation::silu ? at::silu(x) : at::gelu(x, "tanh");
 }
 
 at::Tensor reference(
@@ -38,7 +38,7 @@ at::Tensor reference(
     const at::Tensor& top_weights,
     const at::Tensor& gate_up_proj,
     const at::Tensor& down_proj,
-    pulsarlm::ops::expert_activation activation
+    pulsarlm::ops::activation activation
 ) {
     const at::ScalarType dtype = h.scalar_type();
     const int64_t tokens = h.size(0);
@@ -53,6 +53,36 @@ at::Tensor reference(
                           .squeeze(2);
     at::Tensor weighted = down.to(dtype).to(at::kFloat) * top_weights.flatten().unsqueeze(1);
     return weighted.view({tokens, top_k, -1}).sum(1).to(dtype);
+}
+
+// ops::cuda::routed_experts over top_experts with the activation that activation names.
+at::Tensor routed_experts(
+    pulsarlm::ops::activation activation,
+    const at::Tensor& h,
+    const at::Tensor& top_experts,
+    const at::Tensor& top_weights,
+    const at::Tensor& gate_up_proj,
+    const at::Tensor& down_proj,
+    const at::Tensor& counters
+) {
+    if (activation == pulsarlm::ops::activation::silu) {
+        return pulsarlm::ops::cuda::routed_experts<pulsarlm::ops::activation::silu>(
+            h,
+            top_experts,
+            top_weights,
+            gate_up_proj,
+            down_proj,
+            counters
+        );
+    }
+    return pulsarlm::ops::cuda::routed_experts<pulsarlm::ops::activation::gelu_tanh>(
+        h,
+        top_experts,
+        top_weights,
+        gate_up_proj,
+        down_proj,
+        counters
+    );
 }
 
 std::tuple<at::Tensor, at::Tensor> routing(int64_t tokens, int64_t top_k) {
@@ -89,10 +119,7 @@ TEST_CASE("routed_experts matches a dense reference", "[ops][cuda]") {
         SKIP("no CUDA device");
     }
     const auto dtype = GENERATE(at::kFloat, at::kBFloat16, at::kHalf);
-    const auto activation = GENERATE(
-        pulsarlm::ops::expert_activation::silu,
-        pulsarlm::ops::expert_activation::gelu_tanh
-    );
+    const auto activation = GENERATE(pulsarlm::ops::activation::silu, pulsarlm::ops::activation::gelu_tanh);
     const int64_t tokens = GENERATE(1, 4, 300);
     const int64_t top_k = GENERATE(1, 8);
     const auto [hidden, intermediate] = GENERATE(
@@ -106,13 +133,13 @@ TEST_CASE("routed_experts matches a dense reference", "[ops][cuda]") {
     at::Tensor down_proj = at::randn({expert_count, hidden, intermediate}, cuda(dtype)) / std::sqrt(intermediate);
     auto [top_experts, top_weights] = routing(tokens, top_k);
 
-    at::Tensor got = pulsarlm::ops::cuda::routed_experts(
+    at::Tensor got = routed_experts(
+        activation,
         h,
         top_experts,
         top_weights,
         gate_up_proj,
         down_proj,
-        activation,
         counters_for(h, top_experts.size(1), gate_up_proj, down_proj)
     );
     at::Tensor expected = reference(h, top_experts, top_weights, gate_up_proj, down_proj, activation);
@@ -136,16 +163,15 @@ TEST_CASE("routed_experts routes each token to its most probable experts by its 
     at::Tensor down_proj = at::randn({expert_count, hidden, intermediate}, cuda(dtype)) / std::sqrt(intermediate);
     // Router logits whose rows lie apart.
     at::Tensor router_logits = at::randn({tokens, expert_count + 3}, cuda(dtype)).narrow(1, 0, expert_count);
-    const auto activation = pulsarlm::ops::expert_activation::silu;
+    constexpr auto activation = pulsarlm::ops::activation::silu;
 
-    at::Tensor got = pulsarlm::ops::cuda::routed_experts(
+    at::Tensor got = pulsarlm::ops::cuda::routed_experts<activation>(
         h,
         router_logits,
         top_k,
         0,
         gate_up_proj,
         down_proj,
-        activation,
         counters_for(h, top_k, gate_up_proj, down_proj)
     );
 
@@ -175,16 +201,15 @@ TEST_CASE("routed_experts takes the lower expert among tied router logits", "[op
     at::Tensor gate_up_proj = at::randn({experts, 2 * intermediate, hidden}, cuda(at::kFloat)) / std::sqrt(hidden);
     at::Tensor down_proj = at::randn({experts, hidden, intermediate}, cuda(at::kFloat)) / std::sqrt(intermediate);
     at::Tensor router_logits = at::floor(at::rand({tokens, experts}, cuda(at::kFloat)) * 4.0);
-    const auto activation = pulsarlm::ops::expert_activation::silu;
+    constexpr auto activation = pulsarlm::ops::activation::silu;
 
-    at::Tensor got = pulsarlm::ops::cuda::routed_experts(
+    at::Tensor got = pulsarlm::ops::cuda::routed_experts<activation>(
         h,
         router_logits,
         top_k,
         0,
         gate_up_proj,
         down_proj,
-        activation,
         counters_for(h, top_k, gate_up_proj, down_proj)
     );
 
@@ -193,13 +218,12 @@ TEST_CASE("routed_experts takes the lower expert among tied router logits", "[op
     at::Tensor top_experts = order.narrow(1, 0, top_k).contiguous();
     at::Tensor top_probabilities = sorted.narrow(1, 0, top_k);
     at::Tensor top_weights = (top_probabilities / top_probabilities.sum(-1, true)).contiguous();
-    at::Tensor expected = pulsarlm::ops::cuda::routed_experts(
+    at::Tensor expected = pulsarlm::ops::cuda::routed_experts<activation>(
         h,
         top_experts,
         top_weights,
         gate_up_proj,
         down_proj,
-        activation,
         counters_for(h, top_experts.size(1), gate_up_proj, down_proj)
     );
     CHECK(max_relative_error(got, expected) < 1e-6);
@@ -222,28 +246,26 @@ TEST_CASE("routed_experts over each GPU's held experts sums to routed_experts ov
     at::Tensor gate_up_proj = at::randn({expert_count, 2 * intermediate, hidden}, cuda(dtype)) / std::sqrt(hidden);
     at::Tensor down_proj = at::randn({expert_count, hidden, intermediate}, cuda(dtype)) / std::sqrt(intermediate);
     at::Tensor router_logits = at::randn({tokens, expert_count}, cuda(dtype));
-    const auto activation = pulsarlm::ops::expert_activation::silu;
+    constexpr auto activation = pulsarlm::ops::activation::silu;
 
-    at::Tensor whole = pulsarlm::ops::cuda::routed_experts(
+    at::Tensor whole = pulsarlm::ops::cuda::routed_experts<activation>(
         h,
         router_logits,
         top_k,
         0,
         gate_up_proj,
         down_proj,
-        activation,
         counters_for(h, top_k, gate_up_proj, down_proj)
     );
     at::Tensor summed = at::zeros({tokens, hidden}, cuda(at::kFloat));
     for (int64_t gpu = 0; gpu < gpus; gpu++) {
-        summed += pulsarlm::ops::cuda::routed_experts(
+        summed += pulsarlm::ops::cuda::routed_experts<activation>(
                       h,
                       router_logits,
                       top_k,
                       gpu * held,
                       gate_up_proj.narrow(0, gpu * held, held),
                       down_proj.narrow(0, gpu * held, held),
-                      activation,
                       counters_for(h, top_k, gate_up_proj.narrow(0, gpu * held, held), down_proj)
         )
                       .to(at::kFloat);
@@ -287,16 +309,8 @@ TEST_CASE("routed_experts leaves its counters zero", "[ops][cuda]") {
         cuda(at::kInt)
     );
 
-    pulsarlm::ops::cuda::routed_experts(
-        h,
-        router_logits,
-        top_k,
-        0,
-        gate_up_proj,
-        down_proj,
-        pulsarlm::ops::expert_activation::gelu_tanh,
-        counters
-    );
+    pulsarlm::ops::cuda::routed_experts<
+        pulsarlm::ops::activation::gelu_tanh>(h, router_logits, top_k, 0, gate_up_proj, down_proj, counters);
 
     CHECK(counters.count_nonzero().item<int64_t>() == 0);
 }
@@ -309,7 +323,7 @@ TEST_CASE("routed_experts replays from a CUDA graph with new inputs", "[ops][cud
     const int64_t top_k = 8;
     const int64_t hidden = 256;
     const int64_t intermediate = 128;
-    const auto activation = pulsarlm::ops::expert_activation::silu;
+    constexpr auto activation = pulsarlm::ops::activation::silu;
     at::manual_seed(5);
     at::Tensor gate_up_proj = at::randn({expert_count, 2 * intermediate, hidden}, cuda(at::kBFloat16)) / 16.0;
     at::Tensor down_proj = at::randn({expert_count, hidden, intermediate}, cuda(at::kBFloat16)) / 16.0;
@@ -317,25 +331,23 @@ TEST_CASE("routed_experts replays from a CUDA graph with new inputs", "[ops][cud
     auto [top_experts, top_weights] = routing(tokens, top_k);
 
     c10::cuda::CUDAStreamGuard guard(c10::cuda::getStreamFromPool());
-    pulsarlm::ops::cuda::routed_experts(
+    pulsarlm::ops::cuda::routed_experts<activation>(
         h,
         top_experts,
         top_weights,
         gate_up_proj,
         down_proj,
-        activation,
         counters_for(h, top_experts.size(1), gate_up_proj, down_proj)
     );
     at::cuda::CUDAGraph graph;
     at::Tensor graph_counters = counters_for(h, top_k, gate_up_proj, down_proj);
     graph.capture_begin();
-    at::Tensor captured = pulsarlm::ops::cuda::routed_experts(
+    at::Tensor captured = pulsarlm::ops::cuda::routed_experts<activation>(
         h,
         top_experts,
         top_weights,
         gate_up_proj,
         down_proj,
-        activation,
         graph_counters
     );
     graph.capture_end();
@@ -346,13 +358,12 @@ TEST_CASE("routed_experts replays from a CUDA graph with new inputs", "[ops][cud
     top_experts.copy_(next_experts);
     top_weights.copy_(next_weights);
     graph.replay();
-    at::Tensor eager = pulsarlm::ops::cuda::routed_experts(
+    at::Tensor eager = pulsarlm::ops::cuda::routed_experts<activation>(
         next_h,
         next_experts,
         next_weights,
         gate_up_proj,
         down_proj,
-        activation,
         counters_for(next_h, top_k, gate_up_proj, down_proj)
     );
     CHECK(at::equal(captured, eager));

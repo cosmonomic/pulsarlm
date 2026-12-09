@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pulsarlm/ops/activation.hpp"
+
 #include <ATen/core/Tensor.h>
 
 namespace pulsarlm::ops::cuda {
@@ -12,10 +14,10 @@ at::Tensor sigmoid_gated_add(const at::Tensor& x, const at::Tensor& gate_logits,
 // with a contiguous last axis, each operation rounded to the dtype as the ATen ops round it.
 at::Tensor sigmoid_gated(const at::Tensor& y, const at::Tensor& gate_logits);
 
-// silu(x[:, :n]) * x[:, n:] for contiguous x [tokens, 2 * n], silu rounded to the dtype before the product.
-at::Tensor silu_mul(const at::Tensor& x);
-
-// gelu_tanh(x[:, :n]) * x[:, n:] for contiguous x [tokens, 2 * n], gelu_tanh rounded to the dtype before the product.
-at::Tensor gelu_tanh_mul(const at::Tensor& x);
+// activation(x[:, :n]) * x[:, n:] for contiguous x [tokens, 2 * n], the activation rounded to the dtype before the
+// product.
+template <activation a> at::Tensor gated_mul(const at::Tensor& x);
+template <> at::Tensor gated_mul<activation::silu>(const at::Tensor& x);
+template <> at::Tensor gated_mul<activation::gelu_tanh>(const at::Tensor& x);
 
 }  // namespace pulsarlm::ops::cuda
