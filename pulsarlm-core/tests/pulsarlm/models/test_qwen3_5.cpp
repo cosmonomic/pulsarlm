@@ -2,12 +2,14 @@
 #include "pulsarlm/models/model_fixtures.hpp"
 #include "pulsarlm/models/qwen3_5_fixtures.hpp"
 #include "pulsarlm/models/qwen3_5_config.hpp"
+#include "pulsarlm/ops/cuda/causal_conv.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <array>
@@ -638,6 +640,29 @@ void check_against_reference(
     }
 }
 
+/*!
+ * @brief Builds full_model on one GPU with Gated DeltaNet convolutions of conv_kernel taps.
+ */
+model_modules make_model_with_conv_kernel(std::int64_t conv_kernel) {
+    qwen3_5_config config = make_dense_config(full_model, std::nullopt);
+    config.linear_conv_kernel = conv_kernel;
+    weight_map weights = make_weights(full_model);
+    for (auto& [name, weight] : weights) {
+        if (name.ends_with("linear_attn.conv1d.weight")) {
+            weight = at::randn({channels, 1, conv_kernel}, weight.options());
+        }
+    }
+    return make_model(
+        config,
+        weights,
+        communicator(),
+        static_cast<std::size_t>(page_size),
+        static_cast<std::size_t>(draft_slots),
+        static_cast<std::size_t>(max_running_requests),
+        static_cast<std::size_t>(max_context_window)
+    );
+}
+
 }  // namespace
 
 TEST_CASE("qwen3_5 with its MTP layer on 1, 2 and 4 ranks matches a reference in fp32", "[models][cuda]") {
@@ -706,6 +731,17 @@ TEST_CASE("qwen3_5_moe with its MTP layer on 1, 2 and 4 ranks matches a referenc
     test_model model = full_moe_model;
     model.top_k = model.experts;
     check_against_reference(model, at::kHalf, 3e-2, size, std::nullopt, false);
+}
+
+TEST_CASE("qwen3_5 throws when its convolution window exceeds the largest causal_conv window", "[models][cuda]") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    REQUIRE_NOTHROW(make_model_with_conv_kernel(ops::cuda::max_causal_conv_window + 1));
+    REQUIRE_THROWS_WITH(
+        make_model_with_conv_kernel(ops::cuda::max_causal_conv_window + 2),
+        Catch::Matchers::ContainsSubstring("convolution window")
+    );
 }
 
 }  // namespace pulsarlm::models::testing
