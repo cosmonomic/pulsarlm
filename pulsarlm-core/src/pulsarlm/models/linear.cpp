@@ -4,6 +4,7 @@
 
 #include <ATen/ATen.h>
 
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,17 @@ linear linear::fp8(const at::Tensor& weight, const at::Tensor& scale, std::int64
             .group_size = group_size,
         }
     );
+}
+
+linear
+linear::make(const at::Tensor& weight, const std::optional<at::Tensor>& scale, const std::optional<fp8_block>& block) {
+    if (!scale) {
+        return linear::dense(weight);
+    }
+    if (!block) {
+        throw std::invalid_argument("an fp8 weight needs the fp8 block of its scales");
+    }
+    return linear::fp8(weight, *scale, block->n, block->k);
 }
 
 at::Tensor linear::apply(const at::Tensor& x) const {

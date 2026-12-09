@@ -57,9 +57,6 @@ class gated_delta_net {
   private:
     weights layer_weights;
     std::int64_t local_key_heads;
-    std::int64_t key_head_dim;
-    std::int64_t local_value_heads;
-    std::int64_t value_head_dim;
     double eps;
     std::int64_t page_size;
     std::int64_t draft_slots;

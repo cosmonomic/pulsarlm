@@ -40,4 +40,18 @@ at::Tensor shaped_weight(
     return weight;
 }
 
+std::pair<at::Tensor, std::optional<at::Tensor>> linear_weight(
+    const std::unordered_map<std::string, at::Tensor>& weights,
+    std::string_view model_name,
+    const std::string& name,
+    at::IntArrayRef sizes
+) {
+    at::Tensor weight = shaped_weight(weights, model_name, name, sizes);
+    const auto scale = weights.find(name + "_scale_inv");
+    if (scale == weights.end()) {
+        return {weight, std::nullopt};
+    }
+    return {weight, scale->second};
+}
+
 }  // namespace pulsarlm::models

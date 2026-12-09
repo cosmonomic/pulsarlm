@@ -15,6 +15,7 @@
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -53,7 +54,10 @@ class qwen3_5_mtp final : public draft_model {
     qwen3_5_config config;
     communicator comm;
     attention_heads heads;
+    // The descriptors of the model, then those of the draft model, so that a position in this vector is the row of a
+    // draft layout in the batch.
     std::vector<block_descriptor> descriptors;
+    std::size_t model_layouts;
     vocab_parallel_embedding embed_tokens;
     at::Tensor pre_fc_norm_embedding;  // fp32 [hidden dim], 1 + weight
     at::Tensor pre_fc_norm_hidden;  // fp32 [hidden dim], 1 + weight

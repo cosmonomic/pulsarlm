@@ -3,6 +3,8 @@
 #include "pulsarlm/models/gemma4.hpp"
 #include "pulsarlm/models/llama.hpp"
 #include "pulsarlm/models/qwen2.hpp"
+#include "pulsarlm/models/qwen3_5.hpp"
+#include "pulsarlm/models/qwen3_5_mtp.hpp"
 #include "pulsarlm/models/qwen3.hpp"
 #include "pulsarlm/models/vocab_parallel_lm_head.hpp"
 #include "pulsarlm/models/weights.hpp"
@@ -156,8 +158,37 @@ model_modules make_model(
             .draft_model = nullptr,
         };
     }
-    if (std::holds_alternative<models::qwen3_5_config>(config)) {
-        throw not_ported("qwen3_5");
+    if (const auto* qwen = std::get_if<models::qwen3_5_config>(&config)) {
+        const bool drafts = weights.contains("mtp.fc.weight");
+        const at::Tensor head = weights.contains("lm_head.weight")
+            ? weights.at("lm_head.weight")
+            : models::required_weight(weights, "qwen3_5", "model.language_model.embed_tokens.weight");
+        auto lm_head = std::make_unique<models::vocab_parallel_lm_head>(head, std::nullopt, qwen->vocab_size, comm);
+        communicator draft_comm = comm;
+        auto model = std::make_unique<models::qwen3_5>(
+            *qwen,
+            weights,
+            std::move(comm),
+            static_cast<std::int64_t>(page_size),
+            static_cast<std::int64_t>(draft_slots),
+            static_cast<std::int64_t>(max_running_requests),
+            static_cast<std::int64_t>(max_context_window),
+            drafts && draft_slots > 1
+        );
+        std::unique_ptr<pulsarlm::draft_model> draft = drafts ? std::make_unique<models::qwen3_5_mtp>(
+                                                                    *qwen,
+                                                                    weights,
+                                                                    model->block_descriptors(),
+                                                                    std::move(draft_comm),
+                                                                    static_cast<std::int64_t>(page_size),
+                                                                    static_cast<std::int64_t>(max_context_window)
+                                                                )
+                                                              : nullptr;
+        return model_modules{
+            .model = std::move(model),
+            .lm_head = std::move(lm_head),
+            .draft_model = std::move(draft),
+        };
     }
     if (std::holds_alternative<models::qwen3_5_moe_config>(config)) {
         throw not_ported("qwen3_5_moe");
