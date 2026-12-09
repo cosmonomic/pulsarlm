@@ -50,6 +50,7 @@ struct draft_output {
 class draft_sampler {
   public:
     /*!
+     * @param page_size The number of positions in one page.
      * @param hidden_state_layout The position of the hidden_state_block_descriptor among the block descriptors of the
      * model.
      * @param hidden_state_bytes The number of bytes of the hidden state of one token.
@@ -58,6 +59,7 @@ class draft_sampler {
         pulsarlm::draft_model& model,
         pulsarlm::lm_head& head,
         communicator&& comm,
+        std::size_t page_size,
         std::size_t hidden_state_layout,
         std::size_t hidden_state_bytes
     );
@@ -90,6 +92,7 @@ class draft_sampler {
     pulsarlm::draft_model& model;
     pulsarlm::lm_head& head;
     core::sampler sampler;
+    std::size_t page_size;
     std::size_t hidden_state_layout;
     std::size_t hidden_state_bytes;
 };

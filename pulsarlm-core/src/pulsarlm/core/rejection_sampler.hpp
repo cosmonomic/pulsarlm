@@ -21,6 +21,11 @@ struct verification_inputs {
      */
     at::Tensor logits;  // [rows, vocabulary rows of this GPU]
     /*!
+     * @brief The logit rows of request r are [logit_offsets[r], logit_offsets[r + 1]), the last of them for the token
+     * after the last input token of the request.
+     */
+    at::Tensor logit_offsets;  // int32 [max_running_requests + 1]
+    /*!
      * @brief The draft tokens that draft_sampler returned in the previous step.
      */
     at::Tensor draft_tokens;  // int64 [max_running_requests, drafts]
