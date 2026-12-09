@@ -244,7 +244,7 @@ void bench_gumbel_race() {
         const at::Tensor temperatures = at::ones({s.tokens}, on_gpu(at::kFloat));
         const at::Tensor draws = at::randint(1 << 30, {2, s.tokens}, on_gpu(at::kLong));
         time_op("gumbel_race", s.phase, "R=" + std::to_string(s.tokens), [&] {
-            cuda_ops::gumbel_race(scores, temperatures, draws);
+            cuda_ops::gumbel_race(scores, temperatures, draws, 0, 0);
         });
     }
 }

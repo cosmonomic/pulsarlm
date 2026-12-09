@@ -188,6 +188,35 @@ __global__ void __launch_bounds__(block_write_threads) write_hidden_states(const
     }
 }
 
+struct read_hidden_states_params {
+    const bool* reads;  // [requests]
+    const std::int64_t* rope_positions;  // [requests]
+    const std::int32_t* block_offsets;  // [requests]
+    const std::int64_t* block_ptrs;  // [sequence blocks]
+    std::int64_t offset;
+    std::int64_t bytes;
+    std::uint8_t* hidden_states;  // [requests, bytes]
+};
+
+/*!
+ * @brief CTA r copies the hidden state at offset bytes in the block before request_block_offsets[r] into row r of
+ * hidden_states, 16 bytes per thread, and writes zeros for a request that does not read or that starts at position 0.
+ */
+__global__ void __launch_bounds__(block_write_threads) read_hidden_states(const read_hidden_states_params p) {
+    wait_for_prior_kernels();
+    allow_next_kernel();
+    const int request = blockIdx.x;
+    std::uint8_t* destination = p.hidden_states + request * p.bytes;
+    const bool copies = p.reads[request] && p.rope_positions[request] > 0;
+    const std::uint8_t* source = copies
+        ? reinterpret_cast<const std::uint8_t*>(p.block_ptrs[p.block_offsets[request] - 1] + p.offset)
+        : nullptr;
+    for (std::int64_t byte = threadIdx.x * 16; byte < p.bytes; byte += block_write_threads * 16) {
+        *reinterpret_cast<uint4*>(destination + byte) = copies ? *reinterpret_cast<const uint4*>(source + byte)
+                                                               : make_uint4(0, 0, 0, 0);
+    }
+}
+
 /*!
  * @brief The inputs of one launch of write_key_groups, where block_offsets are the request_block_offsets of the index
  * key layout.
@@ -530,6 +559,68 @@ void write_hidden_states(
             .offset = offset,
         }
     );
+}
+
+at::Tensor read_hidden_states(
+    const at::Tensor& reads,
+    const at::Tensor& request_rope_positions,
+    const at::Tensor& request_block_offsets,
+    const at::Tensor& sequence_block_ptrs,
+    std::int64_t offset,
+    std::int64_t hidden_dim,
+    at::ScalarType dtype
+) {
+    const char* op = "read_hidden_states";
+    TORCH_CHECK(
+        on_cuda(reads) && on_cuda(request_rope_positions) && on_cuda(request_block_offsets) &&
+            on_cuda(sequence_block_ptrs),
+        op,
+        ": all tensors must be CUDA tensors"
+    );
+    check_on_current_device(op, {reads, request_rope_positions, request_block_offsets, sequence_block_ptrs});
+    TORCH_CHECK(
+        contiguous_of(reads, at::kBool, 1) && reads.size(0) <= int32_max,
+        op,
+        ": reads must be contiguous bool [max_running_requests]"
+    );
+    const std::int64_t requests = reads.size(0);
+    TORCH_CHECK(
+        contiguous_of(request_rope_positions, at::kLong, 1) && request_rope_positions.size(0) == requests,
+        op,
+        ": request_rope_positions must be contiguous int64 [max_running_requests]"
+    );
+    TORCH_CHECK(
+        contiguous_of(request_block_offsets, at::kInt, 1) && request_block_offsets.size(0) == requests,
+        op,
+        ": request_block_offsets must be contiguous int32 [max_running_requests]"
+    );
+    TORCH_CHECK(
+        contiguous_of(sequence_block_ptrs, at::kLong, 1),
+        op,
+        ": sequence_block_ptrs must be contiguous int64 [sequence blocks]"
+    );
+    check_offset(op, offset);
+    const std::int64_t bytes = hidden_dim * static_cast<std::int64_t>(c10::elementSize(dtype));
+    TORCH_CHECK(hidden_dim >= 1 && bytes % 16 == 0, op, ": a hidden state must span a positive multiple of 16 bytes");
+    at::Tensor hidden_states = at::empty({requests, hidden_dim}, reads.options().dtype(dtype));
+    if (requests == 0) {
+        return hidden_states;
+    }
+    launch<&kernel::read_hidden_states>(
+        dependent,
+        requests,
+        kernel::block_write_threads,
+        kernel::read_hidden_states_params{
+            .reads = reads.data_ptr<bool>(),
+            .rope_positions = request_rope_positions.data_ptr<std::int64_t>(),
+            .block_offsets = request_block_offsets.data_ptr<std::int32_t>(),
+            .block_ptrs = sequence_block_ptrs.data_ptr<std::int64_t>(),
+            .offset = offset,
+            .bytes = bytes,
+            .hidden_states = static_cast<std::uint8_t*>(hidden_states.data_ptr()),
+        }
+    );
+    return hidden_states;
 }
 
 void write_key_groups(

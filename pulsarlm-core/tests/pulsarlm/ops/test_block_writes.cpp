@@ -427,6 +427,52 @@ TEST_CASE("write_hidden_states writes only the hidden states of the input tokens
     b.require_expected();
 }
 
+TEST_CASE("read_hidden_states reads the hidden states that write_hidden_states wrote at the ends of pages") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::int64_t hidden_dim = 64;
+    const std::int64_t offset = 16;
+    const write_case c = one_row_case(offset + hidden_dim * 2 + 16);
+    write_batch b(c);
+    const at::Tensor hidden_states = at::randn({c.total_tokens(), hidden_dim}, at::device(device).dtype(at::kBFloat16));
+    cuda::write_hidden_states(
+        hidden_states,
+        b.request_offsets,
+        b.rope_positions,
+        b.block_offsets.select(0, 0),
+        b.sequence.block_ptrs,
+        c.page_size,
+        offset
+    );
+    const std::vector<std::int64_t> next_rope_positions{8, 12, 0};
+    const at::Tensor next_block_offsets = make_request_block_offsets(
+                                              b.sequence,
+                                              b.lists,
+                                              0,
+                                              1,
+                                              {1, 1, 1},
+                                              next_rope_positions,
+                                              c.page_size
+    )
+                                              .select(0, 0);
+    const at::Tensor read = cuda::read_hidden_states(
+        at::ones({3}, at::device(device).dtype(at::kBool)),
+        int64_device(next_rope_positions),
+        next_block_offsets,
+        b.sequence.block_ptrs,
+        offset,
+        hidden_dim,
+        at::kBFloat16
+    );
+    const at::Tensor expected = at::stack({
+        hidden_states[b.host_request_offsets[0] + 5],
+        hidden_states[b.host_request_offsets[1]],
+        at::zeros({hidden_dim}, hidden_states.options()),
+    });
+    REQUIRE(at::equal(read.cpu(), expected.cpu()));
+}
+
 TEST_CASE("the block writes write nothing for padding tokens and for requests without input tokens") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");

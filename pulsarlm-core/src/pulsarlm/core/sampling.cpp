@@ -27,6 +27,11 @@ at::Tensor rows_on_device(const std::vector<value_type>& values, at::ScalarType 
     return pinned.to(device, /*non_blocking=*/true);
 }
 
+at::Tensor race_winners(const at::Tensor& scores, const at::Tensor& temperatures, const at::Tensor& draws) {
+    const at::Tensor keys = ops::cuda::gumbel_race(scores, temperatures, draws, 0, 0);
+    return 0xffffffffll - keys.bitwise_and(0xffffffffll);
+}
+
 }  // namespace
 
 std::uint64_t sampling_seed(std::optional<std::uint64_t> seed) {
@@ -83,7 +88,7 @@ make_sampling_inputs(std::span<const sampling_params> params, std::span<const sa
 // drawing row and 0 for an argmax row.
 at::Tensor sample(const at::Tensor& logits, const sampling_inputs& inputs) {
     if (!inputs.filters) {
-        return ops::cuda::gumbel_race(logits.contiguous(), inputs.temperatures, inputs.draws);
+        return race_winners(logits.contiguous(), inputs.temperatures, inputs.draws);
     }
     const std::int64_t vocab = logits.size(1);
     at::Tensor drawing = inputs.temperatures > 0.0f;
@@ -92,7 +97,7 @@ at::Tensor sample(const at::Tensor& logits, const sampling_inputs& inputs) {
     at::Tensor ranks = at::arange(vocab, sorted.options().dtype(at::kLong)).unsqueeze(0);
     at::Tensor kept = ranks < inputs.top_k.unsqueeze(1);
     kept &= at::cumsum(sorted, -1) - sorted <= inputs.top_p.unsqueeze(1);
-    at::Tensor rank = ops::cuda::gumbel_race(at::log(sorted * kept).contiguous(), drawing.to(at::kFloat), inputs.draws);
+    at::Tensor rank = race_winners(at::log(sorted * kept).contiguous(), drawing.to(at::kFloat), inputs.draws);
     return order.gather(1, rank.unsqueeze(1)).squeeze(1);
 }
 
