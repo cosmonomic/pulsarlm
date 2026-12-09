@@ -14,6 +14,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 namespace pulsarlm::ops::cuda::attention::kernel {
@@ -126,16 +127,20 @@ constexpr int attention_row_blocks(int head_dim) {
     return head_dim <= 64 ? 4 : head_dim <= 256 ? 2 : 1;
 }
 
-constexpr int attention_key_tile(int head_dim) {
-    return head_dim <= 256 ? 32 : 16;
+/*!
+ * @return The keys of one key tile. The key tiles of rows longer than 512 bytes hold 16 keys, so that the tiles of the
+ * larger head dims fit the shared memory of a CTA.
+ */
+template <typename scalar_type> constexpr int attention_key_tile(int head_dim) {
+    return sizeof(scalar_type) * head_dim <= 512 ? 32 : 16;
 }
 
 /*!
- * @return The CTAs of the attention kernel that the registers of one SM hold. The tiles of the head dims up to 128 fit
- * the shared memory of an SM twice.
+ * @return The CTAs of the attention kernel that the registers of one SM hold. The tiles of 2-byte elements and head
+ * dims up to 128 fit the shared memory of an SM twice.
  */
-constexpr int attention_ctas_per_sm(int head_dim) {
-    return head_dim <= 128 ? 2 : 1;
+template <typename scalar_type> constexpr int attention_ctas_per_sm(int head_dim) {
+    return sizeof(scalar_type) == 2 && head_dim <= 128 ? 2 : 1;
 }
 
 /*!
@@ -148,7 +153,7 @@ constexpr int block_maxima_floats = 2048;
  */
 template <typename scalar_type, int head_dim, int row_blocks> struct attention_tiles {
     static constexpr int rows = 16 * row_blocks;
-    static constexpr int key_tile = attention_key_tile(head_dim);
+    static constexpr int key_tile = attention_key_tile<scalar_type>(head_dim);
     static constexpr int slots = block_maxima_floats / rows;
     static constexpr int row_lanes = attention_threads / rows;
     static constexpr int row_cols = key_tile / row_lanes;
@@ -216,7 +221,7 @@ fill_rotated_rows(scalar_type* tile, int rows, int filled_rows, const rotate_typ
 /*!
  * @brief The source row of the asynchronous copies of 0 bytes, as long as the longest staged row.
  */
-__device__ __align__(16) const unsigned char empty_row[1024] = {};
+__device__ __align__(16) const unsigned char empty_row[2048] = {};
 
 /*!
  * @brief Issues the asynchronous copies of the rows [0, tile_rows) of a swizzled tile of row_elems columns from global
@@ -228,9 +233,10 @@ __device__ __align__(16) const unsigned char empty_row[1024] = {};
  */
 template <typename scalar_type, int row_elems, int tile_rows, int threads, typename staged_type, typename source_type>
 __device__ __forceinline__ void stage_rows(scalar_type* tile, const staged_type& staged, const source_type& source) {
-    static_assert(sizeof(scalar_type) == 2, "the tile staging moves 8 elements at a time");
     constexpr int half = row_elems / 2;
     constexpr int half_chunks = half / 8;
+    constexpr int copy_elems = 16 / sizeof(scalar_type);
+    static_assert(8 % copy_elems == 0, "the 8 elements of a chunk must fill whole 16-byte copies");
     static_assert(row_elems * sizeof(scalar_type) <= sizeof(empty_row));
     for (int c = threadIdx.x; c < tile_rows * half_chunks; c += threads) {
         const int row = c / half_chunks;
@@ -238,12 +244,19 @@ __device__ __forceinline__ void stage_rows(scalar_type* tile, const staged_type&
         const bool copied = staged(row);
         const scalar_type* row_source = copied ? source(row) : reinterpret_cast<const scalar_type*>(empty_row);
         const int bytes = copied ? 16 : 0;
-        attention::cp_async_16(tile + cuda::kernel::swizzled_offset<row_elems>(row, d), row_source + d, bytes);
-        attention::cp_async_16(
-            tile + cuda::kernel::swizzled_offset<row_elems>(row, d + half),
-            row_source + half + d,
-            bytes
-        );
+#pragma unroll
+        for (int e = 0; e < 8; e += copy_elems) {
+            attention::cp_async_16(
+                tile + cuda::kernel::swizzled_offset<row_elems>(row, d) + e,
+                row_source + d + e,
+                bytes
+            );
+            attention::cp_async_16(
+                tile + cuda::kernel::swizzled_offset<row_elems>(row, d + half) + e,
+                row_source + half + d + e,
+                bytes
+            );
+        }
     }
 }
 
@@ -252,6 +265,18 @@ __device__ __forceinline__ void stage_rows(scalar_type* tile, const staged_type&
  */
 template <int row_elems> __device__ __forceinline__ int first_rotated_pair(int tid) {
     return tid % (row_elems / 16) * 8;
+}
+
+/*!
+ * @brief Copies the 8 elements at source to destination, where both start at a multiple of 16 bytes.
+ */
+template <typename scalar_type>
+__device__ __forceinline__ void copy_chunk(scalar_type* destination, const scalar_type* source) {
+    static_assert(sizeof(scalar_type) == 2 || sizeof(scalar_type) == 4);
+    *reinterpret_cast<uint4*>(destination) = *reinterpret_cast<const uint4*>(source);
+    if constexpr (sizeof(scalar_type) == 4) {
+        *reinterpret_cast<uint4*>(destination + 4) = *reinterpret_cast<const uint4*>(source + 4);
+    }
 }
 
 /*!
@@ -275,17 +300,48 @@ __device__ __forceinline__ void rotate_rows(scalar_type* tile, const rotated_typ
         const int hi_at = cuda::kernel::swizzled_offset<row_elems>(row, pair + half);
         alignas(16) scalar_type lo[8];
         alignas(16) scalar_type hi[8];
-        *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(tile + lo_at);
-        *reinterpret_cast<uint4*>(hi) = *reinterpret_cast<const uint4*>(tile + hi_at);
+        copy_chunk(lo, tile + lo_at);
+        copy_chunk(hi, tile + hi_at);
         rotate(row, lo, hi);
-        *reinterpret_cast<uint4*>(tile + lo_at) = *reinterpret_cast<const uint4*>(lo);
-        *reinterpret_cast<uint4*>(tile + hi_at) = *reinterpret_cast<const uint4*>(hi);
+        copy_chunk(tile + lo_at, lo);
+        copy_chunk(tile + hi_at, hi);
+    }
+}
+
+/*!
+ * @return sum plus the products of the 4 elements of a and b, added in order with fp32 FMAs.
+ */
+__device__ __forceinline__ float add_products(const float4& a, const float4& b, float sum) {
+    return fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.y, b.y, fmaf(a.x, b.x, sum))));
+}
+
+/*!
+ * @brief Adds to scores the dot products of the rows row and row + 8 of the swizzled float tile sQ with the rows key
+ * and key + 1 of the swizzled float tile sK, in the order (row, key), (row, key + 1), (row + 8, key), (row + 8, key + 1).
+ */
+template <int row_elems>
+__device__ __forceinline__ void
+add_float_scores(const float* sQ, const float* sK, int row, int key, float (&scores)[4]) {
+#pragma unroll 8
+    for (int d = 0; d < row_elems; d += 4) {
+        const auto load = [&](const float* tile, int tile_row) {
+            return *reinterpret_cast<const float4*>(&tile[cuda::kernel::swizzled_offset<row_elems>(tile_row, d)]);
+        };
+        const float4 low_query = load(sQ, row);
+        const float4 high_query = load(sQ, row + 8);
+        const float4 first_key = load(sK, key);
+        const float4 second_key = load(sK, key + 1);
+        scores[0] = add_products(low_query, first_key, scores[0]);
+        scores[1] = add_products(low_query, second_key, scores[1]);
+        scores[2] = add_products(high_query, first_key, scores[2]);
+        scores[3] = add_products(high_query, second_key, scores[3]);
     }
 }
 
 /*!
  * @brief sS[row][key] = the dot product of the rows of sQ in the 16-row blocks below used_blocks with the keys of sK,
- * with the (row block, 8-key subtile) pairs striped across the warps.
+ * with the (row block, 8-key subtile) pairs striped across the warps. Tiles of 2-byte elements multiply on the tensor
+ * cores, and float tiles multiply with fp32 FMAs.
  */
 template <typename scalar_type, int key_tile, int row_elems, bool bf16, int nwarps>
 __device__ __forceinline__ void
@@ -301,17 +357,21 @@ tile_scores(const scalar_type* sQ, const scalar_type* sK, float* sS, int used_bl
     for (int task = warp; task < used_blocks * subtiles; task += nwarps) {
         const int block = task / subtiles;
         const int subtile = task % subtiles;
-        const int chunk = subtile >> 1;
-        const int within = subtile & 1;
         float acc[4] = {0, 0, 0, 0};
+        if constexpr (std::is_same_v<scalar_type, float>) {
+            add_float_scores<row_elems>(sQ, sK, block * 16 + gid, subtile * 8 + tg * 2, acc);
+        } else {
+            const int chunk = subtile >> 1;
+            const int within = subtile & 1;
 #pragma unroll
-        for (int dc = 0; dc < row_elems / 16; ++dc) {
-            std::uint32_t ra[4];
-            std::uint32_t kf[4];
-            mma::ldmatrix_x4(ra, &sQ[cuda::kernel::swizzled_offset<row_elems>(block * 16 + arow, dc * 16 + acol)]);
-            mma::ldmatrix_x4(kf, &sK[cuda::kernel::swizzled_offset<row_elems>(chunk * 16 + arow, dc * 16 + acol)]);
-            std::uint32_t b[2] = {within ? kf[1] : kf[0], within ? kf[3] : kf[2]};
-            mma::mma_m16n8k16<bf16>(acc, ra, b, acc);
+            for (int dc = 0; dc < row_elems / 16; ++dc) {
+                std::uint32_t ra[4];
+                std::uint32_t kf[4];
+                mma::ldmatrix_x4(ra, &sQ[cuda::kernel::swizzled_offset<row_elems>(block * 16 + arow, dc * 16 + acol)]);
+                mma::ldmatrix_x4(kf, &sK[cuda::kernel::swizzled_offset<row_elems>(chunk * 16 + arow, dc * 16 + acol)]);
+                std::uint32_t b[2] = {within ? kf[1] : kf[0], within ? kf[3] : kf[2]};
+                mma::mma_m16n8k16<bf16>(acc, ra, b, acc);
+            }
         }
         float* scores = sS + block * 16 * key_tile + subtile * 8 + tg * 2;
         scores[gid * key_tile] = acc[0];

@@ -118,8 +118,9 @@ template <typename scalar_type> struct qsa_params {
  * token i / splits / KV heads. The mass follows the rules of gqa with query tiles of one input token.
  */
 template <typename scalar_type, int page_size, int head_dim, bool bf16>
-__global__ void
-__launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) qsa(const qsa_params<scalar_type> p) {
+__global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scalar_type>(head_dim)) qsa(
+    const qsa_params<scalar_type> p
+) {
     using tiles_type = attention_tiles<scalar_type, head_dim, 1>;
     constexpr int key_tile = tiles_type::key_tile;
     wait_for_prior_kernels();
@@ -249,8 +250,9 @@ template <typename scalar_type> struct draft_qsa_params {
  * i / splits / KV heads.
  */
 template <typename scalar_type, int page_size, int head_dim, bool bf16>
-__global__ void
-__launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_qsa(const draft_qsa_params<scalar_type> p) {
+__global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scalar_type>(head_dim)) draft_qsa(
+    const draft_qsa_params<scalar_type> p
+) {
     using tiles_type = attention_tiles<scalar_type, head_dim, 1>;
     constexpr int key_tile = tiles_type::key_tile;
     wait_for_prior_kernels();
@@ -419,7 +421,7 @@ qsa(const at::Tensor& q,
     );
     const std::int64_t requests = request_offsets.size(0) - 1;
     const std::int64_t group = q.size(1) / n_kv_heads;
-    dispatch<reduced_floating_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
+    dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
         "qsa",
         {q.scalar_type(), page_size, q.size(2)},
         [&](auto dtype, auto page_size, auto head_dim) {
@@ -601,7 +603,7 @@ at::Tensor draft_qsa(
     );
     const std::int64_t requests = request_offsets.size(0) - 1;
     const std::int64_t group = q.size(1) / n_kv_heads;
-    dispatch<reduced_floating_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
+    dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
         "draft_qsa",
         {q.scalar_type(), page_size, q.size(2)},
         [&](auto dtype, auto page_size, auto head_dim) {

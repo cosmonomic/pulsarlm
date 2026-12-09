@@ -22,7 +22,7 @@ namespace pulsarlm::ops::cuda::attention {
  * positions with theta, partial_rotary_factor and llama3_scaling, in the convention of ops::rope_parameters. Local
  * query head h reads local KV head h / (local query heads / local_kv_heads).
  *
- * @param q [input tokens, local query heads, head_dim], unrotated, float16 or bfloat16.
+ * @param q [input tokens, local query heads, head_dim], unrotated, float32, float16 or bfloat16.
  * @param request_offsets int32 [max_running_requests + 1].
  * @param request_rope_positions int64 [max_running_requests].
  * @param sequence_block_ptrs int64 [sequence blocks].

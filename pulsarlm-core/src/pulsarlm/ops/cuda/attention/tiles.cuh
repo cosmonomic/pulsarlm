@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include <cuda_runtime.h>
 
@@ -9,7 +10,8 @@
 
 // Shared m16n8k16 tensor-core attention tiles for the sm_120 paged-attention
 // kernels (decode + prefill). Both GEMMs run on the bf16/fp16 MMA in mma.cuh
-// with fp32 accumulate.
+// with fp32 accumulate. With float tiles, both GEMMs run as fp32 FMAs, and each
+// lane computes the same output elements as in the MMA layout below.
 //
 // Fragment/tile layout invariants (do not reorder the register pairings; they
 // encode the m16n8k16 operand layout):
@@ -82,6 +84,42 @@ template <int head_dim, int nwarps> __device__ constexpr int pv_slabs_per_warp()
     return (head_dim / 16 + nwarps - 1) / nwarps;
 }
 
+/*!
+ * @brief Adds to low and high the products of the float tile sP with the columns [column, column + 16) of the float
+ * tile sV, with fp32 FMAs in key order, in the order of the accumulators of two m16n8k16 MMAs for this lane: low holds
+ * the columns column + tg × 2 and column + tg × 2 + 1, high the same columns plus 8, each for the rows gid and gid + 8.
+ */
+template <int key_tile, int head_dim, bool swizzle>
+__device__ __forceinline__ void
+add_float_values(const float* sP, const float* sV, int column, float (&low)[4], float (&high)[4]) {
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2, tg = lane & 3;
+#pragma unroll
+    for (int key = 0; key < key_tile; key += 4) {
+        const float4 low_row = *reinterpret_cast<const float4*>(&sP[gid * key_tile + key]);
+        const float4 high_row = *reinterpret_cast<const float4*>(&sP[(gid + 8) * key_tile + key]);
+        const float low_probabilities[4] = {low_row.x, low_row.y, low_row.z, low_row.w};
+        const float high_probabilities[4] = {high_row.x, high_row.y, high_row.z, high_row.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 low_values = *reinterpret_cast<const float2*>(
+                &sV[tile_offset<head_dim, swizzle>(key + j, column + tg * 2)]
+            );
+            const float2 high_values = *reinterpret_cast<const float2*>(
+                &sV[tile_offset<head_dim, swizzle>(key + j, column + 8 + tg * 2)]
+            );
+            low[0] = fmaf(low_probabilities[j], low_values.x, low[0]);
+            low[1] = fmaf(low_probabilities[j], low_values.y, low[1]);
+            low[2] = fmaf(high_probabilities[j], low_values.x, low[2]);
+            low[3] = fmaf(high_probabilities[j], low_values.y, low[3]);
+            high[0] = fmaf(low_probabilities[j], high_values.x, high[0]);
+            high[1] = fmaf(low_probabilities[j], high_values.y, high[1]);
+            high[2] = fmaf(high_probabilities[j], high_values.x, high[2]);
+            high[3] = fmaf(high_probabilities[j], high_values.y, high[3]);
+        }
+    }
+}
+
 template <typename scalar_type, int key_tile, int head_dim, bool bf16, int nwarps, bool swizzle = false>
 __device__ __forceinline__ void
 tile_pv_registers(const scalar_type* sP, const scalar_type* sV, const float* row_rescale, float* out, int warp) {
@@ -93,10 +131,13 @@ tile_pv_registers(const scalar_type* sP, const scalar_type* sV, const float* row
     const int quad = lane >> 3, rin = lane & 7;
     const int arow = (quad & 1) * 8 + rin, acol = (quad >> 1) * 8;
 
-    uint32_t pa[k_chunks][4];
+    constexpr bool tensor_cores = !std::is_same_v<scalar_type, float>;
+    [[maybe_unused]] uint32_t pa[k_chunks][4];
+    if constexpr (tensor_cores) {
 #pragma unroll
-    for (int kc = 0; kc < k_chunks; ++kc) {
-        mma::ldmatrix_x4(pa[kc], &sP[arow * key_tile + kc * 16 + acol]);
+        for (int kc = 0; kc < k_chunks; ++kc) {
+            mma::ldmatrix_x4(pa[kc], &sP[arow * key_tile + kc * 16 + acol]);
+        }
     }
 
     const float rescale_low = row_rescale[gid], rescale_high = row_rescale[gid + 8];
@@ -108,14 +149,18 @@ tile_pv_registers(const scalar_type* sP, const scalar_type* sV, const float* row
             break;
         }
         float of0[4] = {0, 0, 0, 0}, of1[4] = {0, 0, 0, 0};
+        if constexpr (tensor_cores) {
 #pragma unroll
-        for (int kc = 0; kc < k_chunks; ++kc) {
-            uint32_t vb[4];
-            mma::ldmatrix_x4_trans(vb, &sV[tile_offset<head_dim, swizzle>(kc * 16 + arow, ds * 16 + acol)]);
-            uint32_t b0[2] = {vb[0], vb[1]};  // dims ds*16+0..7
-            uint32_t b1[2] = {vb[2], vb[3]};  // dims ds*16+8..15
-            mma::mma_m16n8k16<bf16>(of0, pa[kc], b0, of0);
-            mma::mma_m16n8k16<bf16>(of1, pa[kc], b1, of1);
+            for (int kc = 0; kc < k_chunks; ++kc) {
+                uint32_t vb[4];
+                mma::ldmatrix_x4_trans(vb, &sV[tile_offset<head_dim, swizzle>(kc * 16 + arow, ds * 16 + acol)]);
+                uint32_t b0[2] = {vb[0], vb[1]};  // dims ds*16+0..7
+                uint32_t b1[2] = {vb[2], vb[3]};  // dims ds*16+8..15
+                mma::mma_m16n8k16<bf16>(of0, pa[kc], b0, of0);
+                mma::mma_m16n8k16<bf16>(of1, pa[kc], b1, of1);
+            }
+        } else {
+            add_float_values<key_tile, head_dim, swizzle>(sP, sV, ds * 16, of0, of1);
         }
         float* acc = out + slab * pv_slab_accums;
         acc[0] = __fadd_rn(__fmul_rn(acc[0], rescale_low), of0[0]);

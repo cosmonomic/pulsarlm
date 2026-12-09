@@ -36,7 +36,7 @@ namespace pulsarlm::ops::cuda::attention {
  * the dot product of the rotated query and the rotated key times scale. The op writes nothing for a request whose mass
  * weights are all 0.
  *
- * @param q [input tokens, local query heads, head_dim], unrotated, float16 or bfloat16.
+ * @param q [input tokens, local query heads, head_dim], unrotated, float32, float16 or bfloat16.
  * @param request_offsets int32 [max_running_requests + 1]. The input tokens past request_offsets[max_running_requests]
  * are padding.
  * @param request_rope_positions int64 [max_running_requests].

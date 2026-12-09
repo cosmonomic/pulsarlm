@@ -47,8 +47,9 @@ template <typename scalar_type> struct swa_params {
  * i / splits / KV heads.
  */
 template <typename scalar_type, int page_size, int head_dim, bool bf16, int row_blocks>
-__global__ void
-__launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) swa(const swa_params<scalar_type> p) {
+__global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scalar_type>(head_dim)) swa(
+    const swa_params<scalar_type> p
+) {
     using tiles_type = attention_tiles<scalar_type, head_dim, row_blocks>;
     constexpr int key_tile = tiles_type::key_tile;
     wait_for_prior_kernels();
@@ -169,7 +170,7 @@ swa(const at::Tensor& q,
     }
     const std::int64_t requests = request_offsets.size(0) - 1;
     const std::int64_t group = q.size(1) / local_kv_heads;
-    dispatch<reduced_floating_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
+    dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
         "swa",
         {q.scalar_type(), page_size, q.size(2)},
         [&](auto dtype, auto page_size, auto head_dim) {

@@ -40,8 +40,9 @@ constexpr int score_groups_per_slice = 512;
  * the index dims and zeros.
  */
 template <typename scalar_type, int row_elems> struct score_tiles {
-    // The tiles of more than 16 key groups of 512 columns exceed the 99 KiB of shared memory of a CTA on sm_120.
-    static constexpr int key_tile = row_elems <= 256 ? 64 : 16;
+    // The tiles of more than 16 key groups of rows longer than 512 bytes exceed the 99 KiB of shared memory of a CTA on
+    // sm_120.
+    static constexpr int key_tile = sizeof(scalar_type) * row_elems <= 512 ? 64 : 16;
     static_assert(score_groups_per_slice % key_tile == 0);
 
     scalar_type* sQ;  // [score_rows, row_elems], swizzled
@@ -498,7 +499,7 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
     );
     const std::int64_t tokens_per_tile = kernel::score_rows / index_heads;
     const std::int64_t slices = (max_groups + kernel::score_groups_per_slice - 1) / kernel::score_groups_per_slice;
-    dispatch<reduced_floating_dtypes, attention::supported_page_dims, attention::supported_index_head_dims>(
+    dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_index_head_dims>(
         op,
         {index_queries.scalar_type(), page_size, dim},
         [&](auto dtype, auto page_size, auto index_head_dim) {

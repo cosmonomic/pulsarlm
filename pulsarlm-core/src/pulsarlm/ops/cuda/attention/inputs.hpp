@@ -21,6 +21,7 @@ constexpr int max_index_heads = 64;
 
 namespace pulsarlm::ops::cuda::attention {
 
+using supported_dtypes = cuda::dtype_list<"dtype", float, at::Half, at::BFloat16>;
 using supported_page_dims = cuda::dim_list<"page size", 16, 32>;
 using supported_head_dims = cuda::dim_list<"head dim", 64, 128, 256, 512>;
 using supported_index_head_dims = cuda::dim_list<"index head dim", 64, 128, 256, 512>;
@@ -78,9 +79,10 @@ inline void check_queries(const char* op, const at::Tensor& q, std::int64_t n_kv
     TORCH_CHECK(on_cuda(q), op, ": all tensors must be CUDA tensors");
     check_on_current_device(op, {q});
     TORCH_CHECK(
-        (q.scalar_type() == at::kHalf || q.scalar_type() == at::kBFloat16) && q.dim() == 3 && q.is_contiguous(),
+        (q.scalar_type() == at::kFloat || q.scalar_type() == at::kHalf || q.scalar_type() == at::kBFloat16) &&
+            q.dim() == 3 && q.is_contiguous(),
         op,
-        ": q must be contiguous float16 or bfloat16 [input tokens, local query heads, head_dim]"
+        ": q must be contiguous float32, float16 or bfloat16 [input tokens, local query heads, head_dim]"
     );
     const std::int64_t n_q_heads = q.size(1);
     const std::int64_t head_dim = q.size(2);

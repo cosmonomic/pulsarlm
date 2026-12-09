@@ -25,7 +25,7 @@ namespace pulsarlm::ops::cuda::attention {
  * then attends the keys of KV head k at most at P in the selected key groups as gqa attends keys, and the op writes the
  * mass as gqa writes it.
  *
- * @param q [input tokens, local query heads, head_dim], unrotated, float16 or bfloat16.
+ * @param q [input tokens, local query heads, head_dim], unrotated, float32, float16 or bfloat16.
  * @param index_queries [input tokens, index heads, index_head_dim], normalized and unrotated, in the dtype of q,
  * with at most 64 index heads and an index_head_dim of 64, 128, 256 or 512.
  * @param request_rope_positions int64 [max_running_requests].

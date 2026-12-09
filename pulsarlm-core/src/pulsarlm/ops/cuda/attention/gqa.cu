@@ -55,8 +55,9 @@ template <typename scalar_type> struct gqa_params {
  * input tokens takes the contributions of the tiles in tile order, through the counter of each block.
  */
 template <typename scalar_type, int page_size, int head_dim, bool bf16, int row_blocks>
-__global__ void
-__launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) gqa(const gqa_params<scalar_type> p) {
+__global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scalar_type>(head_dim)) gqa(
+    const gqa_params<scalar_type> p
+) {
     using tiles_type = attention_tiles<scalar_type, head_dim, row_blocks>;
     constexpr int key_tile = tiles_type::key_tile;
     wait_for_prior_kernels();
@@ -201,8 +202,9 @@ template <typename scalar_type> struct draft_gqa_params {
  * handles split i % splits of KV head i / splits % KV heads of query tile i / splits / KV heads.
  */
 template <typename scalar_type, int page_size, int head_dim, bool bf16, int row_blocks>
-__global__ void
-__launch_bounds__(attention_threads, attention_ctas_per_sm(head_dim)) draft_gqa(const draft_gqa_params<scalar_type> p) {
+__global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scalar_type>(head_dim)) draft_gqa(
+    const draft_gqa_params<scalar_type> p
+) {
     using tiles_type = attention_tiles<scalar_type, head_dim, row_blocks>;
     constexpr int key_tile = tiles_type::key_tile;
     wait_for_prior_kernels();
@@ -345,7 +347,7 @@ gqa(const at::Tensor& q,
     }
     const std::int64_t requests = request_offsets.size(0) - 1;
     const std::int64_t group = q.size(1) / n_kv_heads;
-    dispatch<reduced_floating_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
+    dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
         "gqa",
         {q.scalar_type(), page_size, q.size(2)},
         [&](auto dtype, auto page_size, auto head_dim) {
@@ -485,7 +487,7 @@ at::Tensor draft_gqa(
     }
     const std::int64_t requests = request_offsets.size(0) - 1;
     const std::int64_t group = q.size(1) / n_kv_heads;
-    dispatch<reduced_floating_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
+    dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_head_dims>(
         "draft_gqa",
         {q.scalar_type(), page_size, q.size(2)},
         [&](auto dtype, auto page_size, auto head_dim) {
