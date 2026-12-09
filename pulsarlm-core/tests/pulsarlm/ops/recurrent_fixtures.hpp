@@ -104,7 +104,7 @@ class recurrent_blocks {
     }
 
     at::Tensor sequence_offsets() const {
-        return this->sequence.offsets.select(0, 1);
+        return this->sequence.offsets.narrow(0, 1, 1);
     }
 
     const recurrent_case& c;

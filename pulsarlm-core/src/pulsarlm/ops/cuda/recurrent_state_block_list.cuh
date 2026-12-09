@@ -167,10 +167,10 @@ inline kernel::recurrent_state_block_list check_recurrent_state_block_list(
         ": sequence_block_ptrs must be contiguous int64 [sequence blocks]"
     );
     TORCH_CHECK(
-        sequence_offsets.scalar_type() == at::kInt && sequence_offsets.dim() == 1 && sequence_offsets.is_contiguous() &&
-            sequence_offsets.size(0) == requests + 1,
+        sequence_offsets.scalar_type() == at::kInt && sequence_offsets.dim() == 2 && sequence_offsets.is_contiguous() &&
+            sequence_offsets.size(0) == 1 && sequence_offsets.size(1) == requests + 1,
         op,
-        ": sequence_offsets must be contiguous int32 [max_running_requests + 1]"
+        ": sequence_offsets must be contiguous int32 [1, max_running_requests + 1]"
     );
     TORCH_CHECK(
         blocks.page_size >= 1 && blocks.page_size <= int32_max && blocks.draft_slots >= 1 &&

@@ -336,7 +336,7 @@ make_recurrent_batch(std::span<const std::int64_t> token_counts, std::int64_t hi
     batch.request_offsets = int32_tensor(request_offsets);
     batch.history_positions = int64_tensor(history_positions);
     batch.block_ptrs = int64_tensor(ptrs);
-    batch.sequence_offsets = int32_tensor(sequence_offsets);
+    batch.sequence_offsets = int32_tensor(sequence_offsets).view({1, -1});
     batch.tokens = request_offsets.back();
     return batch;
 }
@@ -634,7 +634,7 @@ void bench_qsa() {
         const at::Tensor index_queries = at::randn({batch.tokens, index_heads, index_head_dim}, on_gpu(at::kBFloat16));
         const cuda_ops::token_list tokens = attention_tokens(batch);
         const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.narrow(0, 0, kv_heads));
-        const at::Tensor index_sequence_offsets = batch.sequence_offsets.select(0, kv_heads);
+        const at::Tensor index_sequence_offsets = batch.sequence_offsets.narrow(0, kv_heads, 1);
         at::Tensor counters = at::zeros({cuda_ops::attention::qsa_counters(batch.blocks)}, on_gpu(at::kInt));
         cuda_ops::mass_output mass{
             .request_mass_weights = at::ones({batch.tokens}, on_gpu(at::kFloat)),
@@ -677,7 +677,7 @@ void bench_draft_qsa() {
         const at::Tensor index_queries = at::randn({batch.tokens, index_heads, index_head_dim}, on_gpu(at::kBFloat16));
         const cuda_ops::token_list tokens = attention_tokens(batch);
         const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.narrow(0, 0, kv_heads));
-        const at::Tensor index_sequence_offsets = batch.sequence_offsets.select(0, kv_heads);
+        const at::Tensor index_sequence_offsets = batch.sequence_offsets.narrow(0, kv_heads, 1);
         time_op("draft_qsa", s.phase, s.name, [&] {
             cuda_ops::attention::draft_qsa(
                 q,

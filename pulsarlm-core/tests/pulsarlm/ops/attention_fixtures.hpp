@@ -324,7 +324,7 @@ class attention_batch {
     }
 
     at::Tensor index_offset_row() const {
-        return this->sequence.offsets.select(0, 1 + this->c.rows());
+        return this->sequence.offsets.narrow(0, 1 + this->c.rows(), 1);
     }
 
     /*!

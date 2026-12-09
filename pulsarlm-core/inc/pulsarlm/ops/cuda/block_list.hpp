@@ -53,16 +53,17 @@ struct written_block_list {
  * contains page_size positions, and input token i ends a page when its history position plus 1 is a multiple of
  * page_size.
  *
- * The blocks of request r are sequence_block_ptrs[e .. sequence_offsets[r + 1]) with e = sequence_offsets[r]. The
- * blocks start with the draft_slots slots e .. e + draft_slots - 1 of the request, followed by the block of the head
- * page end at e + draft_slots. When the input tokens of the request cross the end of a page, the block of that page end
- * follows at e + draft_slots + 1. sequence_offsets is the row of the recurrent state layout of the layer.
+ * The blocks of request r are sequence_block_ptrs[e .. sequence_offsets[0, r + 1]) with e = sequence_offsets[0, r].
+ * The blocks start with the draft_slots slots e .. e + draft_slots - 1 of the request, followed by the block of the
+ * head page end at e + draft_slots. When the input tokens of the request cross the end of a page, the block of that
+ * page end follows at e + draft_slots + 1. The one row of sequence_offsets is the row of the recurrent state layout of
+ * the layer.
  */
 struct recurrent_state_block_list {
     at::Tensor request_offsets;  // int32 [max_running_requests + 1]
     at::Tensor request_history_positions;  // int64 [max_running_requests]
     at::Tensor sequence_block_ptrs;  // int64 [sequence blocks]
-    at::Tensor sequence_offsets;  // int32 [max_running_requests + 1]
+    at::Tensor sequence_offsets;  // int32 [1, max_running_requests + 1]
     std::int64_t page_size;
     std::int64_t draft_slots;
 };

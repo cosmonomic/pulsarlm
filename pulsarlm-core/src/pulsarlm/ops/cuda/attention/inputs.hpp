@@ -215,10 +215,10 @@ inline void check_index_inputs(
         " heads"
     );
     TORCH_CHECK(
-        contiguous_of(index_sequence_offsets, at::kInt, 1) &&
-            index_sequence_offsets.size(0) == blocks.sequence_offsets.size(1),
+        contiguous_of(index_sequence_offsets, at::kInt, 2) && index_sequence_offsets.size(0) == 1 &&
+            index_sequence_offsets.size(1) == blocks.sequence_offsets.size(1),
         op,
-        ": index_sequence_offsets must be contiguous int32 [max_running_requests + 1]"
+        ": index_sequence_offsets must be contiguous int32 [1, max_running_requests + 1]"
     );
     TORCH_CHECK(ratio >= 1 && blocks.page_size % ratio == 0, op, ": ratio must divide page_size");
     TORCH_CHECK(top_key_groups >= 0 && top_key_groups < int32_max, op, ": top_key_groups must not be negative");

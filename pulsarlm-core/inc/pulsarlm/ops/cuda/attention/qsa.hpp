@@ -29,7 +29,7 @@ namespace pulsarlm::ops::cuda::attention {
  * with at most 64 index heads and an index_head_dim of 64, 128, 256 or 512.
  * @param tokens The input tokens of the batch.
  * @param blocks The blocks of the kv layouts of the layer, one row per local KV head.
- * @param index_sequence_offsets int32 [max_running_requests + 1], the row of the layer's index key layout, which
+ * @param index_sequence_offsets int32 [1, max_running_requests + 1], the row of the layer's index key layout, which
  * follows the kv layouts of the layer. The row indexes blocks.sequence_block_ptrs and blocks.sequence_rope_positions.
  * @param key_group_offset The byte offset of the key groups in a block of an index key layout.
  * @param ratio The number of positions in one key group.
@@ -38,8 +38,8 @@ namespace pulsarlm::ops::cuda::attention {
  * @param index_scale The factor of the scores, not negative.
  * @param counters int32 [at least qsa_counters(blocks)] zeros, where blocks is the number of blocks that the rows of
  * blocks.sequence_offsets list together. The op leaves the counters zero.
- * @pre The row of index_sequence_offsets lists, in ascending order of RoPE position, a block for every page that a row
- * of blocks.sequence_offsets lists.
+ * @pre The one row of index_sequence_offsets lists, in ascending order of RoPE position, a block for every page that a
+ * row of blocks.sequence_offsets lists.
  * @pre write_key_groups has written every key group that an input token scores.
  * @pre ratio divides blocks.page_size.
  * @pre Every request with input tokens has blocks in every row, and those blocks contain the RoPE positions of its

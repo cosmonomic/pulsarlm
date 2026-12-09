@@ -23,7 +23,7 @@ namespace pulsarlm::ops::cuda {
  * where gate_activation(z) is the activation gate_activation of z, and where the normalized o and its product with
  * norm_weight are each rounded to the dtype of x.
  *
- * The blocks of each request are those that blocks describes, with e = blocks.sequence_offsets[r]. Each block
+ * The blocks of each request are those that blocks describes, with e = blocks.sequence_offsets[0, r]. Each block
  * contains one recurrent state, fp32 [value heads, key dim, value dim] at state_offset bytes. The op starts from the
  * state in slot blocks.draft_slots - 1, or from the zero state when blocks.request_history_positions[r] is 0.
  *

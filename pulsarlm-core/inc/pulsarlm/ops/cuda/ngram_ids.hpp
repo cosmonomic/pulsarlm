@@ -25,9 +25,9 @@ struct ngram_hash {
  * token window of each request, and writes the token windows after the input tokens into the blocks of the request.
  *
  * The input tokens and the blocks of each request are those that blocks describes, with input token i of request r
- * at tokens[blocks.request_offsets[r] + i] and e = blocks.sequence_offsets[r]. Each block contains one token window,
- * int64 [ngram_size - 1] at window_offset bytes. Entry ngram_size - 2 of a token window is the newest token, and entry j
- * is the token ngram_size - 2 - j tokens before it.
+ * at tokens[blocks.request_offsets[r] + i] and e = blocks.sequence_offsets[0, r]. Each block contains one token
+ * window, int64 [ngram_size - 1] at window_offset bytes. Entry ngram_size - 2 of a token window is the newest token,
+ * and entry j is the token ngram_size - 2 - j tokens before it.
  *
  * Context token 0 of an input token is the input token itself. For k from 1 to ngram_size - 1, context token k is the
  * token k positions before the input token, or hash.eos_token_id when one of the k tokens before the input token is

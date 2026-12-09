@@ -45,7 +45,7 @@ at::Tensor gated_delta_net::operator()(const at::Tensor& h, const batch& b, at::
         .request_offsets = b.request_offsets,
         .request_history_positions = b.request_history_positions,
         .sequence_block_ptrs = b.sequence_block_ptrs,
-        .sequence_offsets = b.sequence_offsets.select(0, this->row),
+        .sequence_offsets = b.sequence_offsets.narrow(0, this->row, 1),
         .page_size = this->page_size,
         .draft_slots = this->draft_slots,
     };

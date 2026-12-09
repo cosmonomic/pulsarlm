@@ -19,7 +19,7 @@ inline constexpr std::int64_t max_causal_conv_window = 16;
  * blocks of the request.
  *
  * The input tokens and the blocks of each request are those that blocks describes, with input token i of request r
- * at x[blocks.request_offsets[r] + i] and e = blocks.sequence_offsets[r]. Each block contains one input window,
+ * at x[blocks.request_offsets[r] + i] and e = blocks.sequence_offsets[0, r]. Each block contains one input window,
  * [channels, window] in the dtype of x at window_offset bytes, where window = (kernel - 1) × dilation. Entry window - 1
  * of an input window is the newest input, and entry j is the input window - 1 - j tokens before it.
  *
