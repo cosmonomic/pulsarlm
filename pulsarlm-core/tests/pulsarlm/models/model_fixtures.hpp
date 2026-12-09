@@ -500,6 +500,10 @@ logit_rows(const std::vector<std::int64_t>& request_offsets, std::int64_t draft_
 struct step_result {
     model_batch batch;
     at::Tensor hidden;  // [input tokens, hidden dim]
+    /*!
+     * @brief The model_output::draft_hidden of the model.
+     */
+    at::Tensor model_draft_hidden;  // [input tokens, draft hidden dim]
     at::Tensor sequence_mass;  // [mass elements]
     at::Tensor sequence_mass_norm;  // [mass norm elements]
     at::Tensor logits;  // [logit rows, vocabulary rows of this GPU]
@@ -508,6 +512,11 @@ struct step_result {
      * the token before it, or zeros at position 0. Undefined without a draft model.
      */
     at::Tensor draft_hidden;  // [input tokens, hidden dim]
+    /*!
+     * @brief The model_output::draft_hidden of the draft model in the pass of draft_hidden. Undefined without a draft
+     * model.
+     */
+    at::Tensor draft_model_draft_hidden;  // [input tokens, draft hidden dim]
     /*!
      * @brief The logits of draft_hidden at the logit rows. Undefined without a draft model.
      */
@@ -598,6 +607,7 @@ run_schedule(const any_model_config& config, const std::vector<weight_map>& weig
             const at::Tensor rows = ops::testing::int64_device(logit_rows(batch.request_offsets, schedule.draft_slots));
             const at::Tensor logits = (*modules.lm_head)(output.hidden, rows, stream);
             at::Tensor draft_hidden;
+            at::Tensor draft_model_draft_hidden;
             at::Tensor draft_logits;
             if (modules.draft_model) {
                 at::Tensor before = at::zeros_like(output.draft_hidden);
@@ -616,16 +626,19 @@ run_schedule(const any_model_config& config, const std::vector<weight_map>& weig
                 }
                 const model_output drafted = (*modules.draft_model)(batch.b, before, stream);
                 draft_hidden = drafted.hidden.cpu().to(at::kFloat);
+                draft_model_draft_hidden = drafted.draft_hidden.cpu().to(at::kFloat);
                 draft_logits = (*modules.lm_head)(drafted.hidden, rows, stream).cpu().to(at::kFloat);
             }
             result.steps.push_back(
                 step_result{
                     .batch = std::move(batch),
                     .hidden = output.hidden.cpu().to(at::kFloat),
+                    .model_draft_hidden = output.draft_hidden.cpu().to(at::kFloat),
                     .sequence_mass = output.sequence_mass.cpu(),
                     .sequence_mass_norm = output.sequence_mass_norm.cpu(),
                     .logits = logits.cpu().to(at::kFloat),
                     .draft_hidden = draft_hidden,
+                    .draft_model_draft_hidden = draft_model_draft_hidden,
                     .draft_logits = draft_logits,
                 }
             );
