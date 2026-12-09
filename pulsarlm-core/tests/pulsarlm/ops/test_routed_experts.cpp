@@ -252,6 +252,55 @@ TEST_CASE("routed_experts over each GPU's held experts sums to routed_experts ov
     CHECK(max_relative_error(summed, whole) < (dtype == at::kFloat ? 1e-5 : 2e-2));
 }
 
+TEST_CASE("routed_experts_max_counters bounds routed_experts_counters for every number of tokens", "[ops][cuda]") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const int64_t top_k = 8;
+    const int64_t held = GENERATE(2, 32, 128);
+    const int64_t intermediate = GENERATE(40, 176, 704);
+    const int64_t hidden = 2816;
+    INFO("held " << held << " intermediate " << intermediate);
+    const int64_t bound = pulsarlm::ops::cuda::routed_experts_max_counters(held, intermediate, hidden);
+    for (int64_t tokens = 0; tokens <= 4096; tokens++) {
+        INFO("tokens " << tokens);
+        REQUIRE(pulsarlm::ops::cuda::routed_experts_counters(tokens, top_k, held, intermediate, hidden) <= bound);
+    }
+}
+
+TEST_CASE("routed_experts leaves its counters zero", "[ops][cuda]") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const int64_t tokens = GENERATE(1, 4, 300);
+    const int64_t top_k = 8;
+    const int64_t hidden = 96;
+    const int64_t intermediate = 40;
+    INFO("tokens " << tokens);
+    at::manual_seed(11);
+    at::Tensor h = at::randn({tokens, hidden}, cuda(at::kBFloat16));
+    at::Tensor gate_up_proj = at::randn({expert_count, 2 * intermediate, hidden}, cuda(at::kBFloat16));
+    at::Tensor down_proj = at::randn({expert_count, hidden, intermediate}, cuda(at::kBFloat16));
+    at::Tensor router_logits = at::randn({tokens, expert_count}, cuda(at::kBFloat16));
+    at::Tensor counters = at::zeros(
+        {pulsarlm::ops::cuda::routed_experts_max_counters(expert_count, intermediate, hidden)},
+        cuda(at::kInt)
+    );
+
+    pulsarlm::ops::cuda::routed_experts(
+        h,
+        router_logits,
+        top_k,
+        0,
+        gate_up_proj,
+        down_proj,
+        pulsarlm::ops::expert_activation::gelu_tanh,
+        counters
+    );
+
+    CHECK(counters.count_nonzero().item<int64_t>() == 0);
+}
+
 TEST_CASE("routed_experts replays from a CUDA graph with new inputs", "[ops][cuda]") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");

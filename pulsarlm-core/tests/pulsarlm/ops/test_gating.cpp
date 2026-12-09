@@ -49,4 +49,17 @@ TEST_CASE("silu_mul multiplies silu of the gate half by the up half", "[ops][cud
     CHECK(at::allclose(got.to(at::kFloat), expected.to(at::kFloat), tolerance(dtype), tolerance(dtype)));
 }
 
+TEST_CASE("gelu_tanh_mul multiplies gelu_tanh of the gate half by the up half", "[ops][cuda]") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const auto dtype = GENERATE(at::kFloat, at::kBFloat16);
+    at::Tensor x = at::randn({token_count, 2 * hidden_size}, at::device(at::kCUDA).dtype(dtype));
+
+    at::Tensor got = pulsarlm::ops::cuda::gelu_tanh_mul(x);
+
+    at::Tensor expected = at::gelu(x.narrow(1, 0, hidden_size), "tanh") * x.narrow(1, hidden_size, hidden_size);
+    CHECK(at::allclose(got.to(at::kFloat), expected.to(at::kFloat), tolerance(dtype), tolerance(dtype)));
+}
+
 }  // namespace pulsarlm::ops::testing

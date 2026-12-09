@@ -226,7 +226,7 @@ inline std::vector<std::pair<std::int64_t, std::int64_t>> check_descriptors(
     at::ScalarType dtype
 ) {
     using namespace dense_sizes;
-    const auto [first_kv_head, last_kv_head] = local_kv_heads(config, rank, size);
+    const auto [first_kv_head, last_kv_head] = local_kv_heads(config.n_kv_heads, rank, size);
     std::vector<std::uint32_t> expected_ids;
     for (std::int64_t layer = 0; layer < n_layers; layer++) {
         for (std::int64_t head = first_kv_head; head < last_kv_head; head++) {
@@ -301,7 +301,7 @@ inline void check_mass(
     using namespace dense_sizes;
     for (std::size_t layout = 0; layout < layer_heads.size(); layout++) {
         const auto [layer, kv_head] = layer_heads[layout];
-        const auto [first_column, last_column] = mass_columns(config, rank, size, kv_head);
+        const auto [first_column, last_column] = mass_columns(config.n_heads, config.n_kv_heads, rank, size, kv_head);
         CAPTURE(layer, kv_head);
         std::vector<at::Tensor> actual_mass;
         std::vector<at::Tensor> expected_mass;

@@ -75,11 +75,11 @@ inline std::int64_t local_vocab_rows(std::int64_t vocab_size, std::int64_t size)
 /*!
  * @brief The query heads [first, last) of rank among size ranks.
  *
- * @pre config.n_heads is a multiple of size.
+ * @pre n_heads is a multiple of size.
  */
 inline std::pair<std::int64_t, std::int64_t>
-local_query_heads(const dense_config& config, std::int64_t rank, std::int64_t size) {
-    const std::int64_t share = config.n_heads / size;
+local_query_heads(std::int64_t n_heads, std::int64_t rank, std::int64_t size) {
+    const std::int64_t share = n_heads / size;
     return {rank * share, (rank + 1) * share};
 }
 
@@ -90,12 +90,12 @@ local_query_heads(const dense_config& config, std::int64_t rank, std::int64_t si
  * @pre size divides n_kv_heads, or n_kv_heads divides size.
  */
 inline std::pair<std::int64_t, std::int64_t>
-local_kv_heads(const dense_config& config, std::int64_t rank, std::int64_t size) {
-    if (size <= config.n_kv_heads) {
-        const std::int64_t share = config.n_kv_heads / size;
+local_kv_heads(std::int64_t n_kv_heads, std::int64_t rank, std::int64_t size) {
+    if (size <= n_kv_heads) {
+        const std::int64_t share = n_kv_heads / size;
         return {rank * share, (rank + 1) * share};
     }
-    const std::int64_t head = rank / (size / config.n_kv_heads);
+    const std::int64_t head = rank / (size / n_kv_heads);
     return {head, head + 1};
 }
 
@@ -103,10 +103,15 @@ local_kv_heads(const dense_config& config, std::int64_t rank, std::int64_t size)
  * @brief The columns [first, last) of a mass segment of kv_head that the query heads of rank fill. A segment column
  * of a KV head is the index of a query head within the group of query heads that read the KV head.
  */
-inline std::pair<std::int64_t, std::int64_t>
-mass_columns(const dense_config& config, std::int64_t rank, std::int64_t size, std::int64_t kv_head) {
-    const std::int64_t group = config.n_heads / config.n_kv_heads;
-    const auto [first_query_head, last_query_head] = local_query_heads(config, rank, size);
+inline std::pair<std::int64_t, std::int64_t> mass_columns(
+    std::int64_t n_heads,
+    std::int64_t n_kv_heads,
+    std::int64_t rank,
+    std::int64_t size,
+    std::int64_t kv_head
+) {
+    const std::int64_t group = n_heads / n_kv_heads;
+    const auto [first_query_head, last_query_head] = local_query_heads(n_heads, rank, size);
     const std::int64_t first = std::max(first_query_head, kv_head * group);
     const std::int64_t last = std::min(last_query_head, (kv_head + 1) * group);
     return {first - kv_head * group, last - kv_head * group};
@@ -139,8 +144,8 @@ inline at::Tensor slice_weight(
     std::int64_t rank,
     std::int64_t size
 ) {
-    const auto [first_query_head, last_query_head] = local_query_heads(config, rank, size);
-    const auto [first_kv_head, last_kv_head] = local_kv_heads(config, rank, size);
+    const auto [first_query_head, last_query_head] = local_query_heads(config.n_heads, rank, size);
+    const auto [first_kv_head, last_kv_head] = local_kv_heads(config.n_kv_heads, rank, size);
     const std::int64_t query_rows = (last_query_head - first_query_head) * config.head_dim;
     const std::int64_t kv_rows = (last_kv_head - first_kv_head) * config.head_dim;
     at::Tensor slice = weight;
