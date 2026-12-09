@@ -161,7 +161,7 @@ at::Tensor read_hidden_states(
  * @param key_group_offset The byte offset of the key groups, [page_size / ratio, index_head_dim], in a block.
  * @param norm_weight fp32 [index_head_dim], the weight of the RMSNorm, which multiplies the normalized mean.
  * @param eps The epsilon of the RMSNorm.
- * @param dtype The dtype of the index keys and of the key groups, float16 or bfloat16.
+ * @param dtype The dtype of the index keys and of the key groups, float32, float16 or bfloat16.
  * @pre ratio divides blocks.page_size.
  * @pre blocks.request_block_offsets has one row.
  * @pre The input tokens of each request lie in consecutive blocks from blocks.request_block_offsets[0, r] on, one

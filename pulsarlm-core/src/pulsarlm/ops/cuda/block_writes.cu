@@ -283,6 +283,8 @@ template <typename scalar_type> __global__ void write_key_groups(const write_key
 
 namespace {
 
+using key_group_dtypes = dtype_list<"dtype", float, at::Half, at::BFloat16>;
+
 /*!
  * @brief Checks that the entries source[t, d] of op over rows rows are contiguous and start at multiples of 16 bytes,
  * where source has a row dimension when rows is above 0.
@@ -621,7 +623,11 @@ void write_key_groups(
         op,
         ": sequence_block_ptrs must be contiguous int64 [sequence blocks]"
     );
-    TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16, op, ": dtype must be float16 or bfloat16");
+    TORCH_CHECK(
+        dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16,
+        op,
+        ": dtype must be float32, float16 or bfloat16"
+    );
     const std::int64_t dim = norm_weight.dim() == 1 ? norm_weight.size(0) : 0;
     TORCH_CHECK(
         contiguous_of(norm_weight, at::kFloat, 1) && dim >= 1 && dim <= 1024 && (dim & (dim - 1)) == 0,
@@ -637,7 +643,7 @@ void write_key_groups(
     if (requests == 0) {
         return;
     }
-    dispatch<reduced_floating_dtypes>(op, {dtype}, [&](auto dtype) {
+    dispatch<key_group_dtypes>(op, {dtype}, [&](auto dtype) {
         using scalar_type = typename decltype(dtype)::type;
         launch<&kernel::write_key_groups<scalar_type>>(
             dependent,
