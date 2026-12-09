@@ -5,7 +5,6 @@
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
 
-#include <cassert>
 #include <utility>
 #include <vector>
 
@@ -72,15 +71,13 @@ draft_sampler::draft_sampler(
     pulsarlm::lm_head& head,
     communicator&& comm,
     std::size_t page_size,
-    std::size_t hidden_state_layout,
-    std::size_t hidden_state_bytes
+    std::size_t hidden_state_layout
 )
 : model(model),
   head(head),
   sampler(std::move(comm), head.vocab_rows(), noise_stream::draft),
   page_size(page_size),
-  hidden_state_layout(hidden_state_layout),
-  hidden_state_bytes(hidden_state_bytes) {}
+  hidden_state_layout(hidden_state_layout) {}
 
 draft_output draft_sampler::operator()(
     const batch& b,
@@ -94,7 +91,6 @@ draft_output draft_sampler::operator()(
     const std::int64_t requests = b.request_offsets.size(0) - 1;
     const std::int64_t tokens = b.request_token_ids.size(0);
     const std::int64_t hidden_dim = inputs.hidden.size(1);
-    assert(static_cast<std::size_t>(hidden_dim) * inputs.hidden.element_size() == this->hidden_state_bytes);
     const at::Tensor step_offsets = b.request_offsets.to(at::kLong);
     const at::Tensor active = (step_offsets.narrow(0, 1, requests) - step_offsets.narrow(0, 0, requests)) > 0;
     const at::Tensor kept = inputs.accepted_count.to(at::kLong);

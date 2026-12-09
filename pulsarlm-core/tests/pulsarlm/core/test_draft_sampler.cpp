@@ -99,14 +99,8 @@ std::vector<std::vector<step_drafts>> run(std::int64_t size, const std::vector<d
         const ops::testing::block_lists
             lists = place_blocks(descriptors, schedule, bytes, static_cast<std::uint32_t>(rank) + 1);
         const ops::testing::block_memory memory(total_blocks(lists) * bytes);
-        draft_sampler drafts(
-            *modules.draft_model,
-            *modules.lm_head,
-            std::move(draft_comm),
-            page_size,
-            hidden_state_layout,
-            static_cast<std::size_t>(hidden_dim) * c10::elementSize(at::kHalf)
-        );
+        draft_sampler
+            drafts(*modules.draft_model, *modules.lm_head, std::move(draft_comm), page_size, hidden_state_layout);
         sampler greedy(std::move(reference_comm), modules.lm_head->vocab_rows(), noise_stream::draft);
         const sampling_inputs sampling = greedy_inputs();
         std::vector<at::Tensor> previous_hidden(requests);
