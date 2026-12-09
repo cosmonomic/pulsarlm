@@ -761,7 +761,7 @@ void check_against_reference(
                 chunks,
                 reference,
                 vocab_rows,
-                dtype == at::kHalf ? hidden_tolerance_fp16 : hidden_tolerance_bf16,
+                dtype == at::kFloat ? tolerance : (dtype == at::kHalf ? hidden_tolerance_fp16 : hidden_tolerance_bf16),
                 tolerance
             );
             check_mass(config, result.steps[step], chunks, reference, layouts, rank, size, mass_tolerance);
@@ -781,6 +781,9 @@ TEST_CASE(
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
+    SECTION("fp32") {
+        check_against_reference(shared_kv_config(), at::kFloat, 1e-4, 1e-4, size, false);
+    }
     SECTION("fp16") {
         check_against_reference(shared_kv_config(), at::kHalf, 4e-3, 4e-3, size, false);
     }
@@ -795,6 +798,9 @@ TEST_CASE("gemma4 with values-only full attention layers matches a reference on 
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
+    SECTION("fp32") {
+        check_against_reference(values_only_config(), at::kFloat, 1e-4, 1e-4, size, false);
+    }
     SECTION("fp16") {
         check_against_reference(values_only_config(), at::kHalf, 4e-3, 4e-3, size, false);
     }
@@ -809,6 +815,9 @@ TEST_CASE("gemma4 with experts split by intermediate rows matches a reference on
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
+    SECTION("fp32") {
+        check_against_reference(moe_config(2), at::kFloat, 1e-4, 1e-4, size, false);
+    }
     SECTION("fp16") {
         check_against_reference(moe_config(2), at::kHalf, 4e-3, 4e-3, size, false);
     }
@@ -825,6 +834,9 @@ TEST_CASE("gemma4 with experts held whole by expert matches a reference on 2 and
     }
     const std::int64_t size = GENERATE(2, 4);
     CAPTURE(size);
+    SECTION("fp32") {
+        check_against_reference(moe_config(2), at::kFloat, 1e-4, 1e-4, size, true);
+    }
     SECTION("fp16") {
         check_against_reference(moe_config(2), at::kHalf, 4e-3, 4e-3, size, true);
     }

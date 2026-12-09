@@ -40,6 +40,15 @@ weight_map make_weights(at::ScalarType dtype) {
 
 }  // namespace
 
+TEST_CASE("llama on 1, 2 and 4 ranks matches a dense reference in fp32", "[models][cuda]") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::int64_t size = GENERATE(1, 2, 4);
+    CAPTURE(size);
+    check_against_dense_reference("llama", config, make_weights(at::kFloat), at::kFloat, 1e-4, size);
+}
+
 TEST_CASE("llama on 1, 2 and 4 ranks matches a dense reference in fp16", "[models][cuda]") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");

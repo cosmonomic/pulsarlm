@@ -65,12 +65,6 @@ inline const test_model full_model{
     .drafts = true
 };
 
-/*!
- * @brief Gated DeltaNet layers only, without an MTP layer, which runs in fp32, since the attention ops have no fp32
- * path.
- */
-inline const test_model delta_net_model{.layer_types = {linear_layer, linear_layer}, .drafts = false};
-
 inline bool is_full(const test_model& model, std::size_t layer) {
     return model.layer_types[layer] == full_layer;
 }

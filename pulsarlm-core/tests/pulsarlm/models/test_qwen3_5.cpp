@@ -613,13 +613,13 @@ void check_against_reference(
 
 }  // namespace
 
-TEST_CASE("qwen3_5 with Gated DeltaNet layers only on 1, 2 and 4 ranks matches a reference in fp32", "[models][cuda]") {
+TEST_CASE("qwen3_5 with its MTP layer on 1, 2 and 4 ranks matches a reference in fp32", "[models][cuda]") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
-    check_against_reference(delta_net_model, at::kFloat, 1e-4, size, std::nullopt);
+    check_against_reference(full_model, at::kFloat, 1e-4, size, std::nullopt);
 }
 
 // The recurrent layers carry the rounding of their inputs to fp16 through the state over every token, so the model
