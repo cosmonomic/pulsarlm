@@ -1,9 +1,13 @@
 #pragma once
 
+#include <c10/cuda/CUDAStream.h>
+
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "pulsarlm/block_key.hpp"
@@ -13,34 +17,43 @@
 namespace pulsarlm {
 
 /*!
- * @brief A store of blocks and states in host memory or behind it.
+ * @brief A store of blocks and states.
  *
  * A block is the content of one block of a GPU under its block_key. A state is a record of bytes under the digest of
  * the last full page of a history, together with the keys of the blocks that the record names.
  *
  * A lease references blocks. The store does not delete a block that a lease or a stored state references.
  *
- * The engine calls every function from the thread of its event loop, and every returned task completes on that loop.
- * No function blocks.
+ * read_blocks and write_blocks copy between the store and memory of the caller, which is memory of a GPU or host
+ * memory. Each implementation states which of the two it accepts.
+ *
+ * The caller calls every function from the thread of the event loop of the engine, and every returned task completes
+ * on that loop. No function blocks.
  */
 class block_store {
   public:
-    using lease_id_type = std::uint64_t;
-
+    /*!
+     * @brief The lease of one running request in a store. The request passes its lease to the functions of the store.
+     * The destruction of the lease closes the lease, after which the lease references no block.
+     *
+     * @pre The store outlives the lease.
+     * @pre No task of the store that received the lease is incomplete when the lease is destroyed.
+     */
     struct lease {
-        lease_id_type id;
+        using id_type = std::uint64_t;
+
         /*!
-         * @brief The position in page_digests of the head of the found state, or nothing when no state was found.
+         * @brief The store of the lease, or null after a move from this lease.
          */
-        std::optional<std::size_t> head_position;
-        /*!
-         * @brief The record of the found state. Empty when no state was found.
-         */
-        std::vector<std::byte> record;
-        /*!
-         * @brief The keys of the blocks that the found state names, as write_state received them.
-         */
-        std::vector<block_key> block_keys;
+        block_store* store;
+        id_type id;
+
+        lease(block_store& store, id_type id) noexcept;
+        lease(const lease&) = delete;
+        lease& operator=(const lease&) = delete;
+        lease(lease&& other) noexcept;
+        lease& operator=(lease&& other) noexcept;
+        ~lease();
     };
 
     /*!
@@ -48,27 +61,27 @@ class block_store {
      */
     struct statistics_type {
         /*!
-         * @brief The calls of open_lease that found a state.
+         * @brief The calls of find_state that found a state.
          */
         std::uint64_t state_hits;
         /*!
-         * @brief The calls of open_lease that found no state.
+         * @brief The calls of find_state that found no state.
          */
         std::uint64_t state_misses;
         /*!
-         * @brief The blocks that read_blocks returned host memory for.
+         * @brief The blocks that read_blocks copied to the caller.
          */
         std::uint64_t block_hits;
         /*!
-         * @brief The blocks that read_blocks returned an empty span for.
+         * @brief The blocks of read_blocks that the store did not contain.
          */
         std::uint64_t block_misses;
         /*!
-         * @brief The blocks that write_blocks returned host memory for.
+         * @brief The blocks that write_blocks copied into the store.
          */
         std::uint64_t block_writes;
         /*!
-         * @brief The blocks of write_blocks that the store already had.
+         * @brief The blocks of write_blocks that the store already contained.
          */
         std::uint64_t duplicate_block_writes;
         /*!
@@ -76,11 +89,11 @@ class block_store {
          */
         std::uint64_t failed_block_writes;
         /*!
-         * @brief The calls of write_state that returned true.
+         * @brief The calls of write_state that completed with true.
          */
         std::uint64_t state_writes;
         /*!
-         * @brief The calls of write_state that returned false.
+         * @brief The calls of write_state that completed with false.
          */
         std::uint64_t failed_state_writes;
         /*!
@@ -104,88 +117,125 @@ class block_store {
     virtual ~block_store() = default;
 
     /*!
-     * @brief Opens a lease on the stored state with the longest history.
+     * @brief Opens a lease that references no block.
+     */
+    virtual lease open_lease() = 0;
+
+    /*!
+     * @brief Finds the stored state with the longest history, and makes finder reference every block that the state
+     * names.
      *
-     * The found state is the state whose head is the last digest of page_digests that has a stored state. The new
-     * lease references every block that the found state names. Without a found state the lease references nothing.
+     * The found state is the state whose head is the last digest of page_digests that has a stored state.
      *
      * @param page_digests The digests of the full pages of a history, in order.
+     * @return The record of the found state, or nothing when no digest of page_digests has a stored state. finder
+     * then references the same blocks as before the call.
      */
-    virtual task<lease> open_lease(std::span<const digest> page_digests) = 0;
+    virtual task<std::optional<std::vector<std::byte>>>
+    find_state(const lease& finder, std::span<const digest> page_digests) = 0;
 
     /*!
-     * @brief Reads blocks into host memory.
+     * @brief Copies blocks from the store to memory of the caller.
      *
      * @param keys The keys of the blocks.
-     * @pre lease_id references the block of every key.
-     * @return The host memory of each block, in the order of keys, or an empty span for a block that the store
-     * cannot read. The memory stays valid and unchanged until finish_read for the same lease and keys.
+     * @param destinations The address that receives each block, in the order of keys.
+     * @param stream The stream that the copies run on when the addresses are addresses on a GPU, which is the GPU of
+     * the stream. Nothing when the addresses are addresses of host memory.
+     * @pre reader references the block of every key.
+     * @pre The memory at every destination stays valid until the task completes.
+     * @return Nothing when the store contained every block, or the keys of the blocks that the store did not
+     * contain. When the task completes, the content of every other block is at its destination.
      */
-    virtual task<std::vector<std::span<const std::byte>>>
-    read_blocks(lease_id_type lease_id, std::span<const block_key> keys) = 0;
+    virtual task<std::expected<void, std::vector<block_key>>> read_blocks(
+        const lease& reader,
+        std::span<const block_key> keys,
+        std::span<const std::uintptr_t> destinations,
+        std::optional<c10::cuda::CUDAStream> stream
+    ) = 0;
 
     /*!
-     * @brief Ends the use of the host memory that read_blocks returned for lease_id and keys. A key that read_blocks
-     * returned an empty span for changes nothing.
-     */
-    virtual void finish_read(lease_id_type lease_id, std::span<const block_key> keys) noexcept = 0;
-
-    /*!
-     * @brief Starts the write of blocks. lease_id references every block of keys that the store has after the call.
+     * @brief Copies blocks from memory of the caller into the store. writer references every block of keys that the
+     * store contains when the task completes.
+     *
+     * The store copies nothing for a block that the store already contains.
      *
      * @param keys The keys of the blocks.
      * @param block_bytes The number of bytes of each block, in the order of keys.
-     * @return The host memory that the caller fills for each block, in the order of keys. The span is empty for a
-     * block that the store already has, and for a block that the store has no memory for.
+     * @param sources The address of the content of each block, in the order of keys.
+     * @param stream The stream that the copies run on when the addresses are addresses on a GPU, which is the GPU of
+     * the stream. Nothing when the addresses are addresses of host memory.
+     * @pre The memory at every source stays valid and unchanged until the task completes.
+     * @return Nothing when the store contains every block when the task completes, or the keys of the blocks that
+     * the store had no memory for.
      */
-    virtual std::vector<std::span<std::byte>>
-    write_blocks(lease_id_type lease_id, std::span<const block_key> keys, std::span<const std::size_t> block_bytes) = 0;
-
-    /*!
-     * @brief Ends the write of blocks. The content of the host memory that write_blocks returned for lease_id and
-     * keys is complete, and read_blocks returns these blocks from now on. A key that write_blocks returned an empty
-     * span for changes nothing.
-     */
-    virtual void finish_write(lease_id_type lease_id, std::span<const block_key> keys) noexcept = 0;
+    virtual task<std::expected<void, std::vector<block_key>>> write_blocks(
+        const lease& writer,
+        std::span<const block_key> keys,
+        std::span<const std::size_t> block_bytes,
+        std::span<const std::uintptr_t> sources,
+        std::optional<c10::cuda::CUDAStream> stream
+    ) = 0;
 
     /*!
      * @brief Stores a state, which replaces a stored state with the same head.
      *
-     * After a successful call, open_lease finds the state. The call does not change the blocks that lease_id
-     * references.
+     * After a call that completes with true, find_state finds the state. The call does not change the blocks that
+     * writer references.
      *
      * @param head The digest of the last full page of the history of the state.
      * @param record The bytes of the state.
      * @param block_keys The keys of the blocks that record names.
-     * @return false when lease_id does not reference the block of a key of block_keys, or when the write of such a
-     * block is unfinished. The call then changes nothing. lease_id does not reference a block that write_blocks had no
-     * memory for.
+     * @return false when writer does not reference the block of a key of block_keys. The call then changes nothing.
      */
-    virtual bool write_state(
-        lease_id_type lease_id,
+    virtual task<bool> write_state(
+        const lease& writer,
         const digest& head,
         std::vector<std::byte>&& record,
         std::span<const block_key> block_keys
     ) = 0;
 
     /*!
-     * @brief Removes the reference of lease_id to each block of keys. A key whose block lease_id does not reference
+     * @brief Removes the reference of owner to each block of keys. A key whose block owner does not reference
      * changes nothing.
-     *
-     * @pre No read and no write of lease_id for a block of keys is unfinished.
      */
-    virtual void release_blocks(lease_id_type lease_id, std::span<const block_key> keys) noexcept = 0;
-
-    /*!
-     * @brief Closes a lease. The lease references nothing afterwards, and lease_id is invalid.
-     * @pre No read and no write of lease_id is unfinished.
-     */
-    virtual void close_lease(lease_id_type lease_id) noexcept = 0;
+    virtual void release_blocks(const lease& owner, std::span<const block_key> keys) noexcept = 0;
 
     /*!
      * @return The current counters and sizes.
      */
     virtual statistics_type statistics() const = 0;
+
+  protected:
+    /*!
+     * @brief Closes the lease with the id lease_id, so that the lease references no block. Only the destructor and
+     * the move assignment of lease call this function.
+     */
+    virtual void close_lease(lease::id_type lease_id) noexcept = 0;
 };
+
+inline block_store::lease::lease(block_store& store, id_type id) noexcept
+: store(&store),
+  id(id) {}
+
+inline block_store::lease::lease(lease&& other) noexcept
+: store(std::exchange(other.store, nullptr)),
+  id(other.id) {}
+
+inline block_store::lease& block_store::lease::operator=(lease&& other) noexcept {
+    if (this != &other) {
+        if (this->store != nullptr) {
+            this->store->close_lease(this->id);
+        }
+        this->store = std::exchange(other.store, nullptr);
+        this->id = other.id;
+    }
+    return *this;
+}
+
+inline block_store::lease::~lease() {
+    if (this->store != nullptr) {
+        this->store->close_lease(this->id);
+    }
+}
 
 }  // namespace pulsarlm
