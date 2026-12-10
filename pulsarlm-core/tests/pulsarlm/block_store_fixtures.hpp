@@ -478,6 +478,42 @@ class refusing_block_store final : public forwarding_block_store {
     }
 };
 
+class refusing_once_block_store final : public forwarding_block_store {
+    bool refused;
+
+  public:
+    explicit refusing_once_block_store(block_store& target)
+    : forwarding_block_store(target),
+      refused(false) {}
+
+    task<std::expected<void, block_store_io_error>> write_blocks(
+        const lease& writer,
+        std::span<const block_key> keys,
+        std::span<const std::size_t> block_bytes,
+        std::span<const std::uintptr_t> sources,
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
+    ) override {
+        if (!this->refused) {
+            this->refused = true;
+            co_return std::unexpected(
+                block_store_io_error{
+                    .cause = block_store_io_error::cause_type::no_memory,
+                    .keys = std::vector<block_key>(keys.begin(), keys.end()),
+                }
+            );
+        }
+        co_return co_await forwarding_block_store::write_blocks(
+            writer,
+            keys,
+            block_bytes,
+            sources,
+            stream,
+            std::move(cancellation)
+        );
+    }
+};
+
 class stalling_block_store final : public forwarding_block_store {
   public:
     using forwarding_block_store::forwarding_block_store;
