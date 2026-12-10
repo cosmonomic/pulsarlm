@@ -53,6 +53,7 @@ std::vector<at::Tensor> parts_in_buffer_order(const step_changes& changes) {
         changes.replaced_block_indices,
         changes.reads_table_tokens,
         changes.generates,
+        changes.reads_hidden_state_block,
     };
 }
 
@@ -76,6 +77,7 @@ TEST_CASE("the parts of the changes have the sizes of their size bucket") {
     REQUIRE((changes.written_block_counts.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.reads_table_tokens.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.generates.sizes() == at::IntArrayRef{4}));
+    REQUIRE((changes.reads_hidden_state_block.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.appended_block_slots.sizes() == at::IntArrayRef{18}));
     REQUIRE((changes.appended_block_layouts.sizes() == at::IntArrayRef{18}));
     REQUIRE((changes.appended_block_offsets.sizes() == at::IntArrayRef{18}));
@@ -109,6 +111,7 @@ TEST_CASE("the parts of the changes have their dtypes") {
     REQUIRE(changes.replaced_block_indices.scalar_type() == at::kInt);
     REQUIRE(changes.reads_table_tokens.scalar_type() == at::kBool);
     REQUIRE(changes.generates.scalar_type() == at::kBool);
+    REQUIRE(changes.reads_hidden_state_block.scalar_type() == at::kBool);
 }
 
 TEST_CASE("the buffer contains the parts one after another") {
@@ -123,7 +126,8 @@ TEST_CASE("the buffer contains the parts one after another") {
         offsets.push_back(byte_offset(part, changes.buffer));
     }
     REQUIRE(
-        (offsets == std::vector<std::int64_t>{0, 192, 224, 368, 432, 448, 464, 480, 552, 624, 696, 768, 800, 832, 836})
+        (offsets ==
+         std::vector<std::int64_t>{0, 192, 224, 368, 432, 448, 464, 480, 552, 624, 696, 768, 800, 832, 836, 840})
     );
     REQUIRE(changes.buffer.numel() == 848);
 }
@@ -135,7 +139,9 @@ TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has
     const std::vector<block_descriptor> descriptors = make_descriptors();
     const step_changes changes = make_step_changes(make_shape(), descriptors, 1, device);
 
-    REQUIRE(byte_offset(changes.generates, changes.buffer) + changes.generates.numel() == 584);
+    REQUIRE(
+        byte_offset(changes.reads_hidden_state_block, changes.buffer) + changes.reads_hidden_state_block.numel() == 588
+    );
     REQUIRE(changes.buffer.numel() == 592);
     REQUIRE(changes.buffer.numel() % 16 == 0);
 }

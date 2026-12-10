@@ -1,0 +1,90 @@
+#pragma once
+
+#include "pulsarlm/communicator.hpp"
+#include "pulsarlm/core/rejection_sampler.hpp"
+#include "pulsarlm/engine_shape.hpp"
+#include "pulsarlm/model.hpp"
+
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+
+#include <cstdint>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace pulsarlm::core::testing {
+
+inline constexpr std::int64_t vocabulary = 32;
+
+/*!
+ * @brief A model whose hidden state of an input token is the one-hot encoding of the token modulo vocabulary.
+ */
+class successor_model final : public pulsarlm::model {
+  public:
+    batch last_batch;
+
+    std::span<const block_descriptor> block_descriptors() const override {
+        return this->descriptors;
+    }
+
+    model_output operator()(const batch& b, c10::cuda::CUDAStream stream) override {
+        c10::cuda::CUDAStreamGuard guard(stream);
+        this->last_batch = b;
+        const at::Tensor& token_ids = b.request_token_ids;
+        const at::Tensor hidden = at::zeros({token_ids.size(0), vocabulary}, token_ids.options().dtype(at::kFloat))
+                                      .scatter_(1, token_ids.remainder(vocabulary).unsqueeze(1), 1.0);
+        const at::Tensor no_mass = at::empty({0}, hidden.options());
+        return model_output{
+            .hidden = hidden,
+            .draft_hidden = hidden,
+            .sequence_mass = no_mass,
+            .sequence_mass_norm = no_mass,
+        };
+    }
+
+  private:
+    std::vector<block_descriptor> descriptors{kv_block_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 1}};
+};
+
+/*!
+ * @brief A head whose largest logit of a row of successor_model is at the token after the input token, modulo
+ * vocabulary.
+ */
+class successor_head final : public pulsarlm::lm_head {
+  public:
+    at::Tensor operator()(const at::Tensor& hidden, const at::Tensor& rows, c10::cuda::CUDAStream stream) override {
+        c10::cuda::CUDAStreamGuard guard(stream);
+        return hidden.index_select(0, rows).roll(1, 1) * 100.0;
+    }
+
+    std::pair<std::int64_t, std::int64_t> vocab_rows() const override {
+        return {0, vocabulary};
+    }
+};
+
+inline rejection_sampler make_single_gpu_verifier() {
+    return rejection_sampler(communicator(), {0, vocabulary});
+}
+
+inline engine_shape step_shape() {
+    return engine_shape{
+        .page_size = 4,
+        .draft_slots = 2,
+        .max_running_requests = 3,
+        .max_context_window = 16,
+        .max_prefill_tokens = 8,
+    };
+}
+
+template <typename element_type> void assign(const at::Tensor& part, const std::vector<element_type>& values) {
+    part.copy_(at::tensor(values).view(part.sizes()).to(part.device()));
+}
+
+template <typename element_type> std::vector<element_type> host_copy(const at::Tensor& tensor) {
+    const at::Tensor host = tensor.cpu().contiguous();
+    return std::vector<element_type>(host.data_ptr<element_type>(), host.data_ptr<element_type>() + host.numel());
+}
+
+}  // namespace pulsarlm::core::testing
