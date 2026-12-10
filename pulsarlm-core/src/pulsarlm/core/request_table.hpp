@@ -13,9 +13,11 @@
 namespace pulsarlm::core {
 
 /*!
- * @brief The state of the running requests on one GPU, one row per slot.
+ * @brief The state of the running requests on one GPU, one row per slot and one scratch row after them.
  *
- * A slot is the row of one running request, from the start of the request until its last step completes. The host
+ * A slot is the row of one running request, from the start of the request until its last step completes. The
+ * scratch row is the slot shape.max_running_requests, which the entries of a step without a request name, so that
+ * the graph of a step reads and writes them without a mask. The contents of the scratch row have no meaning. The host
  * writes the fields of the first group through the changes of a step. The GPU writes the fields of the second group
  * inside the graph of a step, after the host has set them once when a request takes the slot.
  */
@@ -24,45 +26,45 @@ struct request_table {
      * @brief The blocks of every layout of each slot. The blocks of layout d of a slot are the entries
      * [layout_offsets[d], layout_offsets[d] + block_counts[slot, d]) of the row of the slot.
      */
-    at::Tensor block_ptrs;  // int64 [slots, slot_blocks]
+    at::Tensor block_ptrs;  // int64 [slots + 1, slot_blocks]
     /*!
      * @brief The RoPE position of the first token of each block of block_ptrs.
      */
-    at::Tensor block_rope_positions;  // int32 [slots, slot_blocks]
-    at::Tensor block_counts;  // int32 [slots, layouts]
-    at::Tensor temperatures;  // fp32 [slots]
-    at::Tensor top_k;  // int64 [slots]
-    at::Tensor top_p;  // fp32 [slots]
-    at::Tensor seeds;  // int64 [slots]
+    at::Tensor block_rope_positions;  // int32 [slots + 1, slot_blocks]
+    at::Tensor block_counts;  // int32 [slots + 1, layouts]
+    at::Tensor temperatures;  // fp32 [slots + 1]
+    at::Tensor top_k;  // int64 [slots + 1]
+    at::Tensor top_p;  // fp32 [slots + 1]
+    at::Tensor seeds;  // int64 [slots + 1]
 
     /*!
      * @brief Column 0 contains the next input token of the request. The columns after it contain its draft tokens.
      */
-    at::Tensor tokens;  // int64 [slots, draft_slots]
+    at::Tensor tokens;  // int64 [slots + 1, draft_slots]
     /*!
      * @brief The number of draft tokens of tokens that are valid.
      */
-    at::Tensor draft_counts;  // int32 [slots]
+    at::Tensor draft_counts;  // int32 [slots + 1]
     /*!
      * @brief The logits that each draft token of tokens was sampled from.
      */
-    at::Tensor draft_logits;  // [slots, draft_slots - 1, vocabulary rows of this GPU]
+    at::Tensor draft_logits;  // [slots + 1, draft_slots - 1, vocabulary rows of this GPU]
     /*!
      * @brief The number of tokens of the request that are computed and accepted.
      */
-    at::Tensor history_positions;  // int64 [slots]
+    at::Tensor history_positions;  // int64 [slots + 1]
     /*!
      * @brief The RoPE position of the next input token of the request.
      */
-    at::Tensor rope_positions;  // int64 [slots]
+    at::Tensor rope_positions;  // int64 [slots + 1]
     /*!
      * @brief The index of the next token that the request generates, which selects its random numbers.
      */
-    at::Tensor draw_counts;  // int64 [slots]
+    at::Tensor draw_counts;  // int64 [slots + 1]
     /*!
      * @brief The number of tokens that the request can still generate.
      */
-    at::Tensor remaining_tokens;  // int64 [slots]
+    at::Tensor remaining_tokens;  // int64 [slots + 1]
 
     /*!
      * @brief The offset of the blocks of each layout in a row of block_ptrs, in the order of the descriptors. The
@@ -84,7 +86,7 @@ struct request_table {
 std::size_t layout_block_capacity(const block_descriptor& descriptor, const engine_shape& shape);
 
 /*!
- * @brief Makes the table of a GPU with every entry 0.
+ * @brief Makes the table of a GPU with every entry 0. slots is shape.max_running_requests.
  *
  * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
  * @param vocabulary_rows The number of vocabulary rows of the logits on this GPU.
