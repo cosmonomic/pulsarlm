@@ -125,7 +125,8 @@ class block_store {
     read_blocks(lease_id_type lease_id, std::span<const block_key> keys) = 0;
 
     /*!
-     * @brief Ends the use of the host memory that read_blocks returned for lease_id and keys.
+     * @brief Ends the use of the host memory that read_blocks returned for lease_id and keys. A key that read_blocks
+     * returned an empty span for changes nothing.
      */
     virtual void finish_read(lease_id_type lease_id, std::span<const block_key> keys) noexcept = 0;
 
@@ -142,7 +143,8 @@ class block_store {
 
     /*!
      * @brief Ends the write of blocks. The content of the host memory that write_blocks returned for lease_id and
-     * keys is complete, and read_blocks returns these blocks from now on.
+     * keys is complete, and read_blocks returns these blocks from now on. A key that write_blocks returned an empty
+     * span for changes nothing.
      */
     virtual void finish_write(lease_id_type lease_id, std::span<const block_key> keys) noexcept = 0;
 

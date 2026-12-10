@@ -23,7 +23,7 @@ static constexpr auto ptr_range(std::uintptr_t base, std::size_t step, std::size
 }
 
 /*!
- * @brief A slab allocator for blocks of a fixed set of sizes in the memory of one GPU.
+ * @brief A slab allocator for blocks of a fixed set of sizes in the memory of one GPU or in pinned host memory.
  *
  * All blocks of one size class come from one pool. A pool is a range of virtual addresses. The size of every pool is
  * the same power of two, and every pool starts at a multiple of that size. Block i of a pool starts at the first
@@ -41,7 +41,8 @@ class slab_allocator {
     /*!
      * The size of a slab is the recommended VMM granularity of device (`CU_MEM_ALLOC_GRANULARITY_RECOMMENDED`).
      *
-     * @param device The GPU whose memory contains the blocks.
+     * @param device The GPU whose memory contains the blocks, or the CPU device, in which case pinned host memory
+     * contains the blocks.
      * @param size_classes The number of bytes in one block of each size class. The index of an entry in this span is
      * the size class id of that size class, and the size class id is also the id of the pool for that size class.
      * @param capacity_bytes The largest amount of physical memory that the slabs of all pools can take together.
