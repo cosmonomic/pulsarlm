@@ -1,0 +1,199 @@
+#include "pulsarlm/core/request_table.hpp"
+
+#include "pulsarlm/core/cuda_fixtures.hpp"
+
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAFunctions.h>
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace pulsarlm::core::testing {
+
+namespace {
+
+engine_shape make_shape() {
+    return engine_shape{
+        .page_size = 16,
+        .draft_slots = 3,
+        .max_running_requests = 4,
+        .max_context_window = 100,
+        .max_prefill_tokens = 8,
+    };
+}
+
+const kv_block_descriptor kv_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 2};
+
+std::vector<block_descriptor> make_descriptors() {
+    return std::vector<block_descriptor>{
+        kv_descriptor,
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+        recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2},
+        hidden_state_block_descriptor{.bytes = 64, .layout_id = 3, .followed_layout_ids = {0}},
+    };
+}
+
+std::vector<at::Tensor> fields_without_layout_offsets(const request_table& table) {
+    return std::vector<at::Tensor>{
+        table.block_ptrs,
+        table.block_rope_positions,
+        table.block_counts,
+        table.temperatures,
+        table.top_k,
+        table.top_p,
+        table.seeds,
+        table.tokens,
+        table.draft_counts,
+        table.draft_logits,
+        table.history_positions,
+        table.rope_positions,
+        table.draw_counts,
+        table.remaining_tokens,
+    };
+}
+
+}  // namespace
+
+TEST_CASE("a layout of one page per block has one block for each page of the context window") {
+    const engine_shape shape = make_shape();
+    REQUIRE(layout_block_capacity(kv_descriptor, shape) == 7);
+    REQUIRE(
+        layout_block_capacity(
+            index_key_block_descriptor{.bytes = 64, .layout_id = 1, .followed_layout_ids = {0}},
+            shape
+        ) == 7
+    );
+    REQUIRE(
+        layout_block_capacity(
+            draft_kv_block_descriptor{.bytes = 64, .layout_id = 2, .followed_layout_ids = {0}},
+            shape
+        ) == 7
+    );
+    REQUIRE(
+        layout_block_capacity(
+            hidden_state_block_descriptor{.bytes = 64, .layout_id = 3, .followed_layout_ids = {0}},
+            shape
+        ) == 7
+    );
+}
+
+TEST_CASE("a sliding window layout has one block for each page of its window plus one") {
+    REQUIRE(
+        layout_block_capacity(
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+            make_shape()
+        ) == 4
+    );
+}
+
+TEST_CASE("a sliding window layout has no more blocks than the context window has pages") {
+    REQUIRE(
+        layout_block_capacity(
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 1000},
+            make_shape()
+        ) == 7
+    );
+}
+
+TEST_CASE("a recurrent state layout has the draft slots and two page-end blocks") {
+    REQUIRE(layout_block_capacity(recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2}, make_shape()) == 5);
+}
+
+TEST_CASE("a context window that is a multiple of the page size has no extra page") {
+    engine_shape shape = make_shape();
+    shape.max_context_window = 96;
+    REQUIRE(layout_block_capacity(kv_descriptor, shape) == 6);
+}
+
+TEST_CASE("the table has one row per slot and the columns of its shape") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+
+    REQUIRE((table.block_ptrs.sizes() == at::IntArrayRef{4, 23}));
+    REQUIRE((table.block_rope_positions.sizes() == at::IntArrayRef{4, 23}));
+    REQUIRE((table.block_counts.sizes() == at::IntArrayRef{4, 4}));
+    REQUIRE((table.temperatures.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.top_k.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.top_p.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.seeds.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.tokens.sizes() == at::IntArrayRef{4, 3}));
+    REQUIRE((table.draft_counts.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.draft_logits.sizes() == at::IntArrayRef{4, 2, 11}));
+    REQUIRE((table.history_positions.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.rope_positions.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.draw_counts.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.remaining_tokens.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.layout_offsets.sizes() == at::IntArrayRef{5}));
+
+    REQUIRE(table.block_ptrs.scalar_type() == at::kLong);
+    REQUIRE(table.block_rope_positions.scalar_type() == at::kInt);
+    REQUIRE(table.block_counts.scalar_type() == at::kInt);
+    REQUIRE(table.temperatures.scalar_type() == at::kFloat);
+    REQUIRE(table.top_k.scalar_type() == at::kLong);
+    REQUIRE(table.top_p.scalar_type() == at::kFloat);
+    REQUIRE(table.seeds.scalar_type() == at::kLong);
+    REQUIRE(table.tokens.scalar_type() == at::kLong);
+    REQUIRE(table.draft_counts.scalar_type() == at::kInt);
+    REQUIRE(table.draft_logits.scalar_type() == at::kHalf);
+    REQUIRE(table.history_positions.scalar_type() == at::kLong);
+    REQUIRE(table.rope_positions.scalar_type() == at::kLong);
+    REQUIRE(table.draw_counts.scalar_type() == at::kLong);
+    REQUIRE(table.remaining_tokens.scalar_type() == at::kLong);
+    REQUIRE(table.layout_offsets.scalar_type() == at::kInt);
+}
+
+TEST_CASE("the layout offsets are the running sum of the layout capacities") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+    const at::Tensor host_offsets = table.layout_offsets.cpu();
+    const std::vector<std::int32_t> offsets(
+        host_offsets.data_ptr<std::int32_t>(),
+        host_offsets.data_ptr<std::int32_t>() + host_offsets.numel()
+    );
+    REQUIRE((offsets == std::vector<std::int32_t>{0, 7, 11, 16, 23}));
+}
+
+TEST_CASE("every entry of a new table is 0") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+    for (const at::Tensor& field : fields_without_layout_offsets(table)) {
+        REQUIRE_FALSE(at::any(field != 0).item<bool>());
+    }
+}
+
+TEST_CASE("every tensor of the table is on the device of the shard") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+    for (const at::Tensor& field : fields_without_layout_offsets(table)) {
+        REQUIRE(field.device() == device);
+    }
+    REQUIRE(table.layout_offsets.device() == device);
+}
+
+TEST_CASE("a table without drafts has no draft logits") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    engine_shape shape = make_shape();
+    shape.draft_slots = 1;
+    const std::vector<block_descriptor> descriptors = make_descriptors();
+    const request_table table = make_request_table(shape, descriptors, 11, at::kHalf, device);
+    REQUIRE(table.draft_logits.size(1) == 0);
+    REQUIRE(table.tokens.size(1) == 1);
+}
+
+}  // namespace pulsarlm::core::testing
