@@ -148,6 +148,11 @@ struct step_output {
 };
 
 /*!
+ * @brief Makes the tensors that receive the output of a step in pinned host memory, with every entry 0.
+ */
+step_output make_host_step_output(const engine_shape& shape);
+
+/*!
  * @brief Queues one step on stream: the changes of the step on the table, the draft passes, the batch, the model,
  * the head, the verification of the draft tokens, the keys and values of the draft model for the kept tokens, and
  * the new state of the requests of the step in the table.
