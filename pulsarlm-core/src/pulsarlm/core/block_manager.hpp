@@ -1,0 +1,190 @@
+#pragma once
+
+#include <ATen/core/Tensor.h>
+#include <c10/core/Device.h>
+#include <c10/cuda/CUDAStream.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stop_token>
+#include <variant>
+#include <vector>
+
+#include "pulsarlm/block_key.hpp"
+#include "pulsarlm/block_store.hpp"
+#include "pulsarlm/core/block_cache.hpp"
+#include "pulsarlm/digest.hpp"
+#include "pulsarlm/engine_shape.hpp"
+#include "pulsarlm/event_loop.hpp"
+#include "pulsarlm/model.hpp"
+
+namespace pulsarlm::core {
+
+/*!
+ * @brief The blocks of one GPU: the block cache that contains them, the blocks that each running request uses, and
+ * the transfer of blocks between the GPU and the block store.
+ *
+ * A request has one list of blocks for each layout. The list of a layout with one block per page contains the blocks
+ * of the pages of the request in the order of the pages. The list of a recurrent state layout contains the draft
+ * slots of the request, followed by the block of the state at the end of the latest complete page when the request
+ * has a complete page. Every block of a list has one reference in the block cache, from the call that adds the block
+ * until remove_request.
+ *
+ * The manager reads no token, no position and no row of the request table. A request id is a label that the caller
+ * chooses, and the shard passes the request slot of the request.
+ *
+ * @pre One thread calls every function, which is the thread of the shard that owns the manager.
+ */
+class block_manager {
+  public:
+    using request_id_type = std::uint32_t;
+
+    struct allocation_error {
+        enum class cause_type {
+            /*!
+             * @brief Blocks that have references take all the memory for a block of a layout.
+             */
+            no_free_block,
+            /*!
+             * @brief A CUDA driver call failed.
+             */
+            driver_error,
+        };
+        cause_type cause;
+    };
+
+    /*!
+     * @brief The blocks that grow_requests allocated for one call of work.
+     */
+    struct new_block_list {
+        /*!
+         * @brief The blocks that the call appended to lists of layouts with one block per page. Entry i is a block
+         * of the request request_ids[appended_request_indices[i]] and of the layout at the position
+         * appended_layout_indices[i] of the descriptors, for the page appended_pages[i] of the request. The entries
+         * of one list are in the order of the pages.
+         */
+        std::vector<std::uint32_t> appended_request_indices;
+        std::vector<std::uint32_t> appended_layout_indices;
+        std::vector<std::uint64_t> appended_pages;
+        std::vector<std::int64_t> appended_block_ptrs;
+        /*!
+         * @brief The pending page-end blocks. Entry i is the block that receives the state of a recurrent state
+         * layout at the end of a page, when an input token of the request ends a page during work.
+         */
+        std::vector<std::uint32_t> pending_request_indices;
+        std::vector<std::uint32_t> pending_layout_indices;
+        std::vector<std::int64_t> pending_block_ptrs;
+    };
+
+    /*!
+     * @brief Receives the new blocks of a call of grow_requests, and returns for each request of the call the digests
+     * of the pages that became complete, in the order of the pages.
+     */
+    using work_type = std::move_only_function<task<std::vector<std::vector<digest>>>(const new_block_list&)>;
+
+    /*!
+     * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
+     * @param capacity_bytes The largest amount of device memory that all blocks together can take.
+     * @param store The block store of the engine.
+     * @param copy_stream The stream of the transfers between the GPU and the store.
+     * @param store_retry_policy The retry policy of every read and write of the store.
+     * @pre The preconditions of block_cache::block_cache.
+     * @pre store outlives the manager.
+     * @throws std::runtime_error When the driver cannot reserve the memory.
+     */
+    block_manager(
+        at::Device device,
+        std::span<const block_descriptor> descriptors,
+        const engine_shape& shape,
+        std::size_t capacity_bytes,
+        block_store& store,
+        c10::cuda::CUDAStream copy_stream,
+        retry_policy store_retry_policy
+    );
+    block_manager(const block_manager&) = delete;
+    block_manager& operator=(const block_manager&) = delete;
+    ~block_manager();
+
+    /*!
+     * @brief Adds a request with the blocks of a stored state. For each key, the request gets the block of the key
+     * in the block cache when there is one, and otherwise a new block with the content that the manager reads from
+     * the store. The request also gets the draft slots of every recurrent state layout.
+     *
+     * @param lease The lease of the request in the store.
+     * @param block_keys The keys of the blocks of the stored state, one list for each layout in the order of the
+     * descriptors. The list of a recurrent state layout has the key of the state at the end of the latest complete
+     * page, or no key. Empty lists for a request without a stored state.
+     * @param token_count The number of tokens of the request that the stored state contains.
+     * @pre No request has the id request_id.
+     * @pre token_count is a multiple of shape.page_size.
+     * @return Nothing once every block has its content, or the error of the first failed allocation, or the error
+     * of the store. After an error the manager has no request with the id request_id.
+     */
+    task<std::expected<void, std::variant<allocation_error, block_store_io_error>>> add_request(
+        request_id_type request_id,
+        const block_store::lease& lease,
+        std::span<const std::vector<block_key>> block_keys,
+        std::uint64_t token_count,
+        std::stop_token cancellation
+    );
+
+    /*!
+     * @brief Grows requests for the time of work. The call allocates the blocks that each request needs to have
+     * token_counts[i] tokens, runs work with the new blocks, and sets the keys of the blocks of the pages that work
+     * returns as complete. A pending page-end block gets the key of its page when work returns that page as
+     * complete, and the manager releases the block otherwise.
+     *
+     * The allocation runs when the returned task starts.
+     *
+     * @param token_counts The largest number of tokens that each request can have when work completes.
+     * @pre The returned tasks start in the order of the steps of the shard, and for one request the calls of work
+     * complete in the order in which the tasks started.
+     * @return Nothing, or the error of the first failed allocation. After an error no request has grown, and work
+     * did not run.
+     */
+    task<std::expected<void, allocation_error>> grow_requests(
+        std::span<const request_id_type> request_ids,
+        std::span<const std::uint64_t> token_counts,
+        work_type work
+    );
+
+    /*!
+     * @brief Writes every block of the request that has a key and that the manager has not written yet to the
+     * store.
+     *
+     * @param lease The lease of the request in the store.
+     */
+    task<std::expected<void, block_store_io_error>>
+    store_blocks(request_id_type request_id, const block_store::lease& lease, std::stop_token cancellation);
+
+    /*!
+     * @brief Releases every block of the request.
+     * @pre No task of add_request, grow_requests or store_blocks for the request is in progress.
+     */
+    void remove_request(request_id_type request_id);
+
+    /*!
+     * @return The blocks of one list of the request.
+     * @pre layout_id is the layout id of one of the descriptors.
+     */
+    std::span<const std::int64_t> block_ptrs(request_id_type request_id, std::uint32_t layout_id) const;
+
+    /*!
+     * @return The key of each block of block_ptrs(request_id, layout_id), or nothing for a block whose page is not
+     * complete and for a draft slot.
+     */
+    std::span<const std::optional<block_key>> block_keys(request_id_type request_id, std::uint32_t layout_id) const;
+
+    block_cache::statistics_type statistics() const;
+
+  private:
+    struct implementation_type;
+    std::unique_ptr<implementation_type> implementation;
+};
+
+}  // namespace pulsarlm::core
