@@ -54,6 +54,7 @@ class host_block_store final : public block_store {
     /*!
      * @param capacity_bytes The largest amount of pinned host memory that the blocks take.
      * @param backing_store The store behind the host memory, or null.
+     * @throws std::runtime_error When the driver cannot pin the host memory.
      */
     host_block_store(std::size_t capacity_bytes, std::unique_ptr<block_store>&& backing_store);
     host_block_store(const host_block_store&) = delete;
@@ -76,6 +77,7 @@ class host_block_store final : public block_store {
         std::vector<std::byte>&& record,
         std::span<const block_key> block_keys
     ) override;
+    void release_blocks(lease_id_type lease_id, std::span<const block_key> keys) noexcept override;
     void close_lease(lease_id_type lease_id) noexcept override;
     statistics_type statistics() const override;
 

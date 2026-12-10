@@ -149,12 +149,15 @@ class block_store {
     /*!
      * @brief Stores a state, which replaces a stored state with the same head.
      *
-     * After a successful call, open_lease finds the state, and lease_id references exactly the blocks of block_keys.
+     * After a successful call, open_lease finds the state. The call does not change the blocks that lease_id
+     * references.
      *
      * @param head The digest of the last full page of the history of the state.
      * @param record The bytes of the state.
      * @param block_keys The keys of the blocks that record names.
-     * @return false when the store lacks a block of block_keys. The call then changes nothing.
+     * @return false when lease_id does not reference the block of a key of block_keys, or when the write of such a
+     * block is unfinished. The call then changes nothing. lease_id does not reference a block that write_blocks had no
+     * memory for.
      */
     virtual bool write_state(
         lease_id_type lease_id,
@@ -162,6 +165,14 @@ class block_store {
         std::vector<std::byte>&& record,
         std::span<const block_key> block_keys
     ) = 0;
+
+    /*!
+     * @brief Removes the reference of lease_id to each block of keys. A key whose block lease_id does not reference
+     * changes nothing.
+     *
+     * @pre No read and no write of lease_id for a block of keys is unfinished.
+     */
+    virtual void release_blocks(lease_id_type lease_id, std::span<const block_key> keys) noexcept = 0;
 
     /*!
      * @brief Closes a lease. The lease references nothing afterwards, and lease_id is invalid.
