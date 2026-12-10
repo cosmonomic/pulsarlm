@@ -107,27 +107,27 @@ TEST_CASE("a context window that is a multiple of the page size has no extra pag
     REQUIRE(layout_block_capacity(kv_descriptor, shape) == 6);
 }
 
-TEST_CASE("the table has one row per slot and the columns of its shape") {
+TEST_CASE("the table has one row per slot, one scratch row and the columns of its shape") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::vector<block_descriptor> descriptors = make_descriptors();
     const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
 
-    REQUIRE((table.block_ptrs.sizes() == at::IntArrayRef{4, 23}));
-    REQUIRE((table.block_rope_positions.sizes() == at::IntArrayRef{4, 23}));
-    REQUIRE((table.block_counts.sizes() == at::IntArrayRef{4, 4}));
-    REQUIRE((table.temperatures.sizes() == at::IntArrayRef{4}));
-    REQUIRE((table.top_k.sizes() == at::IntArrayRef{4}));
-    REQUIRE((table.top_p.sizes() == at::IntArrayRef{4}));
-    REQUIRE((table.seeds.sizes() == at::IntArrayRef{4}));
-    REQUIRE((table.tokens.sizes() == at::IntArrayRef{4, 3}));
-    REQUIRE((table.draft_counts.sizes() == at::IntArrayRef{4}));
-    REQUIRE((table.draft_logits.sizes() == at::IntArrayRef{4, 2, 11}));
-    REQUIRE((table.history_positions.sizes() == at::IntArrayRef{4}));
-    REQUIRE((table.rope_positions.sizes() == at::IntArrayRef{4}));
-    REQUIRE((table.draw_counts.sizes() == at::IntArrayRef{4}));
-    REQUIRE((table.remaining_tokens.sizes() == at::IntArrayRef{4}));
+    REQUIRE((table.block_ptrs.sizes() == at::IntArrayRef{5, 23}));
+    REQUIRE((table.block_rope_positions.sizes() == at::IntArrayRef{5, 23}));
+    REQUIRE((table.block_counts.sizes() == at::IntArrayRef{5, 4}));
+    REQUIRE((table.temperatures.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.top_k.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.top_p.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.seeds.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.tokens.sizes() == at::IntArrayRef{5, 3}));
+    REQUIRE((table.draft_counts.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.draft_logits.sizes() == at::IntArrayRef{5, 2, 11}));
+    REQUIRE((table.history_positions.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.rope_positions.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.draw_counts.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.remaining_tokens.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.layout_offsets.sizes() == at::IntArrayRef{5}));
 
     REQUIRE(table.block_ptrs.scalar_type() == at::kLong);
