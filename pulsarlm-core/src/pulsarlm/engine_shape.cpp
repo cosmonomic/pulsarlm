@@ -16,15 +16,11 @@ std::vector<std::size_t> make_input_size_buckets(const engine_shape& shape) {
         std::max(shape.draft_slots, shape.max_prefill_tokens);
 
     std::vector<std::size_t> buckets;
-    for (std::size_t count = 1; count <= 3; count++) {
-        if (count < largest) {
-            buckets.push_back(count);
-        }
-    }
-    for (std::size_t power = 1; 4 * power < largest; power *= 2) {
-        buckets.push_back(4 * power);
-        if (6 * power < largest) {
-            buckets.push_back(6 * power);
+    for (std::size_t power = 1; power < largest; power *= 2) {
+        buckets.push_back(power);
+        const std::size_t middle = power + power / 2;
+        if (power >= 2 && middle < largest) {
+            buckets.push_back(middle);
         }
     }
     buckets.push_back(largest);

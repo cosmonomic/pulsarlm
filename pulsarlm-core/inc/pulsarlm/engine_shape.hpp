@@ -32,8 +32,8 @@ struct engine_shape {
 /*!
  * @brief The size buckets of the input tokens of a step, in ascending order.
  *
- * The buckets are 1, 2, 3, then every 4 x 2^k and 6 x 2^k below the largest bucket, then the largest bucket, so that
- * the padding of a step with more than 3 input tokens is at most one third of its bucket.
+ * The buckets are every power of two and every 1.5 times a power of two below the largest bucket, then the largest
+ * bucket, so that the padding of a step is at most one third of its bucket.
  *
  * @pre shape.draft_slots, shape.max_running_requests and shape.max_prefill_tokens are at least 1.
  * @return The buckets. The last bucket is the largest number of input tokens of a step: every running request but one
