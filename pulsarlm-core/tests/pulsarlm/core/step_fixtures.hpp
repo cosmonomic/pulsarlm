@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pulsarlm/communicator.hpp"
+#include "pulsarlm/core/draft_sampler.hpp"
 #include "pulsarlm/core/rejection_sampler.hpp"
 #include "pulsarlm/engine_shape.hpp"
 #include "pulsarlm/model.hpp"
@@ -9,6 +10,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <utility>
@@ -18,12 +20,30 @@ namespace pulsarlm::core::testing {
 
 inline constexpr std::int64_t vocabulary = 32;
 
+enum class model_layouts { kv, kv_and_recurrent_state };
+
+inline std::vector<block_descriptor> make_model_descriptors(model_layouts layouts) {
+    std::vector<block_descriptor> descriptors{kv_block_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 1}};
+    if (layouts == model_layouts::kv_and_recurrent_state) {
+        descriptors.push_back(recurrent_state_block_descriptor{.bytes = 64, .layout_id = 1});
+    }
+    return descriptors;
+}
+
+inline at::Tensor one_hot_tokens(const at::Tensor& token_ids) {
+    return at::zeros({token_ids.size(0), vocabulary}, token_ids.options().dtype(at::kFloat))
+        .scatter_(1, token_ids.remainder(vocabulary).unsqueeze(1), 1.0);
+}
+
 /*!
  * @brief A model whose hidden state of an input token is the one-hot encoding of the token modulo vocabulary.
  */
 class successor_model final : public pulsarlm::model {
   public:
     batch last_batch;
+
+    explicit successor_model(model_layouts layouts)
+    : descriptors(make_model_descriptors(layouts)) {}
 
     std::span<const block_descriptor> block_descriptors() const override {
         return this->descriptors;
@@ -32,9 +52,7 @@ class successor_model final : public pulsarlm::model {
     model_output operator()(const batch& b, c10::cuda::CUDAStream stream) override {
         c10::cuda::CUDAStreamGuard guard(stream);
         this->last_batch = b;
-        const at::Tensor& token_ids = b.request_token_ids;
-        const at::Tensor hidden = at::zeros({token_ids.size(0), vocabulary}, token_ids.options().dtype(at::kFloat))
-                                      .scatter_(1, token_ids.remainder(vocabulary).unsqueeze(1), 1.0);
+        const at::Tensor hidden = one_hot_tokens(b.request_token_ids);
         const at::Tensor no_mass = at::empty({0}, hidden.options());
         return model_output{
             .hidden = hidden,
@@ -45,7 +63,7 @@ class successor_model final : public pulsarlm::model {
     }
 
   private:
-    std::vector<block_descriptor> descriptors{kv_block_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 1}};
+    std::vector<block_descriptor> descriptors;
 };
 
 /*!
@@ -64,6 +82,38 @@ class successor_head final : public pulsarlm::lm_head {
     }
 };
 
+/*!
+ * @brief A draft model whose hidden state of an input token is the one-hot encoding of the token plus step minus 1,
+ * modulo vocabulary. With successor_head, a draft pass on a token drafts the token plus step.
+ */
+class successor_draft_model final : public pulsarlm::draft_model {
+  public:
+    explicit successor_draft_model(std::int64_t step)
+    : step(step) {}
+
+    std::span<const block_descriptor> block_descriptors() const override {
+        return this->descriptors;
+    }
+
+    model_output operator()(const batch& pass, const at::Tensor&, c10::cuda::CUDAStream stream) override {
+        c10::cuda::CUDAStreamGuard guard(stream);
+        const at::Tensor drafted_hidden = one_hot_tokens(pass.request_token_ids + (this->step - 1));
+        const at::Tensor no_mass = at::empty({0}, drafted_hidden.options());
+        return model_output{
+            .hidden = drafted_hidden,
+            .draft_hidden = drafted_hidden,
+            .sequence_mass = no_mass,
+            .sequence_mass_norm = no_mass,
+        };
+    }
+
+  private:
+    std::int64_t step;
+    std::vector<block_descriptor> descriptors{
+        draft_kv_block_descriptor{.bytes = 64, .layout_id = 10, .followed_layout_ids = {0}}
+    };
+};
+
 inline rejection_sampler make_single_gpu_verifier() {
     return rejection_sampler(communicator(), {0, vocabulary});
 }
@@ -76,6 +126,17 @@ inline engine_shape step_shape() {
         .max_context_window = 16,
         .max_prefill_tokens = 8,
     };
+}
+
+/*!
+ * @brief A draft sampler on one GPU with the page size of step_shape().
+ *
+ * @param hidden_state_layout The position of the layout that the draft sampler reads hidden states from. A request
+ * that reads no hidden state block reads nothing from that layout.
+ */
+inline draft_sampler
+make_single_gpu_drafter(successor_draft_model& model, successor_head& head, std::size_t hidden_state_layout) {
+    return draft_sampler(model, head, communicator(), step_shape().page_size, hidden_state_layout);
 }
 
 template <typename element_type> void assign(const at::Tensor& part, const std::vector<element_type>& values) {

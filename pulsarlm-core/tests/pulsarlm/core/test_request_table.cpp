@@ -130,6 +130,7 @@ TEST_CASE("the table has one row per slot, one scratch row and the columns of it
     REQUIRE((table.remaining_tokens.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.layout_offsets.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.layout_mass_widths.sizes() == at::IntArrayRef{4, 2}));
+    REQUIRE((table.recurrent_layout_offsets.sizes() == at::IntArrayRef{1}));
 
     REQUIRE(table.block_ptrs.scalar_type() == at::kLong);
     REQUIRE(table.block_rope_positions.scalar_type() == at::kInt);
@@ -147,6 +148,7 @@ TEST_CASE("the table has one row per slot, one scratch row and the columns of it
     REQUIRE(table.remaining_tokens.scalar_type() == at::kLong);
     REQUIRE(table.layout_offsets.scalar_type() == at::kInt);
     REQUIRE(table.layout_mass_widths.scalar_type() == at::kLong);
+    REQUIRE(table.recurrent_layout_offsets.scalar_type() == at::kLong);
 }
 
 TEST_CASE("the layout offsets are the running sum of the layout capacities") {
@@ -161,6 +163,20 @@ TEST_CASE("the layout offsets are the running sum of the layout capacities") {
         host_offsets.data_ptr<std::int32_t>() + host_offsets.numel()
     );
     REQUIRE((offsets == std::vector<std::int32_t>{0, 7, 11, 16, 23}));
+}
+
+TEST_CASE("the recurrent layout offsets are the offsets of the recurrent state layouts") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+    const at::Tensor host_offsets = table.recurrent_layout_offsets.cpu();
+    const std::vector<std::int64_t> offsets(
+        host_offsets.data_ptr<std::int64_t>(),
+        host_offsets.data_ptr<std::int64_t>() + host_offsets.numel()
+    );
+    REQUIRE((offsets == std::vector<std::int64_t>{11}));
 }
 
 TEST_CASE("every entry of a new table is 0") {
@@ -185,6 +201,7 @@ TEST_CASE("every tensor of the table is on the device of the shard") {
     }
     REQUIRE(table.layout_offsets.device() == device);
     REQUIRE(table.layout_mass_widths.device() == device);
+    REQUIRE(table.recurrent_layout_offsets.device() == device);
 }
 
 TEST_CASE("the mass widths of a kv layout are its query heads times the draft slots, and the draft slots") {
