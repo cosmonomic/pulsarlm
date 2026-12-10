@@ -42,9 +42,17 @@ request_table make_request_table(
     assert(check_block_descriptors(descriptors));
 
     std::vector<std::int32_t> layout_offsets{0};
+    std::vector<std::int64_t> layout_mass_widths;
     for (const block_descriptor& descriptor : descriptors) {
         const std::size_t capacity = layout_block_capacity(descriptor, shape);
         layout_offsets.push_back(layout_offsets.back() + static_cast<std::int32_t>(capacity));
+        if (const auto* kv = std::get_if<kv_block_descriptor>(&descriptor)) {
+            layout_mass_widths.push_back(static_cast<std::int64_t>(shape.draft_slots * kv->query_heads));
+            layout_mass_widths.push_back(static_cast<std::int64_t>(shape.draft_slots));
+        } else {
+            layout_mass_widths.push_back(0);
+            layout_mass_widths.push_back(0);
+        }
     }
 
     const std::int64_t table_rows = static_cast<std::int64_t>(shape.max_running_requests) + 1;
@@ -70,6 +78,7 @@ request_table make_request_table(
         .draw_counts = at::zeros({table_rows}, options.dtype(at::kLong)),
         .remaining_tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
         .layout_offsets = at::tensor(layout_offsets, at::dtype(at::kInt)).to(device),
+        .layout_mass_widths = at::tensor(layout_mass_widths, at::dtype(at::kLong)).view({layouts, 2}).to(device),
     };
 }
 
