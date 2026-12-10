@@ -107,11 +107,6 @@ block_reads_as(block_store& store, const block_store::lease& reader, const block
     co_return read.has_value() && gpu_contains_only(destination, value);
 }
 
-inline task<void> flush(block_store& store) {
-    block_store::lease barrier = store.open_lease();
-    co_await store.find_state(barrier, {}, std::stop_token{});
-}
-
 class memory_block_store final : public block_store {
     using key_set_type = std::unordered_set<block_key, block_key_hash>;
     /*!
@@ -489,15 +484,21 @@ class stalling_block_store final : public forwarding_block_store {
 
     task<std::expected<void, block_store_io_error>> write_blocks(
         const lease&,
-        std::span<const block_key>,
+        std::span<const block_key> keys,
         std::span<const std::size_t>,
         std::span<const std::uintptr_t>,
         std::optional<c10::cuda::CUDAStream>,
-        std::stop_token
+        std::stop_token cancellation
     ) override {
-        for (;;) {
+        while (!cancellation.stop_requested()) {
             co_await yield();
         }
+        co_return std::unexpected(
+            block_store_io_error{
+                .cause = block_store_io_error::cause_type::cancelled,
+                .keys = std::vector<block_key>(keys.begin(), keys.end()),
+            }
+        );
     }
 };
 

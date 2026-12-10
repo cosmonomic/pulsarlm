@@ -23,20 +23,17 @@ namespace pulsarlm {
  * @brief A block_store that contains the most recently used blocks in pinned host memory, between the engine and a
  * backing store.
  *
- * The store is a write-behind cache. Every block of write_blocks that the host memory contains when the call
- * completes, every state and every release goes to the backing store in the order of the calls, under a lease of the
- * backing store that belongs to the lease of the call. A block that the host memory still contains therefore goes to
- * the backing store again when another lease writes the block. find_state and write_state complete only after every
- * earlier call has reached the backing store.
+ * The store is a cache that writes through. write_blocks copies each block into the host memory and then into the
+ * backing store, and completes with the result of the backing store. find_state, write_state, release_blocks and the
+ * close of a lease go to the backing store directly. Each lease has a lease of the backing store, and every call of the
+ * backing store receives the cancellation of the call that caused it. A block that the host memory still contains
+ * goes to the backing store again when another lease writes the block.
  *
- * The host memory reuses the memory of the least recently used blocks that have reached the backing store, and
- * read_blocks reads such a block from the backing store again. The host memory contains no states.
+ * The host memory reuses the memory of the least recently used blocks that no call uses, and read_blocks reads such
+ * a block from the backing store again. The host memory contains no states.
  *
  * read_blocks and write_blocks accept addresses on a GPU and addresses of host memory. The store calls the backing
  * store with addresses of host memory only.
- *
- * @attention The engine destroys the store after its event loop has stopped, or while no call waits to reach the
- * backing store.
  */
 class host_block_store final : public block_store {
   public:
@@ -57,10 +54,6 @@ class host_block_store final : public block_store {
          * @brief The blocks of read_blocks that the store read from the backing store.
          */
         std::uint64_t backing_store_block_reads;
-        /*!
-         * @brief The written blocks that have not gone to the backing store yet.
-         */
-        std::size_t pending_backing_store_writes;
     };
 
     /*!

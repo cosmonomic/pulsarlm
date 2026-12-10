@@ -75,7 +75,6 @@ task<void> written_blocks_read_back(host_block_store& front, memory_block_store&
     REQUIRE(gpu_contains_only(first_destination, 0x11));
     REQUIRE(gpu_contains_only(second_destination, 0x22));
 
-    co_await flush(front);
     REQUIRE(front.statistics().block_writes == 2);
     REQUIRE(front.statistics().block_hits == 2);
     REQUIRE(front.statistics().block_misses == 0);
@@ -150,7 +149,6 @@ task<void> find_state_skips_state_with_unreadable_block(
     const io_result_type stored = co_await front
                                       .write_state(a, page_digest(1), record(1), state_keys, std::stop_token{});
     REQUIRE(stored.has_value());
-    co_await flush(front);
 
     back.lose_block(key(2, 0));
 
@@ -198,7 +196,6 @@ task<void> read_fails_for_block_lost_after_find_state(
     const io_result_type stored = co_await front
                                       .write_state(a, page_digest(1), record(1), state_keys, std::stop_token{});
     REQUIRE(stored.has_value());
-    co_await flush(front);
 
     const block_store::lease b = second_front.open_lease();
     const std::vector<digest> b_digests{page_digest(1)};
@@ -258,10 +255,8 @@ task<void> second_lease_references_present_block(host_block_store& front, memory
     REQUIRE(read);
 
     a.reset();
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 1);
     b.reset();
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 0);
 
     event_loop::current()->stop();
@@ -319,7 +314,6 @@ task<void> find_state_finds_longest_history(host_block_store& front, memory_bloc
     REQUIRE(front.statistics().state_hits == 2);
     REQUIRE(front.statistics().state_misses == 1);
 
-    co_await flush(front);
     REQUIRE(front.statistics().stored_states == 2);
 
     event_loop::current()->stop();
@@ -353,7 +347,6 @@ task<void> state_with_same_head_replaces_state(host_block_store& front, memory_b
                                              .write_state(a, page_digest(1), record(2), second_keys, std::stop_token{});
     REQUIRE(second_stored.has_value());
 
-    co_await flush(front);
     REQUIRE(front.statistics().stored_states == 1);
 
     const block_store::lease b = front.open_lease();
@@ -389,11 +382,9 @@ task<void> stored_state_references_blocks(host_block_store& front, memory_block_
     const io_result_type stored = co_await front
                                       .write_state(*a, page_digest(1), record(1), state_keys, std::stop_token{});
     REQUIRE(stored.has_value());
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 2);
 
     a.reset();
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 1);
 
     const block_store::lease b = front.open_lease();
@@ -429,16 +420,13 @@ task<void> release_removes_reference(host_block_store& front, memory_block_store
     REQUIRE(second_written);
     const std::vector<block_key> released_keys{key(1, 0)};
     front.release_blocks(*a, released_keys);
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 1);
 
     const std::vector<block_key> unreferenced_keys{key(1, 0), key(9, 0)};
     front.release_blocks(*a, unreferenced_keys);
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 1);
 
     a.reset();
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 0);
 
     event_loop::current()->stop();
@@ -467,11 +455,9 @@ task<void> written_blocks_and_states_reach_backing_store(host_block_store& front
     const io_result_type stored = co_await front
                                       .write_state(a, page_digest(1), record(1), state_keys, std::stop_token{});
     REQUIRE(stored.has_value());
-    co_await flush(front);
 
     REQUIRE(back.statistics().stored_blocks == 2);
     REQUIRE(back.statistics().stored_states == 1);
-    REQUIRE(front.host_statistics().pending_backing_store_writes == 0);
     REQUIRE(front.statistics().stored_blocks == 2);
     REQUIRE(front.statistics().stored_states == 1);
 
@@ -505,13 +491,10 @@ task<void> second_front_reads_from_backing_store(
     const io_result_type stored = co_await front
                                       .write_state(a, page_digest(1), record(1), state_keys, std::stop_token{});
     REQUIRE(stored.has_value());
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 2);
     REQUIRE(back.statistics().stored_states == 1);
-    REQUIRE(front.host_statistics().pending_backing_store_writes == 0);
     REQUIRE(front.statistics().stored_blocks == 2);
     REQUIRE(front.statistics().stored_states == 1);
-    co_await flush(front);
 
     const block_store::lease b = second_front.open_lease();
     const std::vector<digest> b_digests{page_digest(1)};
@@ -561,7 +544,6 @@ task<void> front_reuses_memory_of_written_blocks(host_block_store& front, memory
     for (std::uint64_t i = 1; i <= 4; i++) {
         const bool written = co_await write_block(front, a, key(i, 0), static_cast<std::uint8_t>(i));
         REQUIRE(written);
-        co_await flush(front);
     }
 
     REQUIRE(front.host_statistics().dropped_blocks == 2);
@@ -674,11 +656,9 @@ task<void> releases_and_closes_reach_backing_store(host_block_store& front, memo
     REQUIRE(second_written);
     const std::vector<block_key> released_keys{key(1, 0)};
     front.release_blocks(*a, released_keys);
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 1);
 
     a.reset();
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 0);
 
     event_loop::current()->stop();
@@ -706,7 +686,6 @@ task<void> contained_block_reaches_backing_store_again(
     const bool a_written = co_await write_block(front, *a, key(1, 0), 0x33);
     REQUIRE(a_written);
     a.reset();
-    co_await flush(front);
 
     REQUIRE(back.statistics().stored_blocks == 0);
     REQUIRE(front.host_statistics().host_block_bytes == block_bytes());
@@ -720,7 +699,6 @@ task<void> contained_block_reaches_backing_store_again(
     const io_result_type stored = co_await front
                                       .write_state(b, page_digest(1), record(1), state_keys, std::stop_token{});
     REQUIRE(stored.has_value());
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 1);
     REQUIRE(back.statistics().stored_states == 1);
 
@@ -760,7 +738,6 @@ task<void> released_and_rewritten_block_reaches_backing_store(host_block_store& 
     REQUIRE(written);
     const std::vector<block_key> released_keys{key(1, 0)};
     front.release_blocks(a, released_keys);
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 0);
 
     const bool written_again = co_await write_block(front, a, key(1, 0), 0x11);
@@ -768,7 +745,6 @@ task<void> released_and_rewritten_block_reaches_backing_store(host_block_store& 
     const io_result_type stored = co_await front
                                       .write_state(a, page_digest(1), record(1), released_keys, std::stop_token{});
     REQUIRE(stored.has_value());
-    co_await flush(front);
 
     REQUIRE(back.statistics().stored_blocks == 1);
     REQUIRE(back.statistics().stored_states == 1);
@@ -804,7 +780,6 @@ task<void> repeated_key_is_written_once(host_block_store& front, memory_block_st
     REQUIRE(front.statistics().block_writes == 1);
     REQUIRE(front.statistics().duplicate_block_writes == 1);
 
-    co_await flush(front);
     REQUIRE(back.statistics().stored_blocks == 1);
     REQUIRE(back.statistics().block_writes == 1);
     REQUIRE(back.statistics().duplicate_block_writes == 0);
@@ -828,35 +803,35 @@ TEST_CASE("a key that appears twice in one write_blocks call is written once") {
     rethrow(loop.run());
 }
 
-task<void> write_state_fails_when_backing_store_refuses_block(host_block_store& front, memory_block_store&) {
+task<void> write_fails_when_backing_store_refuses_block(host_block_store& front, memory_block_store& back) {
     const block_store::lease a = front.open_lease();
-    const bool written = co_await write_block(front, a, key(1, 0), 0x11);
-    REQUIRE(written);
-
-    const std::vector<block_key> state_keys{key(1, 0)};
-    const io_result_type stored = co_await front
-                                      .write_state(a, page_digest(1), record(1), state_keys, std::stop_token{});
-    REQUIRE(!stored.has_value());
-    REQUIRE(stored.error().cause == cause_type::no_memory);
-    REQUIRE((stored.error().keys == std::vector<block_key>{key(1, 0)}));
-    REQUIRE(front.statistics().failed_state_writes == 1);
-    REQUIRE(front.statistics().state_writes == 0);
-
-    const block_store::lease b = front.open_lease();
-    const std::vector<digest> b_digests{page_digest(1)};
-    const found_state_type found = co_await front.find_state(b, b_digests, std::stop_token{});
-    REQUIRE(found.has_value());
-    REQUIRE(!found->has_value());
+    const block_key written_key = key(1, 0);
+    const std::vector<std::size_t> sizes{block_bytes()};
+    const at::Tensor source = gpu_block(0x11);
+    const std::vector<std::uintptr_t> sources{address(source)};
+    const io_result_type written = co_await front.write_blocks(
+        a,
+        std::span<const block_key>(&written_key, 1),
+        sizes,
+        sources,
+        gpu_stream(),
+        std::stop_token{}
+    );
+    REQUIRE(!written.has_value());
+    REQUIRE(written.error().cause == cause_type::no_memory);
+    REQUIRE((written.error().keys == std::vector<block_key>{key(1, 0)}));
+    REQUIRE(front.statistics().failed_block_writes == 1);
+    REQUIRE(back.statistics().stored_blocks == 0);
 
     event_loop::current()->stop();
 }
 
-TEST_CASE("write_state completes with no_memory when the backing store has no memory for a block of the state") {
+TEST_CASE("a write completes with no_memory when the backing store has no memory for the block") {
     memory_block_store back;
     const std::vector<block_descriptor> layouts = descriptors();
     host_block_store front(layouts, 2 * core::testing::host_slab_bytes(), std::make_unique<refusing_block_store>(back));
     event_loop loop;
-    loop.spawn(write_state_fails_when_backing_store_refuses_block(front, back));
+    loop.spawn(write_fails_when_backing_store_refuses_block(front, back));
     rethrow(loop.run());
 }
 
@@ -877,7 +852,6 @@ task<void> read_waiting_for_backing_store_returns_block(
     const io_result_type stored = co_await front
                                       .write_state(a, page_digest(1), record(1), state_keys, std::stop_token{});
     REQUIRE(stored.has_value());
-    co_await flush(front);
 
     const block_store::lease b = waiting_front.open_lease();
     const std::vector<digest> b_digests{page_digest(1)};
@@ -919,6 +893,11 @@ TEST_CASE("a read that waits for the backing store returns the block when anothe
     rethrow(loop.run());
 }
 
+task<void>
+write_without_end(host_block_store& store, const block_store::lease& writer, block_key k, std::uint8_t value) {
+    co_await write_block(store, writer, k, value);
+}
+
 task<void> read_cancelled_while_waiting_for_host_memory(
     host_block_store& front,
     memory_block_store&,
@@ -931,7 +910,6 @@ task<void> read_cancelled_while_waiting_for_host_memory(
     const io_result_type stored = co_await front
                                       .write_state(a, page_digest(1), record(1), state_keys, std::stop_token{});
     REQUIRE(stored.has_value());
-    co_await flush(front);
 
     const block_store::lease b = stalled_front.open_lease();
     const std::vector<digest> b_digests{page_digest(1)};
@@ -941,10 +919,11 @@ task<void> read_cancelled_while_waiting_for_host_memory(
     REQUIRE((**found == record(1)));
 
     const block_store::lease c = stalled_front.open_lease();
-    const bool first_written = co_await write_block(stalled_front, c, key(1, 0), 0x11);
-    REQUIRE(first_written);
-    const bool second_written = co_await write_block(stalled_front, c, key(2, 0), 0x22);
-    REQUIRE(second_written);
+    event_loop::current()->spawn(write_without_end(stalled_front, c, key(1, 0), 0x11));
+    event_loop::current()->spawn(write_without_end(stalled_front, c, key(2, 0), 0x22));
+    co_await yield();
+    co_await yield();
+    co_await yield();
 
     const at::Tensor destination = gpu_block(0);
     const std::vector<std::uintptr_t> destinations{address(destination)};
@@ -976,60 +955,40 @@ TEST_CASE("a read whose cancellation is requested while it waits for host memory
     rethrow(loop.run());
 }
 
-task<void> find_state_cancelled_while_earlier_calls_wait(host_block_store& stalled_front, memory_block_store&) {
+task<void>
+write_cancelled_while_backing_store_does_not_answer(host_block_store& stalled_front, memory_block_store& back) {
     const block_store::lease a = stalled_front.open_lease();
-    const bool written = co_await write_block(stalled_front, a, key(1, 0), 0x11);
-    REQUIRE(written);
-
-    const block_store::lease b = stalled_front.open_lease();
-    const std::vector<digest> b_digests{page_digest(1)};
+    const block_key written_key = key(1, 0);
+    const std::vector<std::size_t> sizes{block_bytes()};
+    const at::Tensor source = gpu_block(0x11);
+    const std::vector<std::uintptr_t> sources{address(source)};
     const timeout limit(std::chrono::milliseconds(20), std::stop_token{});
-    const found_state_type found = co_await stalled_front.find_state(b, b_digests, limit.token());
-    REQUIRE(!found.has_value());
-    REQUIRE(found.error().cause == cause_type::cancelled);
-    REQUIRE(found.error().keys.empty());
+    const io_result_type written = co_await stalled_front.write_blocks(
+        a,
+        std::span<const block_key>(&written_key, 1),
+        sizes,
+        sources,
+        gpu_stream(),
+        limit.token()
+    );
+    REQUIRE(!written.has_value());
+    REQUIRE(written.error().cause == cause_type::cancelled);
+    REQUIRE((written.error().keys == std::vector<block_key>{key(1, 0)}));
+    REQUIRE(back.statistics().stored_blocks == 0);
 
     event_loop::current()->stop();
 }
 
-TEST_CASE("find_state completes with cancelled when its cancellation is requested while earlier calls wait") {
+TEST_CASE("a write whose cancellation is requested while the backing store does not answer completes with cancelled") {
     memory_block_store back;
     const std::vector<block_descriptor> layouts = descriptors();
     host_block_store stalled_front(
         layouts,
-        core::testing::host_slab_bytes(),
+        2 * core::testing::host_slab_bytes(),
         std::make_unique<stalling_block_store>(back)
     );
     event_loop loop;
-    loop.spawn(find_state_cancelled_while_earlier_calls_wait(stalled_front, back));
-    rethrow(loop.run());
-}
-
-task<void> write_state_cancelled_while_earlier_calls_wait(host_block_store& stalled_front, memory_block_store&) {
-    const block_store::lease a = stalled_front.open_lease();
-    const bool written = co_await write_block(stalled_front, a, key(1, 0), 0x11);
-    REQUIRE(written);
-
-    const std::vector<block_key> state_keys{key(1, 0)};
-    const timeout limit(std::chrono::milliseconds(20), std::stop_token{});
-    const io_result_type stored = co_await stalled_front
-                                      .write_state(a, page_digest(1), record(1), state_keys, limit.token());
-    REQUIRE(!stored.has_value());
-    REQUIRE(stored.error().cause == cause_type::cancelled);
-
-    event_loop::current()->stop();
-}
-
-TEST_CASE("write_state completes with cancelled when its cancellation is requested while earlier calls wait") {
-    memory_block_store back;
-    const std::vector<block_descriptor> layouts = descriptors();
-    host_block_store stalled_front(
-        layouts,
-        core::testing::host_slab_bytes(),
-        std::make_unique<stalling_block_store>(back)
-    );
-    event_loop loop;
-    loop.spawn(write_state_cancelled_while_earlier_calls_wait(stalled_front, back));
+    loop.spawn(write_cancelled_while_backing_store_does_not_answer(stalled_front, back));
     rethrow(loop.run());
 }
 
@@ -1072,7 +1031,6 @@ task<void> call_with_requested_cancellation_copies_nothing(host_block_store& fro
                                       .write_state(a, page_digest(1), record(1), read_keys, requested.get_token());
     REQUIRE(!stored.has_value());
     REQUIRE(stored.error().cause == cause_type::cancelled);
-    co_await flush(front);
     REQUIRE(back.statistics().stored_states == 0);
 
     event_loop::current()->stop();

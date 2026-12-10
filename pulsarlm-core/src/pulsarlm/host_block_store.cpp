@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
-#include <deque>
 #include <stop_token>
 #include <unordered_map>
 #include <unordered_set>
@@ -110,36 +109,6 @@ class host_block_store::implementation_type {
         std::size_t uses;
     };
 
-    struct lease_state_type {
-        std::unique_ptr<block_store::lease> backing_lease;
-        key_set_type written_keys;
-    };
-
-    struct block_write_operation {
-        const block_store::lease* backing_lease;
-        block_key key;
-    };
-
-    struct state_write_operation {
-        const block_store::lease* backing_lease;
-        digest last_page_digest;
-        std::vector<std::byte> record;
-        std::vector<block_key> block_keys;
-        std::shared_ptr<std::expected<void, block_store_io_error>> result;
-    };
-
-    struct release_operation {
-        const block_store::lease* backing_lease;
-        std::vector<block_key> keys;
-    };
-
-    struct close_operation {
-        std::unique_ptr<block_store::lease> backing_lease;
-    };
-
-    using operation_type = std::
-        variant<block_write_operation, state_write_operation, release_operation, close_operation>;
-
     std::unordered_map<std::uint32_t, std::size_t> layout_block_bytes;
     core::slab_allocator allocator;
     std::unique_ptr<block_store> backing_store;
@@ -150,20 +119,14 @@ class host_block_store::implementation_type {
      */
     std::unordered_map<block_key, block_type, block_key_hash> blocks;
     std::unordered_map<ptr_type, block_key> block_keys;
-    std::unordered_map<lease::id_type, lease_state_type> leases;
+    std::unordered_map<lease::id_type, block_store::lease> leases;
     lease::id_type next_lease_id;
-    std::deque<operation_type> operations;
-    std::uint64_t queued_operations;
-    std::uint64_t applied_operations;
-    bool draining;
-    std::size_t pending_block_writes;
     std::size_t host_block_bytes;
     statistics_type counters;
     std::uint64_t dropped_blocks;
     std::uint64_t backing_store_block_reads;
 
-    lease_state_type& find_lease(lease::id_type lease_id);
-    const block_store::lease* backing_lease(lease::id_type lease_id);
+    const block_store::lease& backing_lease(lease::id_type lease_id) const;
     block_type& find_block(const block_key& key);
     void add_use(block_type& block);
     void remove_use(block_type& block);
@@ -178,14 +141,6 @@ class host_block_store::implementation_type {
         const std::optional<c10::cuda::CUDAStream>& stream
     );
     task<bool> wait_for_copies(const std::optional<c10::cuda::CUDAStream>& stream);
-
-    void enqueue(operation_type&& operation);
-    task<void> drain();
-    task<bool> reach_backing_store(std::stop_token cancellation);
-    task<void> apply(block_write_operation& operation);
-    task<void> apply(state_write_operation& operation);
-    task<void> apply(release_operation& operation);
-    task<void> apply(close_operation& operation);
 };
 
 host_block_store::implementation_type::implementation_type(
@@ -206,11 +161,6 @@ host_block_store::implementation_type::implementation_type(
   block_keys(),
   leases(),
   next_lease_id(1),
-  operations(),
-  queued_operations(0),
-  applied_operations(0),
-  draining(false),
-  pending_block_writes(0),
   host_block_bytes(0),
   counters{
       .state_hits = 0,
@@ -235,13 +185,7 @@ host_block_store::implementation_type::implementation_type(
 block_store::lease::id_type host_block_store::implementation_type::open_lease() {
     const lease::id_type lease_id = this->next_lease_id;
     this->next_lease_id++;
-    this->leases.try_emplace(
-        lease_id,
-        lease_state_type{
-            .backing_lease = std::make_unique<block_store::lease>(this->backing_store->open_lease()),
-            .written_keys = {},
-        }
-    );
+    this->leases.emplace(lease_id, this->backing_store->open_lease());
     return lease_id;
 }
 
@@ -254,13 +198,9 @@ host_block_store::implementation_type::find_state(
     if (cancellation.stop_requested()) {
         co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
     }
-    const bool reached = co_await this->reach_backing_store(cancellation);
-    if (!reached) {
-        co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
-    }
     std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>
         found = co_await this->backing_store
-                    ->find_state(*this->backing_lease(lease_id), page_digests, std::move(cancellation));
+                    ->find_state(this->backing_lease(lease_id), page_digests, std::move(cancellation));
     if (!found.has_value()) {
         co_return std::move(found);
     }
@@ -370,7 +310,7 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
         }
 
         const std::expected<void, block_store_io_error> read = co_await this->backing_store->read_blocks(
-            *this->backing_lease(lease_id),
+            this->backing_lease(lease_id),
             chunk_keys,
             chunk_ptrs,
             std::nullopt,
@@ -462,16 +402,21 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
         }
     };
 
+    key_set_type call_keys;
     std::vector<block_key> new_keys;
-    std::vector<block_key> duplicate_keys;
+    std::vector<block_key> present_keys;
     bool copies_queued = true;
     for (std::size_t i = 0; i < keys.size(); i++) {
         [[maybe_unused]] const auto layout = this->layout_block_bytes.find(keys[i].layout_id);
         assert(layout != this->layout_block_bytes.end());
         assert(block_bytes[i] == layout->second);
+        if (!call_keys.insert(keys[i]).second) {
+            this->counters.duplicate_block_writes++;
+            continue;
+        }
         if (this->blocks.contains(keys[i])) {
             this->counters.duplicate_block_writes++;
-            duplicate_keys.push_back(keys[i]);
+            present_keys.push_back(keys[i]);
             continue;
         }
         const core::slab_allocator::allocation_result ptr = this->allocator.allocate(block_bytes[i]);
@@ -493,11 +438,11 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
     }
     const bool copies_succeeded = co_await this->wait_for_copies(stream);
 
+    std::vector<block_key> used_keys;
     if (copies_queued && copies_succeeded) {
         for (const block_key& key : new_keys) {
             this->find_block(key).ready = true;
-            this->find_lease(lease_id).written_keys.insert(key);
-            this->enqueue(block_write_operation{.backing_lease = this->backing_lease(lease_id), .key = key});
+            used_keys.push_back(key);
         }
     } else {
         for (const block_key& key : new_keys) {
@@ -507,7 +452,7 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
         this->counters.block_writes -= new_keys.size();
     }
 
-    for (const block_key& key : duplicate_keys) {
+    for (const block_key& key : present_keys) {
         bool waiting_cancelled = false;
         while (true) {
             const auto entry = this->blocks.find(key);
@@ -530,10 +475,35 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
             fail(key, cause_type::no_memory);
             continue;
         }
-        if (this->find_lease(lease_id).written_keys.insert(key).second) {
-            this->add_use(entry->second);
-            this->enqueue(block_write_operation{.backing_lease = this->backing_lease(lease_id), .key = key});
+        this->add_use(entry->second);
+        used_keys.push_back(key);
+    }
+
+    if (!used_keys.empty()) {
+        std::vector<std::size_t> used_bytes;
+        std::vector<std::uintptr_t> used_addresses;
+        for (const block_key& key : used_keys) {
+            const block_type& block = this->find_block(key);
+            used_bytes.push_back(block.bytes);
+            used_addresses.push_back(block.ptr);
         }
+        const std::expected<void, block_store_io_error> written = co_await this->backing_store->write_blocks(
+            this->backing_lease(lease_id),
+            used_keys,
+            used_bytes,
+            used_addresses,
+            std::nullopt,
+            std::move(cancellation)
+        );
+        if (!written.has_value()) {
+            for (const block_key& key : written.error().keys) {
+                this->counters.failed_block_writes++;
+                fail(key, written.error().cause);
+            }
+        }
+    }
+    for (const block_key& key : used_keys) {
+        this->remove_use(this->find_block(key));
     }
 
     if (!failed_keys.empty()) {
@@ -552,48 +522,28 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
     if (cancellation.stop_requested()) {
         co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
     }
-    const std::shared_ptr<std::expected<void, block_store_io_error>>
-        result = std::make_shared<std::expected<void, block_store_io_error>>();
-    this->enqueue(
-        state_write_operation{
-            .backing_lease = this->backing_lease(lease_id),
-            .last_page_digest = last_page_digest,
-            .record = std::move(record),
-            .block_keys = std::vector<block_key>(block_keys.begin(), block_keys.end()),
-            .result = result,
-        }
+    std::expected<void, block_store_io_error> written = co_await this->backing_store->write_state(
+        this->backing_lease(lease_id),
+        last_page_digest,
+        std::move(record),
+        block_keys,
+        std::move(cancellation)
     );
-    const bool reached = co_await this->reach_backing_store(std::move(cancellation));
-    if (!reached) {
-        co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
-    }
-    std::expected<void, block_store_io_error> written = std::move(*result);
     if (written.has_value()) {
         this->counters.state_writes++;
-    } else {
+    } else if (written.error().cause != cause_type::cancelled) {
         this->counters.failed_state_writes++;
     }
     co_return std::move(written);
 }
 
 void host_block_store::implementation_type::release_blocks(lease::id_type lease_id, std::span<const block_key> keys) {
-    lease_state_type& lease_state = this->find_lease(lease_id);
-    for (const block_key& key : keys) {
-        lease_state.written_keys.erase(key);
-    }
-    this->enqueue(
-        release_operation{
-            .backing_lease = lease_state.backing_lease.get(),
-            .keys = std::vector<block_key>(keys.begin(), keys.end()),
-        }
-    );
+    this->backing_store->release_blocks(this->backing_lease(lease_id), keys);
 }
 
 void host_block_store::implementation_type::close_lease(lease::id_type lease_id) {
-    const auto entry = this->leases.find(lease_id);
-    assert(entry != this->leases.end());
-    this->enqueue(close_operation{.backing_lease = std::move(entry->second.backing_lease)});
-    this->leases.erase(entry);
+    [[maybe_unused]] const std::size_t erased = this->leases.erase(lease_id);
+    assert(erased == 1);
 }
 
 block_store::statistics_type host_block_store::implementation_type::statistics() const {
@@ -612,19 +562,13 @@ host_block_store::host_statistics_type host_block_store::implementation_type::ho
         .host_block_bytes = this->host_block_bytes,
         .dropped_blocks = this->dropped_blocks,
         .backing_store_block_reads = this->backing_store_block_reads,
-        .pending_backing_store_writes = this->pending_block_writes,
     };
 }
 
-host_block_store::implementation_type::lease_state_type&
-host_block_store::implementation_type::find_lease(lease::id_type lease_id) {
+const block_store::lease& host_block_store::implementation_type::backing_lease(lease::id_type lease_id) const {
     const auto entry = this->leases.find(lease_id);
     assert(entry != this->leases.end());
     return entry->second;
-}
-
-const block_store::lease* host_block_store::implementation_type::backing_lease(lease::id_type lease_id) {
-    return this->find_lease(lease_id).backing_lease.get();
 }
 
 host_block_store::implementation_type::block_type&
@@ -709,77 +653,6 @@ task<bool> host_block_store::implementation_type::wait_for_copies(const std::opt
     }
     const std::expected<void, cudaError_t> synchronized = co_await synchronize(stream->stream());
     co_return synchronized.has_value();
-}
-
-void host_block_store::implementation_type::enqueue(operation_type&& operation) {
-    if (std::holds_alternative<block_write_operation>(operation)) {
-        this->pending_block_writes++;
-    }
-    this->operations.push_back(std::move(operation));
-    this->queued_operations++;
-    if (!this->draining && event_loop::current() != nullptr) {
-        this->draining = true;
-        event_loop::current()->spawn(this->drain());
-    }
-}
-
-task<void> host_block_store::implementation_type::drain() {
-    while (!this->operations.empty()) {
-        operation_type operation = std::move(this->operations.front());
-        this->operations.pop_front();
-        co_await std::visit([this](auto& alternative) { return this->apply(alternative); }, operation);
-        this->applied_operations++;
-        co_await yield();
-    }
-    this->draining = false;
-}
-
-task<bool> host_block_store::implementation_type::reach_backing_store(std::stop_token cancellation) {
-    const std::uint64_t target = this->queued_operations;
-    while (this->applied_operations < target) {
-        if (cancellation.stop_requested()) {
-            co_return false;
-        }
-        co_await yield();
-    }
-    co_return true;
-}
-
-task<void> host_block_store::implementation_type::apply(block_write_operation& operation) {
-    const block_type& block = this->find_block(operation.key);
-    assert(block.uses > 0);
-    const ptr_type ptr = block.ptr;
-    const std::size_t bytes = block.bytes;
-    co_await this->backing_store->write_blocks(
-        *operation.backing_lease,
-        std::span<const block_key>(&operation.key, 1),
-        std::span<const std::size_t>(&bytes, 1),
-        std::span<const std::uintptr_t>(&ptr, 1),
-        std::nullopt,
-        std::stop_token{}
-    );
-    this->pending_block_writes--;
-    this->remove_use(this->find_block(operation.key));
-}
-
-task<void> host_block_store::implementation_type::apply(state_write_operation& operation) {
-    *operation.result = co_await this->backing_store->write_state(
-        *operation.backing_lease,
-        operation.last_page_digest,
-        std::move(operation.record),
-        operation.block_keys,
-        std::stop_token{}
-    );
-}
-
-task<void> host_block_store::implementation_type::apply(release_operation& operation) {
-    this->backing_store->release_blocks(*operation.backing_lease, operation.keys);
-    co_return;
-}
-
-task<void> host_block_store::implementation_type::apply(close_operation& operation) {
-    operation.backing_lease.reset();
-    co_return;
 }
 
 host_block_store::host_block_store(

@@ -122,7 +122,7 @@ class block_store {
          */
         std::uint64_t duplicate_block_writes;
         /*!
-         * @brief The blocks of write_blocks that the store had no memory for.
+         * @brief The blocks of write_blocks that an error of the call names.
          */
         std::uint64_t failed_block_writes;
         /*!
