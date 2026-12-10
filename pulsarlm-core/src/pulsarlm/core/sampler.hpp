@@ -63,17 +63,6 @@ at::Tensor sample(const at::Tensor& logits, const sampling_inputs& inputs, noise
 at::Tensor
 sample(const at::Tensor& logits, std::span<const sampling_params> params, std::span<const sampling_draw> draws);
 
-// The tokens each request verifying its drafts accepts: its pending token's sample and the samples of the drafts
-// that match, through the first stop token, at most max_accepted_token_counts. verified [sequences, rows] holds
-// each row's sample and drafted [sequences, rows - 1] the drafts, both int64; stop_tokens is int64 and may be
-// empty. Returns int64 [sequences], each at least 1. Reads nothing back to the host, so a CUDA graph can capture it.
-at::Tensor count_accepted_tokens(
-    const at::Tensor& verified,
-    const at::Tensor& drafted,
-    const at::Tensor& stop_tokens,
-    const at::Tensor& max_accepted_token_counts
-);
-
 /*!
  * @brief Draws one token per row of logits that the GPUs of a communicator split by vocabulary rows, with the same
  * result as one GPU with the whole vocabulary.
