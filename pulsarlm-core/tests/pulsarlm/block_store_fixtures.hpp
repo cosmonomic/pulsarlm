@@ -3,6 +3,7 @@
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <expected>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -80,8 +82,14 @@ write_block(block_store& store, const block_store::lease& writer, const block_ke
     const at::Tensor source = gpu_block(value);
     const std::vector<std::size_t> sizes{block_bytes()};
     const std::vector<std::uintptr_t> sources{address(source)};
-    const std::expected<void, std::vector<block_key>>
-        written = co_await store.write_blocks(writer, std::span<const block_key>(&k, 1), sizes, sources, gpu_stream());
+    const std::expected<void, block_store::block_store_io_error> written = co_await store.write_blocks(
+        writer,
+        std::span<const block_key>(&k, 1),
+        sizes,
+        sources,
+        gpu_stream(),
+        std::stop_token{}
+    );
     co_return written.has_value();
 }
 
@@ -89,14 +97,19 @@ inline task<bool>
 block_reads_as(block_store& store, const block_store::lease& reader, const block_key& k, std::uint8_t value) {
     const at::Tensor destination = gpu_block(0);
     const std::vector<std::uintptr_t> destinations{address(destination)};
-    const std::expected<void, std::vector<block_key>>
-        read = co_await store.read_blocks(reader, std::span<const block_key>(&k, 1), destinations, gpu_stream());
+    const std::expected<void, block_store::block_store_io_error> read = co_await store.read_blocks(
+        reader,
+        std::span<const block_key>(&k, 1),
+        destinations,
+        gpu_stream(),
+        std::stop_token{}
+    );
     co_return read.has_value() && gpu_contains_only(destination, value);
 }
 
 inline task<void> flush(block_store& store) {
     block_store::lease barrier = store.open_lease();
-    co_await store.find_state(barrier, {});
+    co_await store.find_state(barrier, {}, std::stop_token{});
 }
 
 class memory_block_store final : public block_store {
@@ -118,7 +131,13 @@ class memory_block_store final : public block_store {
 
     key_set_type& referenced_keys(const lease& l) {
         assert(l.store == this);
-        return this->leases.at(l.id);
+        const auto found = this->leases.find(l.id);
+        assert(found != this->leases.end());
+        return found->second;
+    }
+
+    bool contains_every_block(std::span<const block_key> keys) const {
+        return std::ranges::all_of(keys, [this](const block_key& k) { return this->blocks.contains(k); });
     }
 
     /*!
@@ -172,8 +191,8 @@ class memory_block_store final : public block_store {
         return lease(*this, id);
     }
 
-    task<std::optional<std::vector<std::byte>>>
-    find_state(const lease& finder, std::span<const digest> page_digests) override {
+    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token) override {
         key_set_type& referenced = this->referenced_keys(finder);
         for (std::size_t p = page_digests.size(); p > 0; p--) {
             const auto found = this->states.find(page_digests[p - 1]);
@@ -181,23 +200,27 @@ class memory_block_store final : public block_store {
                 continue;
             }
             const auto& [found_record, found_keys] = found->second;
+            if (!this->contains_every_block(found_keys)) {
+                continue;
+            }
             this->counters.state_hits++;
             for (const block_key& k : found_keys) {
                 if (referenced.insert(k).second) {
                     this->add_reference(k);
                 }
             }
-            co_return found_record;
+            co_return std::optional<std::vector<std::byte>>(found_record);
         }
         this->counters.state_misses++;
-        co_return std::nullopt;
+        co_return std::optional<std::vector<std::byte>>();
     }
 
-    task<std::expected<void, std::vector<block_key>>> read_blocks(
+    task<std::expected<void, block_store_io_error>> read_blocks(
         const lease& reader,
         std::span<const block_key> keys,
         std::span<const std::uintptr_t> destinations,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token
     ) override {
         assert(reader.store == this);
         assert(!stream.has_value());
@@ -215,17 +238,23 @@ class memory_block_store final : public block_store {
             this->counters.block_hits++;
         }
         if (!missing_keys.empty()) {
-            co_return std::unexpected(std::move(missing_keys));
+            co_return std::unexpected(
+                block_store_io_error{
+                    .cause = block_store_io_error::cause_type::store_error,
+                    .keys = std::move(missing_keys),
+                }
+            );
         }
         co_return {};
     }
 
-    task<std::expected<void, std::vector<block_key>>> write_blocks(
+    task<std::expected<void, block_store_io_error>> write_blocks(
         const lease& writer,
         std::span<const block_key> keys,
         std::span<const std::size_t> block_bytes,
         std::span<const std::uintptr_t> sources,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token
     ) override {
         assert(!stream.has_value());
         assert(keys.size() == block_bytes.size() && keys.size() == sources.size());
@@ -248,23 +277,33 @@ class memory_block_store final : public block_store {
         co_return {};
     }
 
-    task<bool> write_state(
+    task<std::expected<void, block_store_io_error>> write_state(
         const lease& writer,
-        const digest& head,
+        const digest& last_page_digest,
         std::vector<std::byte>&& record,
-        std::span<const block_key> block_keys
+        std::span<const block_key> block_keys,
+        std::stop_token
     ) override {
         const key_set_type& referenced = this->referenced_keys(writer);
+        std::vector<block_key> missing_keys;
         for (const block_key& k : block_keys) {
-            if (!referenced.contains(k)) {
-                this->counters.failed_state_writes++;
-                co_return false;
+            if (!referenced.contains(k) || !this->blocks.contains(k)) {
+                missing_keys.push_back(k);
             }
+        }
+        if (!missing_keys.empty()) {
+            this->counters.failed_state_writes++;
+            co_return std::unexpected(
+                block_store_io_error{
+                    .cause = block_store_io_error::cause_type::no_memory,
+                    .keys = std::move(missing_keys),
+                }
+            );
         }
         for (const block_key& k : key_set_type(block_keys.begin(), block_keys.end())) {
             this->add_reference(k);
         }
-        const auto found = this->states.find(head);
+        const auto found = this->states.find(last_page_digest);
         if (found != this->states.end()) {
             const std::vector<block_key>& old_keys = found->second.second;
             for (const block_key& k : key_set_type(old_keys.begin(), old_keys.end())) {
@@ -272,11 +311,11 @@ class memory_block_store final : public block_store {
             }
         }
         this->states.insert_or_assign(
-            head,
+            last_page_digest,
             state_type(std::move(record), std::vector<block_key>(block_keys.begin(), block_keys.end()))
         );
         this->counters.state_writes++;
-        co_return true;
+        co_return {};
     }
 
     void release_blocks(const lease& owner, std::span<const block_key> keys) noexcept override {
@@ -309,10 +348,12 @@ class memory_block_store final : public block_store {
 
   protected:
     void close_lease(lease::id_type lease_id) noexcept override {
-        for (const block_key& k : this->leases.at(lease_id)) {
+        const auto found = this->leases.find(lease_id);
+        assert(found != this->leases.end());
+        for (const block_key& k : found->second) {
             this->remove_reference(k);
         }
-        this->leases.erase(lease_id);
+        this->leases.erase(found);
     }
 };
 
@@ -324,7 +365,9 @@ class forwarding_block_store : public block_store {
   protected:
     const lease& target_lease(const lease& l) const {
         assert(l.store == this);
-        return this->target_leases.at(l.id);
+        const auto found = this->target_leases.find(l.id);
+        assert(found != this->target_leases.end());
+        return found->second;
     }
 
     void close_lease(lease::id_type lease_id) noexcept override {
@@ -344,37 +387,48 @@ class forwarding_block_store : public block_store {
         return lease(*this, id);
     }
 
-    task<std::optional<std::vector<std::byte>>>
-    find_state(const lease& finder, std::span<const digest> page_digests) override {
-        return this->target.find_state(this->target_lease(finder), page_digests);
+    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) override {
+        return this->target.find_state(this->target_lease(finder), page_digests, std::move(cancellation));
     }
 
-    task<std::expected<void, std::vector<block_key>>> read_blocks(
+    task<std::expected<void, block_store_io_error>> read_blocks(
         const lease& reader,
         std::span<const block_key> keys,
         std::span<const std::uintptr_t> destinations,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
     ) override {
-        return this->target.read_blocks(this->target_lease(reader), keys, destinations, stream);
+        return this->target
+            .read_blocks(this->target_lease(reader), keys, destinations, stream, std::move(cancellation));
     }
 
-    task<std::expected<void, std::vector<block_key>>> write_blocks(
+    task<std::expected<void, block_store_io_error>> write_blocks(
         const lease& writer,
         std::span<const block_key> keys,
         std::span<const std::size_t> block_bytes,
         std::span<const std::uintptr_t> sources,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
     ) override {
-        return this->target.write_blocks(this->target_lease(writer), keys, block_bytes, sources, stream);
+        return this->target
+            .write_blocks(this->target_lease(writer), keys, block_bytes, sources, stream, std::move(cancellation));
     }
 
-    task<bool> write_state(
+    task<std::expected<void, block_store_io_error>> write_state(
         const lease& writer,
-        const digest& head,
+        const digest& last_page_digest,
         std::vector<std::byte>&& record,
-        std::span<const block_key> block_keys
+        std::span<const block_key> block_keys,
+        std::stop_token cancellation
     ) override {
-        return this->target.write_state(this->target_lease(writer), head, std::move(record), block_keys);
+        return this->target.write_state(
+            this->target_lease(writer),
+            last_page_digest,
+            std::move(record),
+            block_keys,
+            std::move(cancellation)
+        );
     }
 
     void release_blocks(const lease& owner, std::span<const block_key> keys) noexcept override {
@@ -390,14 +444,21 @@ class suspending_block_store final : public forwarding_block_store {
   public:
     using forwarding_block_store::forwarding_block_store;
 
-    task<std::expected<void, std::vector<block_key>>> read_blocks(
+    task<std::expected<void, block_store_io_error>> read_blocks(
         const lease& reader,
         std::span<const block_key> keys,
         std::span<const std::uintptr_t> destinations,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
     ) override {
         co_await yield();
-        co_return co_await forwarding_block_store::read_blocks(reader, keys, destinations, stream);
+        co_return co_await forwarding_block_store::read_blocks(
+            reader,
+            keys,
+            destinations,
+            stream,
+            std::move(cancellation)
+        );
     }
 };
 
@@ -405,14 +466,38 @@ class refusing_block_store final : public forwarding_block_store {
   public:
     using forwarding_block_store::forwarding_block_store;
 
-    task<std::expected<void, std::vector<block_key>>> write_blocks(
+    task<std::expected<void, block_store_io_error>> write_blocks(
         const lease&,
         std::span<const block_key> keys,
         std::span<const std::size_t>,
         std::span<const std::uintptr_t>,
-        std::optional<c10::cuda::CUDAStream>
+        std::optional<c10::cuda::CUDAStream>,
+        std::stop_token
     ) override {
-        co_return std::unexpected(std::vector<block_key>(keys.begin(), keys.end()));
+        co_return std::unexpected(
+            block_store_io_error{
+                .cause = block_store_io_error::cause_type::no_memory,
+                .keys = std::vector<block_key>(keys.begin(), keys.end()),
+            }
+        );
+    }
+};
+
+class stalling_block_store final : public forwarding_block_store {
+  public:
+    using forwarding_block_store::forwarding_block_store;
+
+    task<std::expected<void, block_store_io_error>> write_blocks(
+        const lease&,
+        std::span<const block_key>,
+        std::span<const std::size_t>,
+        std::span<const std::uintptr_t>,
+        std::optional<c10::cuda::CUDAStream>,
+        std::stop_token
+    ) override {
+        for (;;) {
+            co_await yield();
+        }
     }
 };
 

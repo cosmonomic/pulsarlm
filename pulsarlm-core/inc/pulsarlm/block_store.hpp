@@ -7,6 +7,7 @@
 #include <expected>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <utility>
 #include <vector>
 
@@ -22,13 +23,15 @@ namespace pulsarlm {
  * A block is the content of one block of a GPU under its block_key. A state is a record of bytes under the digest of
  * the last full page of a history, together with the keys of the blocks that the record names.
  *
- * A lease references blocks. The store does not delete a block that a lease or a stored state references.
+ * A lease references blocks. The store does not delete a block that a lease or a stored state references, so every
+ * block that a stored state names stays readable for as long as the store contains the state.
  *
  * read_blocks and write_blocks copy between the store and memory of the caller, which is memory of a GPU or host
  * memory. Each implementation states which of the two it accepts.
  *
  * The caller calls every function from the thread of the event loop of the engine, and every returned task completes
- * on that loop. No function blocks.
+ * on that loop. No function blocks, and no function throws. Every task takes a cancellation, and a task whose
+ * cancellation is requested stops waiting and completes with the cause cancelled.
  */
 class block_store {
   public:
@@ -57,6 +60,40 @@ class block_store {
     };
 
     /*!
+     * @brief The failure of a call of the store.
+     */
+    struct block_store_io_error {
+        enum class cause_type {
+            /*!
+             * @brief The store has no memory for a block.
+             */
+            no_memory,
+            /*!
+             * @brief The cancellation of the call was requested before the call completed.
+             */
+            cancelled,
+            /*!
+             * @brief A CUDA call failed.
+             */
+            driver_error,
+            /*!
+             * @brief The store cannot read a block or a state that the store contained before.
+             */
+            store_error,
+        };
+
+        /*!
+         * @brief The first failure of the call.
+         */
+        cause_type cause;
+        /*!
+         * @brief The keys of the blocks that the call did not copy, or of the blocks that the call found missing.
+         * Empty when the failure concerns no block.
+         */
+        std::vector<block_key> keys;
+    };
+
+    /*!
      * @brief Counters since the construction of the store, and the current sizes of the store.
      */
     struct statistics_type {
@@ -73,7 +110,7 @@ class block_store {
          */
         std::uint64_t block_hits;
         /*!
-         * @brief The blocks of read_blocks that the store did not contain.
+         * @brief The blocks of read_blocks that the store did not copy to the caller.
          */
         std::uint64_t block_misses;
         /*!
@@ -89,11 +126,11 @@ class block_store {
          */
         std::uint64_t failed_block_writes;
         /*!
-         * @brief The calls of write_state that completed with true.
+         * @brief The calls of write_state that stored the state.
          */
         std::uint64_t state_writes;
         /*!
-         * @brief The calls of write_state that completed with false.
+         * @brief The calls of write_state that completed with an error of another cause than cancelled.
          */
         std::uint64_t failed_state_writes;
         /*!
@@ -125,14 +162,16 @@ class block_store {
      * @brief Finds the stored state with the longest history, and makes finder reference every block that the state
      * names.
      *
-     * The found state is the state whose head is the last digest of page_digests that has a stored state.
+     * The found state is the state under the last digest of page_digests that has a stored state. The store can read
+     * every block that the found state names.
      *
      * @param page_digests The digests of the full pages of a history, in order.
      * @return The record of the found state, or nothing when no digest of page_digests has a stored state. finder
-     * then references the same blocks as before the call.
+     * then references the same blocks as before the call. An error with the cause cancelled or store_error when the
+     * call did not complete the search.
      */
-    virtual task<std::optional<std::vector<std::byte>>>
-    find_state(const lease& finder, std::span<const digest> page_digests) = 0;
+    virtual task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) = 0;
 
     /*!
      * @brief Copies blocks from the store to memory of the caller.
@@ -143,14 +182,15 @@ class block_store {
      * the stream. Nothing when the addresses are addresses of host memory.
      * @pre reader references the block of every key.
      * @pre The memory at every destination stays valid until the task completes.
-     * @return Nothing when the store contained every block, or the keys of the blocks that the store did not
-     * contain. When the task completes, the content of every other block is at its destination.
+     * @return Nothing when the content of every block is at its destination when the task completes. Otherwise an
+     * error whose keys are the blocks that the call did not copy.
      */
-    virtual task<std::expected<void, std::vector<block_key>>> read_blocks(
+    virtual task<std::expected<void, block_store_io_error>> read_blocks(
         const lease& reader,
         std::span<const block_key> keys,
         std::span<const std::uintptr_t> destinations,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
     ) = 0;
 
     /*!
@@ -165,33 +205,39 @@ class block_store {
      * @param stream The stream that the copies run on when the addresses are addresses on a GPU, which is the GPU of
      * the stream. Nothing when the addresses are addresses of host memory.
      * @pre The memory at every source stays valid and unchanged until the task completes.
-     * @return Nothing when the store contains every block when the task completes, or the keys of the blocks that
-     * the store had no memory for.
+     * @return Nothing when the store contains every block when the task completes. Otherwise an error whose keys are
+     * the blocks that the store does not contain.
      */
-    virtual task<std::expected<void, std::vector<block_key>>> write_blocks(
+    virtual task<std::expected<void, block_store_io_error>> write_blocks(
         const lease& writer,
         std::span<const block_key> keys,
         std::span<const std::size_t> block_bytes,
         std::span<const std::uintptr_t> sources,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
     ) = 0;
 
     /*!
-     * @brief Stores a state, which replaces a stored state with the same head.
+     * @brief Stores a state, which replaces a stored state under the same page digest.
      *
-     * After a call that completes with true, find_state finds the state. The call does not change the blocks that
-     * writer references.
+     * After a call that completes without an error, find_state finds the state. The call does not change the blocks
+     * that writer references.
      *
-     * @param head The digest of the last full page of the history of the state.
+     * @param last_page_digest The digest of the last full page of the history of the state.
      * @param record The bytes of the state.
      * @param block_keys The keys of the blocks that record names.
-     * @return false when writer does not reference the block of a key of block_keys. The call then changes nothing.
+     * @pre write_blocks or find_state made writer reference the block of every key of block_keys, and writer has not
+     * released that block.
+     * @return Nothing when the store contains the state. Otherwise an error. The keys of the error are the blocks of
+     * block_keys that the store does not contain. An error with the cause cancelled has no keys, and after such an
+     * error the store contains the state or does not contain the state.
      */
-    virtual task<bool> write_state(
+    virtual task<std::expected<void, block_store_io_error>> write_state(
         const lease& writer,
-        const digest& head,
+        const digest& last_page_digest,
         std::vector<std::byte>&& record,
-        std::span<const block_key> block_keys
+        std::span<const block_key> block_keys,
+        std::stop_token cancellation
     ) = 0;
 
     /*!

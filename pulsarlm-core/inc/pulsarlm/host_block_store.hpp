@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <vector>
 
 #include "pulsarlm/block_key.hpp"
@@ -82,26 +83,29 @@ class host_block_store final : public block_store {
     ~host_block_store() override;
 
     lease open_lease() override;
-    task<std::optional<std::vector<std::byte>>>
-    find_state(const lease& finder, std::span<const digest> page_digests) override;
-    task<std::expected<void, std::vector<block_key>>> read_blocks(
+    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) override;
+    task<std::expected<void, block_store_io_error>> read_blocks(
         const lease& reader,
         std::span<const block_key> keys,
         std::span<const std::uintptr_t> destinations,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
     ) override;
-    task<std::expected<void, std::vector<block_key>>> write_blocks(
+    task<std::expected<void, block_store_io_error>> write_blocks(
         const lease& writer,
         std::span<const block_key> keys,
         std::span<const std::size_t> block_bytes,
         std::span<const std::uintptr_t> sources,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
     ) override;
-    task<bool> write_state(
+    task<std::expected<void, block_store_io_error>> write_state(
         const lease& writer,
-        const digest& head,
+        const digest& last_page_digest,
         std::vector<std::byte>&& record,
-        std::span<const block_key> block_keys
+        std::span<const block_key> block_keys,
+        std::stop_token cancellation
     ) override;
     void release_blocks(const lease& owner, std::span<const block_key> keys) noexcept override;
     statistics_type statistics() const override;

@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstring>
 #include <deque>
+#include <stop_token>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -65,26 +66,29 @@ class host_block_store::implementation_type {
     implementation_type& operator=(const implementation_type&) = delete;
 
     lease::id_type open_lease();
-    task<std::optional<std::vector<std::byte>>>
-    find_state(lease::id_type lease_id, std::span<const digest> page_digests);
-    task<std::expected<void, std::vector<block_key>>> read_blocks(
+    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    find_state(lease::id_type lease_id, std::span<const digest> page_digests, std::stop_token cancellation);
+    task<std::expected<void, block_store_io_error>> read_blocks(
         lease::id_type lease_id,
         std::span<const block_key> keys,
         std::span<const std::uintptr_t> destinations,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
     );
-    task<std::expected<void, std::vector<block_key>>> write_blocks(
+    task<std::expected<void, block_store_io_error>> write_blocks(
         lease::id_type lease_id,
         std::span<const block_key> keys,
         std::span<const std::size_t> block_bytes,
         std::span<const std::uintptr_t> sources,
-        std::optional<c10::cuda::CUDAStream> stream
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
     );
-    task<bool> write_state(
+    task<std::expected<void, block_store_io_error>> write_state(
         lease::id_type lease_id,
-        const digest& head,
+        const digest& last_page_digest,
         std::vector<std::byte>&& record,
-        std::span<const block_key> block_keys
+        std::span<const block_key> block_keys,
+        std::stop_token cancellation
     );
     void release_blocks(lease::id_type lease_id, std::span<const block_key> keys);
     void close_lease(lease::id_type lease_id);
@@ -94,6 +98,7 @@ class host_block_store::implementation_type {
   private:
     using ptr_type = core::slab_allocator::ptr_type;
     using key_set_type = std::unordered_set<block_key, block_key_hash>;
+    using cause_type = block_store_io_error::cause_type;
 
     struct block_type {
         ptr_type ptr;
@@ -117,10 +122,10 @@ class host_block_store::implementation_type {
 
     struct state_write_operation {
         const block_store::lease* backing_lease;
-        digest head;
+        digest last_page_digest;
         std::vector<std::byte> record;
         std::vector<block_key> block_keys;
-        std::shared_ptr<bool> result;
+        std::shared_ptr<std::expected<void, block_store_io_error>> result;
     };
 
     struct release_operation {
@@ -163,19 +168,20 @@ class host_block_store::implementation_type {
     void add_use(block_type& block);
     void remove_use(block_type& block);
     void insert_block(const block_key& key, const block_type& block);
+    void erase_block(const block_key& key);
     void erase_evicted_blocks(core::slab_allocator::ptr_range_type evicted_blocks);
 
-    void queue_copy(
+    bool queue_copy(
         std::uintptr_t destination,
         std::uintptr_t source,
         std::size_t bytes,
         const std::optional<c10::cuda::CUDAStream>& stream
     );
-    task<void> wait_for_copies(const std::optional<c10::cuda::CUDAStream>& stream);
+    task<bool> wait_for_copies(const std::optional<c10::cuda::CUDAStream>& stream);
 
     void enqueue(operation_type&& operation);
     task<void> drain();
-    task<void> reach_backing_store();
+    task<bool> reach_backing_store(std::stop_token cancellation);
     task<void> apply(block_write_operation& operation);
     task<void> apply(state_write_operation& operation);
     task<void> apply(release_operation& operation);
@@ -239,99 +245,171 @@ block_store::lease::id_type host_block_store::implementation_type::open_lease() 
     return lease_id;
 }
 
-task<std::optional<std::vector<std::byte>>>
-host_block_store::implementation_type::find_state(lease::id_type lease_id, std::span<const digest> page_digests) {
-    co_await this->reach_backing_store();
-    std::optional<std::vector<std::byte>> found = co_await this->backing_store->find_state(
-        *this->backing_lease(lease_id),
-        page_digests
-    );
-    if (found.has_value()) {
+task<std::expected<std::optional<std::vector<std::byte>>, block_store::block_store_io_error>>
+host_block_store::implementation_type::find_state(
+    lease::id_type lease_id,
+    std::span<const digest> page_digests,
+    std::stop_token cancellation
+) {
+    if (cancellation.stop_requested()) {
+        co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
+    }
+    const bool reached = co_await this->reach_backing_store(cancellation);
+    if (!reached) {
+        co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
+    }
+    std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>
+        found = co_await this->backing_store
+                    ->find_state(*this->backing_lease(lease_id), page_digests, std::move(cancellation));
+    if (!found.has_value()) {
+        co_return std::move(found);
+    }
+    if (found->has_value()) {
         this->counters.state_hits++;
     } else {
         this->counters.state_misses++;
     }
-    co_return found;
+    co_return std::move(found);
 }
 
-task<std::expected<void, std::vector<block_key>>> host_block_store::implementation_type::read_blocks(
+task<std::expected<void, block_store::block_store_io_error>> host_block_store::implementation_type::read_blocks(
     lease::id_type lease_id,
     std::span<const block_key> keys,
     std::span<const std::uintptr_t> destinations,
-    std::optional<c10::cuda::CUDAStream> stream
+    std::optional<c10::cuda::CUDAStream> stream,
+    std::stop_token cancellation
 ) {
     assert(keys.size() == destinations.size());
+    if (cancellation.stop_requested()) {
+        this->counters.block_misses += keys.size();
+        co_return std::unexpected(
+            block_store_io_error{
+                .cause = cause_type::cancelled,
+                .keys = std::vector<block_key>(keys.begin(), keys.end()),
+            }
+        );
+    }
+    std::optional<cause_type> first_cause;
+    std::vector<block_key> failed_keys;
+    const auto fail = [this, &first_cause, &failed_keys](const block_key& key, cause_type cause) {
+        failed_keys.push_back(key);
+        if (!first_cause.has_value()) {
+            first_cause = cause;
+        }
+        this->counters.block_misses++;
+    };
+
+    std::vector<std::size_t> position_bytes;
     std::vector<block_key> used_keys;
+    std::vector<block_key> copied_keys;
     std::vector<std::size_t> pending_positions;
     for (std::size_t position = 0; position < keys.size(); position++) {
+        const auto layout = this->layout_block_bytes.find(keys[position].layout_id);
+        assert(layout != this->layout_block_bytes.end());
+        position_bytes.push_back(layout->second);
         const auto entry = this->blocks.find(keys[position]);
         if (entry == this->blocks.end() || !entry->second.ready) {
             pending_positions.push_back(position);
             continue;
         }
         this->add_use(entry->second);
-        this->queue_copy(destinations[position], entry->second.ptr, entry->second.bytes, stream);
-        this->counters.block_hits++;
         used_keys.push_back(keys[position]);
+        if (!this->queue_copy(destinations[position], entry->second.ptr, entry->second.bytes, stream)) {
+            fail(keys[position], cause_type::driver_error);
+            continue;
+        }
+        this->counters.block_hits++;
+        copied_keys.push_back(keys[position]);
     }
-    co_await this->wait_for_copies(stream);
+    const bool copies_succeeded = co_await this->wait_for_copies(stream);
     for (const block_key& key : used_keys) {
         this->remove_use(this->find_block(key));
     }
+    if (!copies_succeeded) {
+        for (const block_key& key : copied_keys) {
+            this->counters.block_hits--;
+            fail(key, cause_type::driver_error);
+        }
+    }
 
-    std::vector<block_key> missing_keys;
     std::size_t first_pending = 0;
     while (first_pending < pending_positions.size()) {
         std::vector<std::size_t> chunk_positions;
         std::vector<block_key> chunk_keys;
         std::vector<ptr_type> chunk_ptrs;
+        bool driver_failed = false;
         for (std::size_t p = first_pending; p < pending_positions.size(); p++) {
             const std::size_t position = pending_positions[p];
-            const core::slab_allocator::allocation_result ptr = this->allocator.allocate(
-                this->layout_block_bytes.at(keys[position].layout_id)
-            );
+            const core::slab_allocator::allocation_result ptr = this->allocator.allocate(position_bytes[position]);
             if (!ptr.has_value()) {
+                driver_failed = ptr.error().cause == core::slab_allocator::allocation_error::cause_type::driver_error;
                 break;
             }
             chunk_positions.push_back(position);
             chunk_keys.push_back(keys[position]);
             chunk_ptrs.push_back(*ptr);
         }
+        if (driver_failed) {
+            for (const ptr_type ptr : chunk_ptrs) {
+                this->allocator.free(ptr);
+            }
+            for (std::size_t p = first_pending; p < pending_positions.size(); p++) {
+                fail(keys[pending_positions[p]], cause_type::driver_error);
+            }
+            break;
+        }
         if (chunk_positions.empty()) {
+            if (cancellation.stop_requested()) {
+                for (std::size_t p = first_pending; p < pending_positions.size(); p++) {
+                    fail(keys[pending_positions[p]], cause_type::cancelled);
+                }
+                break;
+            }
             co_await yield();
             continue;
         }
 
-        const std::expected<void, std::vector<block_key>> read = co_await this->backing_store->read_blocks(
+        const std::expected<void, block_store_io_error> read = co_await this->backing_store->read_blocks(
             *this->backing_lease(lease_id),
             chunk_keys,
             chunk_ptrs,
-            std::nullopt
+            std::nullopt,
+            cancellation
         );
-        key_set_type chunk_missing_keys;
+        key_set_type unread_keys;
         if (!read.has_value()) {
-            chunk_missing_keys.insert(read.error().begin(), read.error().end());
+            unread_keys.insert(read.error().keys.begin(), read.error().keys.end());
         }
+        std::vector<std::size_t> queued_chunk_indices;
         for (std::size_t c = 0; c < chunk_positions.size(); c++) {
-            if (chunk_missing_keys.contains(chunk_keys[c])) {
-                this->counters.block_misses++;
-                missing_keys.push_back(chunk_keys[c]);
+            if (unread_keys.contains(chunk_keys[c])) {
+                fail(chunk_keys[c], read.error().cause);
                 this->allocator.free(chunk_ptrs[c]);
                 continue;
             }
-            this->counters.block_hits++;
             this->backing_store_block_reads++;
-            this->queue_copy(
-                destinations[chunk_positions[c]],
-                chunk_ptrs[c],
-                this->layout_block_bytes.at(chunk_keys[c].layout_id),
-                stream
-            );
+            if (!this->queue_copy(
+                    destinations[chunk_positions[c]],
+                    chunk_ptrs[c],
+                    position_bytes[chunk_positions[c]],
+                    stream
+                )) {
+                fail(chunk_keys[c], cause_type::driver_error);
+                continue;
+            }
+            queued_chunk_indices.push_back(c);
         }
-        co_await this->wait_for_copies(stream);
+        const bool chunk_copies_succeeded = co_await this->wait_for_copies(stream);
+        for (const std::size_t c : queued_chunk_indices) {
+            if (chunk_copies_succeeded) {
+                this->counters.block_hits++;
+            } else {
+                fail(chunk_keys[c], cause_type::driver_error);
+            }
+        }
 
         for (std::size_t c = 0; c < chunk_positions.size(); c++) {
-            if (chunk_missing_keys.contains(chunk_keys[c])) {
+            if (unread_keys.contains(chunk_keys[c])) {
                 continue;
             }
             if (this->blocks.contains(chunk_keys[c])) {
@@ -342,7 +420,7 @@ task<std::expected<void, std::vector<block_key>>> host_block_store::implementati
                 chunk_keys[c],
                 block_type{
                     .ptr = chunk_ptrs[c],
-                    .bytes = this->layout_block_bytes.at(chunk_keys[c].layout_id),
+                    .bytes = position_bytes[chunk_positions[c]],
                     .ready = true,
                     .uses = 1,
                 }
@@ -352,26 +430,45 @@ task<std::expected<void, std::vector<block_key>>> host_block_store::implementati
         first_pending += chunk_positions.size();
     }
 
-    if (!missing_keys.empty()) {
-        co_return std::unexpected(std::move(missing_keys));
+    if (!failed_keys.empty()) {
+        co_return std::unexpected(block_store_io_error{.cause = *first_cause, .keys = std::move(failed_keys)});
     }
     co_return {};
 }
 
-task<std::expected<void, std::vector<block_key>>> host_block_store::implementation_type::write_blocks(
+task<std::expected<void, block_store::block_store_io_error>> host_block_store::implementation_type::write_blocks(
     lease::id_type lease_id,
     std::span<const block_key> keys,
     std::span<const std::size_t> block_bytes,
     std::span<const std::uintptr_t> sources,
-    std::optional<c10::cuda::CUDAStream> stream
+    std::optional<c10::cuda::CUDAStream> stream,
+    std::stop_token cancellation
 ) {
     assert(keys.size() == block_bytes.size() && keys.size() == sources.size());
+    if (cancellation.stop_requested()) {
+        co_return std::unexpected(
+            block_store_io_error{
+                .cause = cause_type::cancelled,
+                .keys = std::vector<block_key>(keys.begin(), keys.end()),
+            }
+        );
+    }
+    std::optional<cause_type> first_cause;
+    std::vector<block_key> failed_keys;
+    const auto fail = [&first_cause, &failed_keys](const block_key& key, cause_type cause) {
+        failed_keys.push_back(key);
+        if (!first_cause.has_value()) {
+            first_cause = cause;
+        }
+    };
+
     std::vector<block_key> new_keys;
     std::vector<block_key> duplicate_keys;
-    std::vector<block_key> failed_keys;
+    bool copies_queued = true;
     for (std::size_t i = 0; i < keys.size(); i++) {
-        assert(this->layout_block_bytes.contains(keys[i].layout_id));
-        assert(block_bytes[i] == this->layout_block_bytes.at(keys[i].layout_id));
+        [[maybe_unused]] const auto layout = this->layout_block_bytes.find(keys[i].layout_id);
+        assert(layout != this->layout_block_bytes.end());
+        assert(block_bytes[i] == layout->second);
         if (this->blocks.contains(keys[i])) {
             this->counters.duplicate_block_writes++;
             duplicate_keys.push_back(keys[i]);
@@ -380,33 +477,57 @@ task<std::expected<void, std::vector<block_key>>> host_block_store::implementati
         const core::slab_allocator::allocation_result ptr = this->allocator.allocate(block_bytes[i]);
         if (!ptr.has_value()) {
             this->counters.failed_block_writes++;
-            failed_keys.push_back(keys[i]);
+            if (ptr.error().cause == core::slab_allocator::allocation_error::cause_type::no_free_slab) {
+                fail(keys[i], cause_type::no_memory);
+            } else {
+                fail(keys[i], cause_type::driver_error);
+            }
             continue;
         }
         this->insert_block(keys[i], block_type{.ptr = *ptr, .bytes = block_bytes[i], .ready = false, .uses = 1});
         this->counters.block_writes++;
-        this->queue_copy(*ptr, sources[i], block_bytes[i], stream);
         new_keys.push_back(keys[i]);
+        if (!this->queue_copy(*ptr, sources[i], block_bytes[i], stream)) {
+            copies_queued = false;
+        }
     }
-    co_await this->wait_for_copies(stream);
+    const bool copies_succeeded = co_await this->wait_for_copies(stream);
 
-    for (const block_key& key : new_keys) {
-        this->find_block(key).ready = true;
-        this->find_lease(lease_id).written_keys.insert(key);
-        this->enqueue(block_write_operation{.backing_lease = this->backing_lease(lease_id), .key = key});
+    if (copies_queued && copies_succeeded) {
+        for (const block_key& key : new_keys) {
+            this->find_block(key).ready = true;
+            this->find_lease(lease_id).written_keys.insert(key);
+            this->enqueue(block_write_operation{.backing_lease = this->backing_lease(lease_id), .key = key});
+        }
+    } else {
+        for (const block_key& key : new_keys) {
+            this->erase_block(key);
+            fail(key, cause_type::driver_error);
+        }
+        this->counters.block_writes -= new_keys.size();
     }
 
     for (const block_key& key : duplicate_keys) {
+        bool waiting_cancelled = false;
         while (true) {
             const auto entry = this->blocks.find(key);
             if (entry == this->blocks.end() || entry->second.ready) {
                 break;
             }
+            if (cancellation.stop_requested()) {
+                waiting_cancelled = true;
+                break;
+            }
             co_await yield();
+        }
+        if (waiting_cancelled) {
+            fail(key, cause_type::cancelled);
+            continue;
         }
         const auto entry = this->blocks.find(key);
         if (entry == this->blocks.end()) {
-            failed_keys.push_back(key);
+            this->counters.failed_block_writes++;
+            fail(key, cause_type::no_memory);
             continue;
         }
         if (this->find_lease(lease_id).written_keys.insert(key).second) {
@@ -416,35 +537,43 @@ task<std::expected<void, std::vector<block_key>>> host_block_store::implementati
     }
 
     if (!failed_keys.empty()) {
-        co_return std::unexpected(std::move(failed_keys));
+        co_return std::unexpected(block_store_io_error{.cause = *first_cause, .keys = std::move(failed_keys)});
     }
     co_return {};
 }
 
-task<bool> host_block_store::implementation_type::write_state(
+task<std::expected<void, block_store::block_store_io_error>> host_block_store::implementation_type::write_state(
     lease::id_type lease_id,
-    const digest& head,
+    const digest& last_page_digest,
     std::vector<std::byte>&& record,
-    std::span<const block_key> block_keys
+    std::span<const block_key> block_keys,
+    std::stop_token cancellation
 ) {
-    const std::shared_ptr<bool> result = std::make_shared<bool>(false);
+    if (cancellation.stop_requested()) {
+        co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
+    }
+    const std::shared_ptr<std::expected<void, block_store_io_error>>
+        result = std::make_shared<std::expected<void, block_store_io_error>>();
     this->enqueue(
         state_write_operation{
             .backing_lease = this->backing_lease(lease_id),
-            .head = head,
+            .last_page_digest = last_page_digest,
             .record = std::move(record),
             .block_keys = std::vector<block_key>(block_keys.begin(), block_keys.end()),
             .result = result,
         }
     );
-    co_await this->reach_backing_store();
-    bool written = *result;
-    if (written) {
+    const bool reached = co_await this->reach_backing_store(std::move(cancellation));
+    if (!reached) {
+        co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
+    }
+    std::expected<void, block_store_io_error> written = std::move(*result);
+    if (written.has_value()) {
         this->counters.state_writes++;
     } else {
         this->counters.failed_state_writes++;
     }
-    co_return written;
+    co_return std::move(written);
 }
 
 void host_block_store::implementation_type::release_blocks(lease::id_type lease_id, std::span<const block_key> keys) {
@@ -529,6 +658,15 @@ void host_block_store::implementation_type::insert_block(const block_key& key, c
     assert(keyed);
 }
 
+void host_block_store::implementation_type::erase_block(const block_key& key) {
+    const auto entry = this->blocks.find(key);
+    assert(entry != this->blocks.end() && entry->second.uses == 1);
+    this->host_block_bytes -= entry->second.bytes;
+    this->allocator.free(entry->second.ptr);
+    this->block_keys.erase(entry->second.ptr);
+    this->blocks.erase(entry);
+}
+
 void host_block_store::implementation_type::erase_evicted_blocks(core::slab_allocator::ptr_range_type evicted_blocks) {
     for (const ptr_type ptr : evicted_blocks) {
         const auto key = this->block_keys.find(ptr);
@@ -544,7 +682,7 @@ void host_block_store::implementation_type::erase_evicted_blocks(core::slab_allo
     }
 }
 
-void host_block_store::implementation_type::queue_copy(
+bool host_block_store::implementation_type::queue_copy(
     std::uintptr_t destination,
     std::uintptr_t source,
     std::size_t bytes,
@@ -552,23 +690,25 @@ void host_block_store::implementation_type::queue_copy(
 ) {
     if (!stream.has_value()) {
         std::memcpy(reinterpret_cast<void*>(destination), reinterpret_cast<const void*>(source), bytes);
-        return;
+        return true;
     }
     const c10::cuda::CUDAGuard guard(stream->device_index());
-    [[maybe_unused]] const cudaError_t result = cudaMemcpyAsync(
+    const cudaError_t result = cudaMemcpyAsync(
         reinterpret_cast<void*>(destination),
         reinterpret_cast<const void*>(source),
         bytes,
         cudaMemcpyDefault,
         stream->stream()
     );
-    assert(result == cudaSuccess);
+    return result == cudaSuccess;
 }
 
-task<void> host_block_store::implementation_type::wait_for_copies(const std::optional<c10::cuda::CUDAStream>& stream) {
-    if (stream.has_value()) {
-        co_await synchronize(stream->stream());
+task<bool> host_block_store::implementation_type::wait_for_copies(const std::optional<c10::cuda::CUDAStream>& stream) {
+    if (!stream.has_value()) {
+        co_return true;
     }
+    const cudaError_t status = co_await await_stream(stream->stream());
+    co_return status == cudaSuccess;
 }
 
 void host_block_store::implementation_type::enqueue(operation_type&& operation) {
@@ -594,11 +734,15 @@ task<void> host_block_store::implementation_type::drain() {
     this->draining = false;
 }
 
-task<void> host_block_store::implementation_type::reach_backing_store() {
+task<bool> host_block_store::implementation_type::reach_backing_store(std::stop_token cancellation) {
     const std::uint64_t target = this->queued_operations;
     while (this->applied_operations < target) {
+        if (cancellation.stop_requested()) {
+            co_return false;
+        }
         co_await yield();
     }
+    co_return true;
 }
 
 task<void> host_block_store::implementation_type::apply(block_write_operation& operation) {
@@ -611,7 +755,8 @@ task<void> host_block_store::implementation_type::apply(block_write_operation& o
         std::span<const block_key>(&operation.key, 1),
         std::span<const std::size_t>(&bytes, 1),
         std::span<const std::uintptr_t>(&ptr, 1),
-        std::nullopt
+        std::nullopt,
+        std::stop_token{}
     );
     this->pending_block_writes--;
     this->remove_use(this->find_block(operation.key));
@@ -620,9 +765,10 @@ task<void> host_block_store::implementation_type::apply(block_write_operation& o
 task<void> host_block_store::implementation_type::apply(state_write_operation& operation) {
     *operation.result = co_await this->backing_store->write_state(
         *operation.backing_lease,
-        operation.head,
+        operation.last_page_digest,
         std::move(operation.record),
-        operation.block_keys
+        operation.block_keys,
+        std::stop_token{}
     );
 }
 
@@ -649,41 +795,45 @@ block_store::lease host_block_store::open_lease() {
     return lease(*this, this->implementation->open_lease());
 }
 
-task<std::optional<std::vector<std::byte>>>
-host_block_store::find_state(const lease& finder, std::span<const digest> page_digests) {
+task<std::expected<std::optional<std::vector<std::byte>>, block_store::block_store_io_error>>
+host_block_store::find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) {
     assert(finder.store == this);
-    return this->implementation->find_state(finder.id, page_digests);
+    return this->implementation->find_state(finder.id, page_digests, std::move(cancellation));
 }
 
-task<std::expected<void, std::vector<block_key>>> host_block_store::read_blocks(
+task<std::expected<void, block_store::block_store_io_error>> host_block_store::read_blocks(
     const lease& reader,
     std::span<const block_key> keys,
     std::span<const std::uintptr_t> destinations,
-    std::optional<c10::cuda::CUDAStream> stream
+    std::optional<c10::cuda::CUDAStream> stream,
+    std::stop_token cancellation
 ) {
     assert(reader.store == this);
-    return this->implementation->read_blocks(reader.id, keys, destinations, stream);
+    return this->implementation->read_blocks(reader.id, keys, destinations, stream, std::move(cancellation));
 }
 
-task<std::expected<void, std::vector<block_key>>> host_block_store::write_blocks(
+task<std::expected<void, block_store::block_store_io_error>> host_block_store::write_blocks(
     const lease& writer,
     std::span<const block_key> keys,
     std::span<const std::size_t> block_bytes,
     std::span<const std::uintptr_t> sources,
-    std::optional<c10::cuda::CUDAStream> stream
+    std::optional<c10::cuda::CUDAStream> stream,
+    std::stop_token cancellation
 ) {
     assert(writer.store == this);
-    return this->implementation->write_blocks(writer.id, keys, block_bytes, sources, stream);
+    return this->implementation->write_blocks(writer.id, keys, block_bytes, sources, stream, std::move(cancellation));
 }
 
-task<bool> host_block_store::write_state(
+task<std::expected<void, block_store::block_store_io_error>> host_block_store::write_state(
     const lease& writer,
-    const digest& head,
+    const digest& last_page_digest,
     std::vector<std::byte>&& record,
-    std::span<const block_key> block_keys
+    std::span<const block_key> block_keys,
+    std::stop_token cancellation
 ) {
     assert(writer.store == this);
-    return this->implementation->write_state(writer.id, head, std::move(record), block_keys);
+    return this->implementation
+        ->write_state(writer.id, last_page_digest, std::move(record), block_keys, std::move(cancellation));
 }
 
 void host_block_store::release_blocks(const lease& owner, std::span<const block_key> keys) noexcept {
