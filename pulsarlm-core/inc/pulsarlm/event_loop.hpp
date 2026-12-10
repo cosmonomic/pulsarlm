@@ -293,6 +293,80 @@ class timeout {
 };
 
 /*!
+ * @brief Completes after duration, or as soon as cancellation is requested.
+ *
+ * @pre The task runs on the thread of a running event loop.
+ */
+task<void> sleep_for(std::chrono::steady_clock::duration duration, std::stop_token cancellation);
+
+/*!
+ * @brief The limits of retry.
+ */
+struct retry_policy {
+    /*!
+     * @brief The largest number of attempts, at least 1.
+     */
+    std::size_t attempts;
+    /*!
+     * @brief The time after which the loop requests the cancellation of one attempt.
+     */
+    std::chrono::steady_clock::duration attempt_timeout;
+    /*!
+     * @brief The wait after the first attempt that asked for another attempt. The wait doubles after every further
+     * attempt.
+     */
+    std::chrono::steady_clock::duration first_delay;
+    /*!
+     * @brief The largest wait between two attempts.
+     */
+    std::chrono::steady_clock::duration max_delay;
+};
+
+/*!
+ * @brief The reason why no attempt of retry returned a result.
+ */
+enum class retry_error {
+    /*!
+     * @brief Every attempt that the policy allows asked for another attempt.
+     */
+    attempts_exhausted,
+    /*!
+     * @brief The cancellation of retry was requested.
+     */
+    cancelled,
+};
+
+template <typename attempt_task_type> struct attempt_result;
+
+template <typename result_type> struct attempt_result<task<std::optional<result_type>>> {
+    using type = result_type;
+};
+
+/*!
+ * @brief The type of the result that an attempt function of retry returns inside its std::optional.
+ */
+template <typename attempt_type>
+using attempt_result_type = typename attempt_result<std::invoke_result_t<attempt_type&, std::stop_token>>::type;
+
+/*!
+ * @brief Runs attempt until an attempt returns a result, until policy.attempts attempts have completed, or until
+ * cancellation is requested.
+ *
+ * Each attempt receives a cancellation that the loop requests after policy.attempt_timeout, or as soon as
+ * cancellation is requested. Between two attempts the function waits, first for policy.first_delay and then twice as
+ * long after every further attempt, up to policy.max_delay. The wait ends at once when cancellation is requested.
+ *
+ * @param attempt A function that takes a std::stop_token and returns a task of a std::optional. An attempt that
+ * returns nothing asks for another attempt.
+ * @pre policy.attempts is at least 1.
+ * @pre The task runs on the thread of a running event loop.
+ * @return The result of the attempt that returned one, or the reason why no attempt did.
+ */
+template <typename attempt_type>
+task<std::expected<attempt_result_type<attempt_type>, retry_error>>
+retry(const retry_policy& policy, std::stop_token cancellation, attempt_type attempt);
+
+/*!
  * @brief Completes once the work that was queued on stream before the task started has finished, whatever work is
  * queued after it.
  *
