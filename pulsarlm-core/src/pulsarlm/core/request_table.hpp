@@ -71,6 +71,12 @@ struct request_table {
      * last entry is slot_blocks. The shard never changes this tensor.
      */
     at::Tensor layout_offsets;  // int32 [layouts + 1]
+    /*!
+     * @brief For each layout, the number of entries of model_output::sequence_mass and of
+     * model_output::sequence_mass_norm that one block of the layout has: draft_slots times query_heads, and
+     * draft_slots, for a kv layout, and 0 for a layout of another kind. The shard never changes this tensor.
+     */
+    at::Tensor layout_mass_widths;  // int64 [layouts, 2]
 };
 
 /*!

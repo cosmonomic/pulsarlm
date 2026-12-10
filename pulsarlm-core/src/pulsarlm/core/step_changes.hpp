@@ -86,6 +86,9 @@ struct step_changes {
  * @brief Queues the changes of a step on the request table: the appended blocks of page layouts with their counts,
  * and the replaced blocks of recurrent state layouts.
  *
+ * The call reads nothing on the host, so a CUDA graph can capture it. After the call, the scratch row of table has
+ * no blocks.
+ *
  * @param changes The changes on the GPU of table.
  * @pre Every entry of changes names a slot of table or the scratch slot, and every appended block fits in the
  * capacity of its layout.
