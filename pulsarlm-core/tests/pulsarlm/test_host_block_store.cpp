@@ -593,4 +593,204 @@ TEST_CASE("a block that the front store still contains goes to the backing store
     rethrow(loop.run());
 }
 
+task<void> reader(host_block_store& store, block_store::lease_id_type lease_id, const std::vector<block_key>& keys) {
+    std::vector<std::span<const std::byte>> result = co_await store.read_blocks(lease_id, keys);
+    REQUIRE(contains_only(result[0], 0x11));
+    store.finish_read(lease_id, keys);
+}
+
+task<void>
+read_during_write_of_another_lease(host_block_store& front, memory_block_store& back, host_block_store& waiting_front) {
+    block_store::lease a = co_await front.open_lease({});
+    REQUIRE(write_finished_block(front, a.id, key(1, 0), 0x11));
+    const std::vector<block_key> a_keys{key(1, 0)};
+    REQUIRE(front.write_state(a.id, page_digest(1), record(1), a_keys));
+    co_await flush(front);
+
+    const std::vector<digest> b_digests{page_digest(1)};
+    block_store::lease b = co_await waiting_front.open_lease(b_digests);
+    REQUIRE((b.head_position == std::optional<std::size_t>(0)));
+    block_store::lease c = co_await waiting_front.open_lease({});
+
+    const std::vector<block_key> keys{key(1, 0)};
+    auto reading = event_loop::current()->spawn(reader(waiting_front, b.id, keys));
+    co_await yield();
+
+    std::vector<std::span<std::byte>> spans = write(waiting_front, c.id, keys);
+    REQUIRE(spans[0].size() == block_bytes());
+
+    co_await reading;
+
+    REQUIRE(waiting_front.host_statistics().backing_store_block_reads == 1);
+    REQUIRE(waiting_front.host_statistics().host_block_bytes == block_bytes());
+    REQUIRE(back.unfinished_reads() == 0);
+
+    fill(spans[0], 0x11);
+    waiting_front.finish_write(c.id, keys);
+
+    event_loop::current()->stop();
+}
+
+TEST_CASE(
+    "a read that waits for the backing store returns the block when another lease starts a write of the block "
+    "meanwhile"
+) {
+    memory_block_store back;
+    const std::vector<block_descriptor> layouts = descriptors();
+    host_block_store front(
+        layouts,
+        2 * core::testing::host_slab_bytes(),
+        std::make_unique<forwarding_block_store>(back)
+    );
+    host_block_store waiting_front(
+        layouts,
+        2 * core::testing::host_slab_bytes(),
+        std::make_unique<suspending_block_store>(back)
+    );
+    event_loop loop;
+    loop.spawn(read_during_write_of_another_lease(front, back, waiting_front));
+    rethrow(loop.run());
+}
+
+task<void> lease_closed_before_write_finishes(host_block_store& front, memory_block_store& back) {
+    block_store::lease a = co_await front.open_lease({});
+    block_store::lease b = co_await front.open_lease({});
+    const std::vector<block_key> keys{key(1, 0)};
+
+    std::vector<std::span<std::byte>> a_spans = write(front, a.id, keys);
+    REQUIRE(a_spans[0].size() == block_bytes());
+    fill(a_spans[0], 0x11);
+
+    std::vector<std::span<std::byte>> b_spans = write(front, b.id, keys);
+    REQUIRE(b_spans[0].empty());
+
+    front.close_lease(b.id);
+    front.finish_write(a.id, keys);
+    front.close_lease(a.id);
+    co_await flush(front);
+
+    REQUIRE(back.statistics().block_writes == 1);
+    REQUIRE(back.statistics().duplicate_block_writes == 0);
+    REQUIRE(back.statistics().stored_blocks == 0);
+
+    event_loop::current()->stop();
+}
+
+TEST_CASE("a lease that closes before the write of a block finishes writes nothing to the backing store") {
+    memory_block_store back;
+    const std::vector<block_descriptor> layouts = descriptors();
+    host_block_store front(
+        layouts,
+        2 * core::testing::host_slab_bytes(),
+        std::make_unique<forwarding_block_store>(back)
+    );
+    event_loop loop;
+    loop.spawn(lease_closed_before_write_finishes(front, back));
+    rethrow(loop.run());
+}
+
+task<void> released_block_written_again(host_block_store& front, memory_block_store& back) {
+    block_store::lease a = co_await front.open_lease({});
+    REQUIRE(write_finished_block(front, a.id, key(1, 0), 0x11));
+
+    const std::vector<block_key> keys{key(1, 0)};
+    front.release_blocks(a.id, keys);
+    co_await flush(front);
+    REQUIRE(back.statistics().stored_blocks == 0);
+
+    std::vector<std::span<std::byte>> spans = write(front, a.id, keys);
+    REQUIRE(spans[0].empty());
+    front.finish_write(a.id, keys);
+
+    REQUIRE(front.write_state(a.id, page_digest(1), record(1), keys));
+    co_await flush(front);
+
+    REQUIRE(back.statistics().stored_blocks == 1);
+    REQUIRE(back.statistics().stored_states == 1);
+    REQUIRE(back.statistics().block_writes == 2);
+
+    event_loop::current()->stop();
+}
+
+TEST_CASE("a block that a lease released and wrote again reaches the backing store again") {
+    memory_block_store back;
+    const std::vector<block_descriptor> layouts = descriptors();
+    host_block_store front(
+        layouts,
+        2 * core::testing::host_slab_bytes(),
+        std::make_unique<forwarding_block_store>(back)
+    );
+    event_loop loop;
+    loop.spawn(released_block_written_again(front, back));
+    rethrow(loop.run());
+}
+
+task<void> finish_read_ends_backing_store_reads(host_block_store& front, memory_block_store& back) {
+    block_store::lease a = co_await front.open_lease({});
+    for (std::uint8_t i = 1; i <= 4; i++) {
+        REQUIRE(write_finished_block(front, a.id, key(i, 0), i));
+        co_await flush(front);
+    }
+
+    const std::vector<block_key> keys{key(1, 0), key(2, 0), key(3, 0), key(4, 0)};
+    std::vector<std::span<const std::byte>> result = co_await front.read_blocks(a.id, keys);
+    for (std::uint8_t i = 1; i <= 4; i++) {
+        REQUIRE(contains_only(result[i - 1], i));
+    }
+    REQUIRE(back.unfinished_reads() == 2);
+
+    front.finish_read(a.id, keys);
+    REQUIRE(back.unfinished_reads() == 0);
+
+    event_loop::current()->stop();
+}
+
+TEST_CASE("finish_read ends the reads of memory of the backing store") {
+    memory_block_store back;
+    const std::vector<block_descriptor> layouts = descriptors();
+    host_block_store front(layouts, core::testing::host_slab_bytes(), std::make_unique<forwarding_block_store>(back));
+    event_loop loop;
+    loop.spawn(finish_read_ends_backing_store_reads(front, back));
+    rethrow(loop.run());
+}
+
+task<void> repeated_key_written_once(host_block_store& front, memory_block_store& back) {
+    block_store::lease a = co_await front.open_lease({});
+    const std::vector<block_key> keys{key(1, 0), key(1, 0)};
+    std::vector<std::span<std::byte>> spans = write(front, a.id, keys);
+    REQUIRE(spans[0].size() == block_bytes());
+    REQUIRE(spans[1].empty());
+
+    REQUIRE(front.statistics().block_writes == 1);
+    REQUIRE(front.statistics().duplicate_block_writes == 1);
+
+    fill(spans[0], 0x11);
+    front.finish_write(a.id, keys);
+    co_await flush(front);
+
+    REQUIRE(back.statistics().stored_blocks == 1);
+    REQUIRE(back.statistics().block_writes == 1);
+    REQUIRE(back.statistics().duplicate_block_writes == 0);
+
+    const std::vector<block_key> read_keys{key(1, 0)};
+    std::vector<std::span<const std::byte>> read = co_await front.read_blocks(a.id, read_keys);
+    REQUIRE(contains_only(read[0], 0x11));
+    front.finish_read(a.id, read_keys);
+
+    event_loop::current()->stop();
+}
+
+TEST_CASE("a key that appears twice in one write_blocks call is written once") {
+    memory_block_store back;
+    const std::vector<block_descriptor> layouts = descriptors();
+    host_block_store front(
+        layouts,
+        2 * core::testing::host_slab_bytes(),
+        std::make_unique<forwarding_block_store>(back)
+    );
+    event_loop loop;
+    loop.spawn(repeated_key_written_once(front, back));
+    rethrow(loop.run());
+}
+
 }  // namespace pulsarlm::testing

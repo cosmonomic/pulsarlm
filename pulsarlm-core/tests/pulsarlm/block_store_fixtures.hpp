@@ -117,6 +117,61 @@ class forwarding_block_store final : public block_store {
     }
 };
 
+class suspending_block_store final : public block_store {
+    block_store& target;
+
+  public:
+    explicit suspending_block_store(block_store& target)
+    : target(target) {}
+
+    task<lease> open_lease(std::span<const digest> page_digests) override {
+        return this->target.open_lease(page_digests);
+    }
+
+    task<std::vector<std::span<const std::byte>>>
+    read_blocks(lease_id_type lease_id, std::span<const block_key> keys) override {
+        co_await yield();
+        co_return co_await this->target.read_blocks(lease_id, keys);
+    }
+
+    void finish_read(lease_id_type lease_id, std::span<const block_key> keys) noexcept override {
+        this->target.finish_read(lease_id, keys);
+    }
+
+    std::vector<std::span<std::byte>> write_blocks(
+        lease_id_type lease_id,
+        std::span<const block_key> keys,
+        std::span<const std::size_t> block_bytes
+    ) override {
+        return this->target.write_blocks(lease_id, keys, block_bytes);
+    }
+
+    void finish_write(lease_id_type lease_id, std::span<const block_key> keys) noexcept override {
+        this->target.finish_write(lease_id, keys);
+    }
+
+    bool write_state(
+        lease_id_type lease_id,
+        const digest& head,
+        std::vector<std::byte>&& record,
+        std::span<const block_key> block_keys
+    ) override {
+        return this->target.write_state(lease_id, head, std::move(record), block_keys);
+    }
+
+    void release_blocks(lease_id_type lease_id, std::span<const block_key> keys) noexcept override {
+        this->target.release_blocks(lease_id, keys);
+    }
+
+    void close_lease(lease_id_type lease_id) noexcept override {
+        this->target.close_lease(lease_id);
+    }
+
+    statistics_type statistics() const override {
+        return this->target.statistics();
+    }
+};
+
 class memory_block_store final : public block_store {
     using key_set_type = std::unordered_set<block_key, block_key_hash>;
     using state_type = std::pair<std::vector<std::byte>, std::vector<block_key>>;
@@ -133,6 +188,7 @@ class memory_block_store final : public block_store {
     std::unordered_map<block_key, stored_block, block_key_hash> blocks;
     std::unordered_map<digest, state_type, digest_hash> states;
     statistics_type counters;
+    std::size_t unfinished_read_count;
 
     void remove_reference(const block_key& k) {
         stored_block& block = this->blocks.at(k);
@@ -162,7 +218,8 @@ class memory_block_store final : public block_store {
           .stored_block_bytes = 0,
           .stored_states = 0,
           .open_leases = 0,
-      } {}
+      },
+      unfinished_read_count(0) {}
 
     task<lease> open_lease(std::span<const digest> page_digests) override {
         const lease_id_type id = this->next_lease_id;
@@ -192,6 +249,7 @@ class memory_block_store final : public block_store {
             const auto found = this->blocks.find(k);
             if (found != this->blocks.end() && found->second.finished) {
                 this->counters.block_hits++;
+                this->unfinished_read_count++;
                 spans.emplace_back(found->second.memory);
             } else {
                 this->counters.block_misses++;
@@ -201,7 +259,13 @@ class memory_block_store final : public block_store {
         co_return spans;
     }
 
-    void finish_read(lease_id_type, std::span<const block_key>) noexcept override {}
+    void finish_read(lease_id_type, std::span<const block_key> keys) noexcept override {
+        for (const block_key& k : keys) {
+            if (this->blocks.contains(k)) {
+                this->unfinished_read_count--;
+            }
+        }
+    }
 
     std::vector<std::span<std::byte>> write_blocks(
         lease_id_type lease_id,
@@ -305,6 +369,10 @@ class memory_block_store final : public block_store {
         result.stored_states = this->states.size();
         result.open_leases = this->leases.size();
         return result;
+    }
+
+    std::size_t unfinished_reads() const {
+        return this->unfinished_read_count;
     }
 };
 
