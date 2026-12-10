@@ -1,7 +1,7 @@
 #pragma once
 
 #include "pulsarlm/communicator.hpp"
-#include "pulsarlm/core/sampling.hpp"
+#include "pulsarlm/core/sampler.hpp"
 #include "pulsarlm/models/model_fixtures.hpp"
 
 #include <ATen/ATen.h>

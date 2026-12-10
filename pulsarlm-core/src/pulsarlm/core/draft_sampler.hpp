@@ -2,7 +2,6 @@
 
 #include "pulsarlm/communicator.hpp"
 #include "pulsarlm/core/sampler.hpp"
-#include "pulsarlm/core/sampling.hpp"
 #include "pulsarlm/model.hpp"
 
 #include <ATen/core/Tensor.h>

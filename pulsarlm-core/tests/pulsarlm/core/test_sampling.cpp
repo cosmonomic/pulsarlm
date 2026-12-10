@@ -1,4 +1,4 @@
-#include "pulsarlm/core/sampling.hpp"
+#include "pulsarlm/core/sampler.hpp"
 
 #include <ATen/ATen.h>
 

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "pulsarlm/communicator.hpp"
-#include "pulsarlm/core/sampling.hpp"
+#include "pulsarlm/core/sampler.hpp"
 
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAStream.h>
