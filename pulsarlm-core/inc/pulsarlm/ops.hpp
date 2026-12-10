@@ -19,4 +19,3 @@
 #include "pulsarlm/ops/cuda/small_batch_linear.hpp"
 #include "pulsarlm/ops/cuda/uniform_draws.hpp"
 #include "pulsarlm/ops/rope.hpp"
-#include "pulsarlm/ops/rope_parameters.hpp"

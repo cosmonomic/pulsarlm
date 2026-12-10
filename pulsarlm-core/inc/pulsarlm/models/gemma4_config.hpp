@@ -4,7 +4,7 @@
 #include <optional>
 #include <vector>
 
-#include "pulsarlm/ops/rope_parameters.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 namespace pulsarlm::models {
 

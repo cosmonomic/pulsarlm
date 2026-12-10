@@ -8,7 +8,7 @@
 #include "pulsarlm/models/qwen3_5_config.hpp"
 #include "pulsarlm/models/qwen3_5_moe_config.hpp"
 #include "pulsarlm/models/qwen3_5_moe_mlp.hpp"
-#include "pulsarlm/ops/rope_parameters.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/core/Tensor.h>
 #include <c10/core/Device.h>

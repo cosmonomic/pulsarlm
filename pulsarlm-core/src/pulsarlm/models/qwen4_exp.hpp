@@ -16,7 +16,7 @@
 #include "pulsarlm/models/row_parallel_linear.hpp"
 #include "pulsarlm/models/vocab_parallel_embedding.hpp"
 #include "pulsarlm/ops/activation.hpp"
-#include "pulsarlm/ops/rope_parameters.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAStream.h>

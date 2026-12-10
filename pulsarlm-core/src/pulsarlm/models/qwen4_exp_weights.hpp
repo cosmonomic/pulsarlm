@@ -5,7 +5,7 @@
 #include "pulsarlm/models/hyper_connection_mixer.hpp"
 #include "pulsarlm/models/linear.hpp"
 #include "pulsarlm/models/qwen4_exp_config.hpp"
-#include "pulsarlm/ops/rope_parameters.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/core/Tensor.h>
 #include <c10/core/Device.h>

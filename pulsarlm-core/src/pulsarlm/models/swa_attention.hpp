@@ -2,7 +2,7 @@
 
 #include "pulsarlm/model.hpp"
 #include "pulsarlm/models/sliding_window_layout.hpp"
-#include "pulsarlm/ops/rope_parameters.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/core/Tensor.h>
 

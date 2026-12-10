@@ -2,7 +2,7 @@
 
 #include "pulsarlm/model.hpp"
 #include "pulsarlm/models/kv_layout_group.hpp"
-#include "pulsarlm/ops/rope_parameters.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/core/Tensor.h>
 
