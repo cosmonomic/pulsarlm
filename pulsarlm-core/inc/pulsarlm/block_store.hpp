@@ -91,6 +91,12 @@ class block_store {
          * Empty when the failure concerns no block.
          */
         std::vector<block_key> keys;
+
+        /*!
+         * @return Whether another attempt of the call can succeed, which is the case for the causes no_memory and
+         * cancelled.
+         */
+        bool is_retryable() const noexcept;
     };
 
     /*!
@@ -258,6 +264,10 @@ class block_store {
      */
     virtual void close_lease(lease::id_type lease_id) noexcept = 0;
 };
+
+inline bool block_store::block_store_io_error::is_retryable() const noexcept {
+    return this->cause == cause_type::no_memory || this->cause == cause_type::cancelled;
+}
 
 inline block_store::lease::lease(block_store& store, id_type id) noexcept
 : store(&store),

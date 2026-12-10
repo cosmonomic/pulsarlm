@@ -1049,4 +1049,15 @@ TEST_CASE("a call whose cancellation was requested before the call copies nothin
     rethrow(loop.run());
 }
 
+TEST_CASE("a block_store_io_error is retryable for the causes no_memory and cancelled") {
+    const block_store::block_store_io_error no_memory{.cause = cause_type::no_memory, .keys = {}};
+    const block_store::block_store_io_error cancelled{.cause = cause_type::cancelled, .keys = {}};
+    const block_store::block_store_io_error driver_error{.cause = cause_type::driver_error, .keys = {}};
+    const block_store::block_store_io_error store_error{.cause = cause_type::store_error, .keys = {}};
+    REQUIRE(no_memory.is_retryable());
+    REQUIRE(cancelled.is_retryable());
+    REQUIRE(!driver_error.is_retryable());
+    REQUIRE(!store_error.is_retryable());
+}
+
 }  // namespace pulsarlm::testing

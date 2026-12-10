@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <coroutine>
 #include <cstddef>
@@ -325,17 +326,6 @@ struct retry_policy {
 };
 
 /*!
- * @brief The error of one attempt of retry.
- */
-template <typename error_type> struct attempt_error {
-    error_type error;
-    /*!
-     * @brief Whether retry runs another attempt, when the policy allows one.
-     */
-    bool retryable;
-};
-
-/*!
  * @brief The failure of retry.
  */
 template <typename error_type> struct retry_error {
@@ -363,8 +353,7 @@ template <typename error_type> struct retry_error {
 
 template <typename attempt_task_type> struct attempt_types;
 
-template <typename value_type, typename error_type>
-struct attempt_types<task<std::expected<value_type, attempt_error<error_type>>>> {
+template <typename value_type, typename error_type> struct attempt_types<task<std::expected<value_type, error_type>>> {
     using value = value_type;
     using error = error_type;
 };
@@ -376,7 +365,7 @@ template <typename attempt_type>
 using attempt_value_type = typename attempt_types<std::invoke_result_t<attempt_type&, std::stop_token>>::value;
 
 /*!
- * @brief The type of the error that an attempt function of retry returns in its attempt_error.
+ * @brief The type of the error that an attempt function of retry returns in its std::expected.
  */
 template <typename attempt_type>
 using attempt_error_type = typename attempt_types<std::invoke_result_t<attempt_type&, std::stop_token>>::error;
@@ -386,24 +375,38 @@ using attempt_error_type = typename attempt_types<std::invoke_result_t<attempt_t
  * until policy.attempts attempts have completed, or until cancellation is requested.
  *
  * Each attempt receives a cancellation that the loop requests after policy.attempt_timeout, or as soon as
- * cancellation is requested. Between two attempts the function waits, first for policy.first_delay and then twice as
- * long after every further attempt, up to policy.max_delay. The wait ends at once when cancellation is requested.
+ * cancellation is requested. An attempt cannot tell the two apart, and it can return its cancellation as a retryable
+ * error, because the function itself returns cancelled when cancellation is requested. Between two attempts the
+ * function waits, first for policy.first_delay and then twice as long after every further attempt, up to
+ * policy.max_delay. The wait ends at once when cancellation is requested.
  *
- * @param attempt A function that takes a std::stop_token and returns a task of a std::expected whose error is an
- * attempt_error. An attempt that returns a retryable error asks for another attempt.
+ * @param attempt A function that takes a std::stop_token and returns a task of a std::expected. An attempt that
+ * returns a retryable error asks for another attempt. An error whose type has a const member function is_retryable()
+ * with a result that converts to bool is retryable when that function returns true. An error of every other type is
+ * always retryable.
  * @pre policy.attempts is at least 1.
- * @pre policy stays valid until the task completes.
  * @pre The task runs on the thread of a running event loop.
+ * @pre Everything that attempt refers to stays valid until the task completes.
  * @return The value of the first attempt that returned one. Otherwise the reason why no attempt did, with the errors
- * of the attempts.
+ * of the attempts. An error that is not retryable is the reason also when cancellation is requested.
  */
 template <typename attempt_type>
 task<std::expected<attempt_value_type<attempt_type>, retry_error<attempt_error_type<attempt_type>>>>
-retry(const retry_policy& policy, std::stop_token cancellation, attempt_type attempt);
+retry(retry_policy policy, std::stop_token cancellation, attempt_type attempt);
+
+template <typename error_type> bool is_retryable(const error_type& error) {
+    if constexpr (requires {
+                      { error.is_retryable() } -> std::convertible_to<bool>;
+                  }) {
+        return error.is_retryable();
+    } else {
+        return true;
+    }
+}
 
 template <typename attempt_type>
 task<std::expected<attempt_value_type<attempt_type>, retry_error<attempt_error_type<attempt_type>>>>
-retry(const retry_policy& policy, std::stop_token cancellation, attempt_type attempt) {
+retry(retry_policy policy, std::stop_token cancellation, attempt_type attempt) {
     using value_type = attempt_value_type<attempt_type>;
     using error_type = attempt_error_type<attempt_type>;
     using failure_type = retry_error<error_type>;
@@ -416,7 +419,7 @@ retry(const retry_policy& policy, std::stop_token cancellation, attempt_type att
         if (cancellation.stop_requested()) {
             co_return std::unexpected(failure_type{cause_type::cancelled, std::move(errors)});
         }
-        std::optional<std::expected<value_type, attempt_error<error_type>>> outcome;
+        std::optional<std::expected<value_type, error_type>> outcome;
         {
             timeout limit(policy.attempt_timeout, cancellation);
             outcome.emplace(co_await attempt(limit.token()));
@@ -428,8 +431,8 @@ retry(const retry_policy& policy, std::stop_token cancellation, attempt_type att
                 co_return result_type(std::in_place, std::move(**outcome));
             }
         }
-        const bool retryable = outcome->error().retryable;
-        errors.push_back(std::move(outcome->error().error));
+        const bool retryable = is_retryable(outcome->error());
+        errors.push_back(std::move(outcome->error()));
         if (!retryable) {
             co_return std::unexpected(failure_type{cause_type::not_retryable, std::move(errors)});
         }
