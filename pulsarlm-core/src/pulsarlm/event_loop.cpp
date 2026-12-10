@@ -6,11 +6,10 @@
 #include <chrono>
 #include <coroutine>
 #include <exception>
+#include <expected>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <stop_token>
-#include <string>
 #include <utility>
 
 namespace pulsarlm {
@@ -24,12 +23,6 @@ using cuda_resolver = external_task<cudaError_t>::resolver;
 event_loop& running_loop() noexcept {
     assert(running != nullptr);
     return *running;
-}
-
-void check_cuda(cudaError_t status) {
-    if (status != cudaSuccess) {
-        throw std::runtime_error(std::string("synchronize: ") + cudaGetErrorString(status));
-    }
 }
 
 void CUDART_CB resolve_synchronized(cudaStream_t, cudaError_t status, void* resolver) {
@@ -337,16 +330,19 @@ std::stop_token timeout::token() const noexcept {
     return this->source.get_token();
 }
 
-task<void> synchronize(cudaStream_t stream) {
-    check_cuda(co_await await_stream(stream));
-}
-
-external_task<cudaError_t> await_stream(cudaStream_t stream) {
+task<std::expected<void, cudaError_t>> synchronize(cudaStream_t stream) {
     auto [done, resolver] = external_task<cudaError_t>::make();
     auto owned = std::make_unique<cuda_resolver>(std::move(resolver));
-    check_cuda(cudaStreamAddCallback(stream, resolve_synchronized, owned.get(), 0));
+    const cudaError_t registration_status = cudaStreamAddCallback(stream, resolve_synchronized, owned.get(), 0);
+    if (registration_status != cudaSuccess) {
+        co_return std::unexpected(registration_status);
+    }
     owned.release();
-    return std::move(done);
+    const cudaError_t status = co_await std::move(done);
+    if (status != cudaSuccess) {
+        co_return std::unexpected(status);
+    }
+    co_return {};
 }
 
 }  // namespace pulsarlm

@@ -13,6 +13,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <exception>
+#include <expected>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -291,13 +292,17 @@ class timeout {
     std::stop_token token() const noexcept;
 };
 
-// Completes once the work queued on stream so far has finished. Uses cudaStreamAddCallback, which unlike
-// cudaLaunchHostFunc also runs after a CUDA error; an error panics.
-task<void> synchronize(cudaStream_t stream);
-
-// Completes once the work queued on stream before the call has finished, whatever is queued after it, with the
-// stream's status. Uses cudaStreamAddCallback, as synchronize does.
-external_task<cudaError_t> await_stream(cudaStream_t stream);
+/*!
+ * @brief Completes once the work that was queued on stream before the task started has finished, whatever work is
+ * queued after it.
+ *
+ * The function waits with cudaStreamAddCallback, which unlike cudaLaunchHostFunc also runs after a CUDA error. The
+ * function does not throw.
+ *
+ * @return Nothing when the work finished without an error. Otherwise the CUDA error of the stream, or the CUDA error
+ * of the call that registers the wait.
+ */
+task<std::expected<void, cudaError_t>> synchronize(cudaStream_t stream);
 
 // Runs root_task as a root task of target and completes with its result once it does. Safe to call from any thread. A
 // panic in root_task panics target, and the returned task then never completes.

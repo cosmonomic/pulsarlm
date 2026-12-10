@@ -707,8 +707,8 @@ task<bool> host_block_store::implementation_type::wait_for_copies(const std::opt
     if (!stream.has_value()) {
         co_return true;
     }
-    const cudaError_t status = co_await await_stream(stream->stream());
-    co_return status == cudaSuccess;
+    const std::expected<void, cudaError_t> synchronized = co_await synchronize(stream->stream());
+    co_return synchronized.has_value();
 }
 
 void host_block_store::implementation_type::enqueue(operation_type&& operation) {

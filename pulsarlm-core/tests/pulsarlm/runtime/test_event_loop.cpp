@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -151,9 +152,9 @@ task<void> await_on_worker(event_loop* worker, std::thread::id* valued_on, std::
 }
 
 task<void> synchronize_twice(cudaStream_t stream, bool* synchronized) {
-    co_await pulsarlm::synchronize(stream);
-    co_await pulsarlm::synchronize(stream);
-    *synchronized = true;
+    const std::expected<void, cudaError_t> first = co_await pulsarlm::synchronize(stream);
+    const std::expected<void, cudaError_t> second = co_await pulsarlm::synchronize(stream);
+    *synchronized = first.has_value() && second.has_value();
     stop_current();
 }
 
