@@ -34,10 +34,9 @@ struct step_output {
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
- * For every recurrent state layout, the call also orders the blocks of each request of the step for the next step:
- * the block of the state after the last kept input token becomes the block of the last draft slot, and when a kept
- * input token ends a page, the block that received the state at the end of that page becomes the block of the head
- * page.
+ * For every recurrent state layout, the call also turns the draft slots of each request of the step, so that the
+ * block of the state after the last kept input token is the block of the last draft slot. The call changes no other
+ * block of a recurrent state layout.
  *
  * A request whose input tokens are tokens of the table keeps its accepted draft tokens, and its next token is the
  * token that the verification draws. A prefill chunk keeps all of its input tokens. Its next token is the token that
@@ -51,12 +50,9 @@ struct step_output {
  * tokens.
  * @param num_drafts The number of draft tokens that the step samples for each request that generates.
  * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
- * @param page_size The number of tokens of a page.
  * @pre The step has at least one request, and every request of the step has at least one input token and at least
  * one remaining token.
  * @pre num_drafts is at most the draft slots of table minus 1, and 0 when drafter is null.
- * @pre page_size is at least the draft slots of table, so that a request whose input tokens are tokens of the table
- * ends at most one page in a step.
  */
 step_output queue_step(
     request_table& table,
@@ -68,7 +64,6 @@ step_output queue_step(
     const at::Tensor& stop_tokens,
     std::int64_t num_drafts,
     bool filters,
-    std::int64_t page_size,
     c10::cuda::CUDAStream stream
 );
 

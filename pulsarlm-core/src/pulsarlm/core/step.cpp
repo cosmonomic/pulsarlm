@@ -50,25 +50,11 @@ at::Tensor make_draft_counts(const step_changes& changes) {
     return at::where(changes.reads_table_tokens & (counts >= 1), counts - 1, at::zeros_like(counts));
 }
 
-at::Tensor make_kept_page_ends(
-    const at::Tensor& history_positions,
-    const at::Tensor& input_token_counts,
-    const at::Tensor& advanced_counts,
-    std::int64_t page_size
-) {
-    const at::Tensor counts = input_token_counts.to(at::kLong);
-    const at::Tensor last_page_ends = (history_positions + counts).div(page_size, "floor") * page_size - 1;
-    return (counts > 0) & (last_page_ends >= history_positions) &
-        (last_page_ends < history_positions + advanced_counts.to(at::kLong));
-}
-
-void order_recurrent_blocks(
+void turn_draft_slots(
     request_table& table,
     const at::Tensor& slots,
-    const at::Tensor& history_positions,
     const at::Tensor& input_token_counts,
-    const at::Tensor& advanced_counts,
-    std::int64_t page_size
+    const at::Tensor& advanced_counts
 ) {
     if (table.recurrent_layout_offsets.size(0) == 0) {
         return;
@@ -81,17 +67,9 @@ void order_recurrent_blocks(
         counts - advanced_counts.to(at::kLong),
         at::zeros_like(counts)
     );
-    const at::Tensor
-        kept_page_ends = make_kept_page_ends(history_positions, input_token_counts, advanced_counts, page_size);
 
-    const at::Tensor columns = at::arange(draft_slots + 2, counts.options());
-    const at::Tensor rotated_columns = at::remainder(columns.unsqueeze(0) - shifts.unsqueeze(1), draft_slots);
-    const at::Tensor head_columns = draft_slots + kept_page_ends.to(at::kLong).unsqueeze(1);
-    const at::Tensor source_columns = at::where(
-        columns < draft_slots,
-        rotated_columns,
-        at::where(columns == draft_slots, head_columns, columns)
-    );
+    const at::Tensor columns = at::arange(draft_slots, counts.options());
+    const at::Tensor source_columns = at::remainder(columns.unsqueeze(0) - shifts.unsqueeze(1), draft_slots);
 
     const at::Tensor row_starts = (slots.to(at::kLong) * slot_blocks).view({-1, 1, 1});
     const at::Tensor layout_starts = row_starts + table.recurrent_layout_offsets.view({1, -1, 1});
@@ -139,7 +117,6 @@ step_output queue_step(
     const at::Tensor& stop_tokens,
     std::int64_t num_drafts,
     bool filters,
-    std::int64_t page_size,
     c10::cuda::CUDAStream stream
 ) {
     c10::cuda::CUDAStreamGuard guard(stream);
@@ -151,7 +128,6 @@ step_output queue_step(
     const at::Tensor& generates = changes.generates;
     assert(num_drafts >= 0 && num_drafts <= draft_slots - 1);
     assert(num_drafts == 0 || drafter != nullptr);
-    assert(page_size >= draft_slots);
 
     apply_step_changes(table, changes, stream);
     const batch b = make_batch(table, changes, stream);
@@ -190,7 +166,7 @@ step_output queue_step(
     );
     generated_tokens.scatter_(1, accepted_counts.to(at::kLong).unsqueeze(1), next_tokens.unsqueeze(1));
 
-    order_recurrent_blocks(table, slots, b.request_history_positions, input_token_counts, advanced_counts, page_size);
+    turn_draft_slots(table, slots, input_token_counts, advanced_counts);
 
     if (num_drafts > 0) {
         const draft_output drafts = (*drafter)(
