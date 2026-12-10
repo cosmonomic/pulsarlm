@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <condition_variable>
 #include <coroutine>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -240,6 +242,26 @@ class event_loop {
 
 // Resumes the calling coroutine after the coroutines scheduled before the call. Await it on the loop thread.
 task<void> yield();
+
+/*!
+ * @brief A cancellation that the event loop requests after a duration, or as soon as another cancellation is
+ * requested.
+ *
+ * @pre The constructor and the destructor run on the thread of a running event loop.
+ */
+class timeout {
+  public:
+    /*!
+     * @param duration The time from now after which the loop requests the cancellation.
+     * @param cancellation A cancellation that also requests this cancellation.
+     */
+    timeout(std::chrono::steady_clock::duration duration, std::stop_token cancellation);
+    timeout(const timeout&) = delete;
+    timeout& operator=(const timeout&) = delete;
+    ~timeout();
+
+    std::stop_token token() const noexcept;
+};
 
 // Completes once the work queued on stream so far has finished. Uses cudaStreamAddCallback, which unlike
 // cudaLaunchHostFunc also runs after a CUDA error; an error panics.
