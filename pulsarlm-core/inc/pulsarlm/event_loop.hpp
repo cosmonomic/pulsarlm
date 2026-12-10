@@ -13,6 +13,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -25,6 +26,7 @@
 namespace pulsarlm {
 
 class event_loop;
+class timeout;
 class shared_task_state;
 template <typename value_type> class shared_task;
 
@@ -205,6 +207,9 @@ class event_loop {
     std::exception_ptr exception;
     // A root task's final suspend returns to run, so one resume completes at most one root task.
     std::coroutine_handle<> completed_root_task;
+    using timeout_map = std::multimap<std::chrono::steady_clock::time_point, timeout*>;
+    // Ordered by deadline. Written and read on the loop thread only.
+    timeout_map timeouts;
 
     void panic(std::exception_ptr thrown) noexcept;
     void destroy_completed_root_task() noexcept;
@@ -213,6 +218,8 @@ class event_loop {
     void schedule(ready_node& node) noexcept;
     // Safe to call from any thread.
     void schedule_root_task(shared_task<void> root_task);
+    // Requests the cancellation of every timeout whose deadline has passed, without holding mutex.
+    void request_expired_timeouts();
 
     template <typename> friend class task;
     template <typename> friend class shared_task;
@@ -220,6 +227,7 @@ class event_loop {
     friend class event;
     friend class semaphore;
     friend class shared_task_state;
+    friend class timeout;
     friend task<void> yield();
 
   public:
@@ -250,6 +258,26 @@ task<void> yield();
  * @pre The constructor and the destructor run on the thread of a running event loop.
  */
 class timeout {
+    class stop_requester {
+        std::stop_source source;
+
+      public:
+        explicit stop_requester(std::stop_source source) noexcept
+        : source(std::move(source)) {}
+
+        void operator()() noexcept {
+            this->source.request_stop();
+        }
+    };
+
+    event_loop& loop;
+    std::stop_source source;
+    std::stop_callback<stop_requester> cancellation_callback;
+    // Empty once the loop has removed the registration at the deadline.
+    std::optional<event_loop::timeout_map::iterator> registration;
+
+    friend class event_loop;
+
   public:
     /*!
      * @param duration The time from now after which the loop requests the cancellation.

@@ -3,11 +3,13 @@
 #include <cuda_runtime_api.h>
 
 #include <cassert>
+#include <chrono>
 #include <coroutine>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <utility>
 
@@ -18,6 +20,11 @@ namespace {
 thread_local event_loop* running = nullptr;
 
 using cuda_resolver = external_task<cudaError_t>::resolver;
+
+event_loop& running_loop() noexcept {
+    assert(running != nullptr);
+    return *running;
+}
 
 void check_cuda(cudaError_t status) {
     if (status != cudaSuccess) {
@@ -241,14 +248,35 @@ void event_loop::schedule_root_task(shared_task<void> root_task) {
     wake_condition.notify_one();
 }
 
+// The source is copied before the request, because a stop callback can destroy the timeout or register another one.
+void event_loop::request_expired_timeouts() {
+    if (this->timeouts.empty()) {
+        return;
+    }
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    while (!this->timeouts.empty() && this->timeouts.begin()->first <= now) {
+        timeout& expired = *this->timeouts.begin()->second;
+        std::stop_source source = expired.source;
+        expired.registration.reset();
+        this->timeouts.erase(this->timeouts.begin());
+        source.request_stop();
+    }
+}
+
 std::exception_ptr event_loop::run() {
     assert(running == nullptr);
     running = this;
     while (exception == nullptr) {
+        this->request_expired_timeouts();
         ready_node* resuming;
         {
             std::unique_lock lock(mutex);
-            wake_condition.wait(lock, [this] { return stopping || ready_front != nullptr; });
+            auto ready = [this] { return stopping || ready_front != nullptr; };
+            if (this->timeouts.empty()) {
+                wake_condition.wait(lock, ready);
+            } else {
+                wake_condition.wait_until(lock, this->timeouts.begin()->first, ready);
+            }
             if (stopping) {
                 break;
             }
@@ -291,6 +319,22 @@ task<void> yield() {
         void await_resume() const noexcept {}
     };
     co_await awaiter{};
+}
+
+timeout::timeout(std::chrono::steady_clock::duration duration, std::stop_token cancellation)
+: loop(running_loop()),
+  source(),
+  cancellation_callback(std::move(cancellation), stop_requester(this->source)),
+  registration(this->loop.timeouts.emplace(std::chrono::steady_clock::now() + duration, this)) {}
+
+timeout::~timeout() {
+    if (this->registration) {
+        this->loop.timeouts.erase(*this->registration);
+    }
+}
+
+std::stop_token timeout::token() const noexcept {
+    return this->source.get_token();
 }
 
 task<void> synchronize(cudaStream_t stream) {
