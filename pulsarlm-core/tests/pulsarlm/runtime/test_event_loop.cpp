@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -25,6 +26,7 @@ using pulsarlm::semaphore;
 using pulsarlm::semaphore_guard;
 using pulsarlm::shared_task;
 using pulsarlm::task;
+using pulsarlm::timeout;
 
 constexpr std::size_t root_count = 1000;
 constexpr std::size_t chain_depth = 1000;
@@ -311,6 +313,66 @@ task<void> release_then_acquire(semaphore* target, bool* acquired) {
     target->release();
     co_await *target;
     *acquired = true;
+    stop_current();
+}
+
+task<void> wait_for_timeout(bool* requested_at_construction, std::chrono::steady_clock::duration* elapsed) {
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    timeout limit(std::chrono::milliseconds(20), std::stop_token{});
+    *requested_at_construction = limit.token().stop_requested();
+    while (!limit.token().stop_requested()) {
+        co_await pulsarlm::yield();
+    }
+    *elapsed = std::chrono::steady_clock::now() - start;
+    stop_current();
+}
+
+task<void> wait_idle_for_timeout(bool* completed, std::chrono::steady_clock::duration* elapsed) {
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    timeout limit(std::chrono::milliseconds(20), std::stop_token{});
+    auto [done, resolver] = external_task<void>::make();
+    std::stop_callback wake(limit.token(), [resolver] { resolver.resolve(); });
+    co_await std::move(done);
+    *completed = true;
+    *elapsed = std::chrono::steady_clock::now() - start;
+    stop_current();
+}
+
+task<void> request_other_cancellation(bool* requested_before, bool* requested_after) {
+    std::stop_source other;
+    timeout limit(std::chrono::hours(1), other.get_token());
+    *requested_before = limit.token().stop_requested();
+    other.request_stop();
+    *requested_after = limit.token().stop_requested();
+    stop_current();
+    co_return;
+}
+
+task<void> keep_token_of_destroyed_timeout(bool* kept_requested) {
+    std::stop_token kept;
+    {
+        timeout limit(std::chrono::milliseconds(10), std::stop_token{});
+        kept = limit.token();
+    }
+    timeout later(std::chrono::milliseconds(40), std::stop_token{});
+    while (!later.token().stop_requested()) {
+        co_await pulsarlm::yield();
+    }
+    *kept_requested = kept.stop_requested();
+    stop_current();
+}
+
+task<void> wait_for_two_timeouts(bool* late_requested_at_early, bool* completed) {
+    timeout late(std::chrono::milliseconds(60), std::stop_token{});
+    timeout early(std::chrono::milliseconds(20), std::stop_token{});
+    while (!early.token().stop_requested()) {
+        co_await pulsarlm::yield();
+    }
+    *late_requested_at_early = late.token().stop_requested();
+    while (!late.token().stop_requested()) {
+        co_await pulsarlm::yield();
+    }
+    *completed = true;
     stop_current();
 }
 
@@ -660,4 +722,56 @@ TEST_CASE("a semaphore_guard destroyed after its loop, while an awaiter still wa
     loop.spawn(release_then_acquire(&target, &acquired));
     CHECK(loop.run() == nullptr);
     CHECK(acquired);
+}
+
+TEST_CASE("a timeout requests its cancellation after its duration") {
+    event_loop loop;
+    bool requested_at_construction = true;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(wait_for_timeout(&requested_at_construction, &elapsed));
+    CHECK(loop.run() == nullptr);
+    CHECK(!requested_at_construction);
+    CHECK(elapsed >= std::chrono::milliseconds(20));
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("a timeout wakes a loop that has no ready coroutine") {
+    event_loop loop;
+    bool completed = false;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(wait_idle_for_timeout(&completed, &elapsed));
+    CHECK(loop.run() == nullptr);
+    CHECK(completed);
+    CHECK(elapsed >= std::chrono::milliseconds(20));
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("a timeout requests its cancellation when the other cancellation is requested") {
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    event_loop loop;
+    bool requested_before = true;
+    bool requested_after = false;
+    loop.spawn(request_other_cancellation(&requested_before, &requested_after));
+    CHECK(loop.run() == nullptr);
+    CHECK(!requested_before);
+    CHECK(requested_after);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+}
+
+TEST_CASE("a destroyed timeout requests nothing") {
+    event_loop loop;
+    bool kept_requested = true;
+    loop.spawn(keep_token_of_destroyed_timeout(&kept_requested));
+    CHECK(loop.run() == nullptr);
+    CHECK(!kept_requested);
+}
+
+TEST_CASE("timeouts request their cancellations in the order of their deadlines") {
+    event_loop loop;
+    bool late_requested_at_early = true;
+    bool completed = false;
+    loop.spawn(wait_for_two_timeouts(&late_requested_at_early, &completed));
+    CHECK(loop.run() == nullptr);
+    CHECK(!late_requested_at_early);
+    CHECK(completed);
 }
