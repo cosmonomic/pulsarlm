@@ -2,10 +2,12 @@
 
 #include <ATen/core/Tensor.h>
 #include <c10/core/Device.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include <cstddef>
 #include <span>
 
+#include "pulsarlm/core/request_table.hpp"
 #include "pulsarlm/engine_shape.hpp"
 #include "pulsarlm/model.hpp"
 
@@ -49,6 +51,11 @@ struct step_changes {
      * @brief For a request that does not generate, the token that the request computes first in its next step.
      */
     at::Tensor next_prefill_tokens;  // int64 [max_running_requests]
+    /*!
+     * @brief The number of blocks at the end of the block list of each page layout of the request that the step
+     * writes, from the block that contains the first input token of the request on.
+     */
+    at::Tensor written_block_counts;  // int32 [max_running_requests]
 
     /*!
      * @brief The blocks that the step appends to the block lists of page layouts. Entry i appends
@@ -57,6 +64,11 @@ struct step_changes {
      */
     at::Tensor appended_block_slots;  // int32 [appended blocks]
     at::Tensor appended_block_layouts;  // int32 [appended blocks]
+    /*!
+     * @brief The position of each appended block after the end that its block list has before the step: 0 for the
+     * first block that the step appends to the list, 1 for the second.
+     */
+    at::Tensor appended_block_offsets;  // int32 [appended blocks]
     at::Tensor appended_block_ptrs;  // int64 [appended blocks]
     at::Tensor appended_block_rope_positions;  // int32 [appended blocks]
 
@@ -69,6 +81,16 @@ struct step_changes {
     at::Tensor replaced_block_indices;  // int32 [replaced blocks]
     at::Tensor replaced_block_ptrs;  // int64 [replaced blocks]
 };
+
+/*!
+ * @brief Queues the changes of a step on the request table: the appended blocks of page layouts with their counts,
+ * and the replaced blocks of recurrent state layouts.
+ *
+ * @param changes The changes on the GPU of table.
+ * @pre Every entry of changes names a slot of table or the scratch slot, and every appended block fits in the
+ * capacity of its layout.
+ */
+void apply_step_changes(request_table& table, const step_changes& changes, c10::cuda::CUDAStream stream);
 
 /*!
  * @brief Makes the changes of a step of one size bucket with every entry 0.
