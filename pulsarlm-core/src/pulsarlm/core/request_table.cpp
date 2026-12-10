@@ -47,7 +47,7 @@ request_table make_request_table(
         layout_offsets.push_back(layout_offsets.back() + static_cast<std::int32_t>(capacity));
     }
 
-    const std::int64_t slots = static_cast<std::int64_t>(shape.max_running_requests);
+    const std::int64_t table_rows = static_cast<std::int64_t>(shape.max_running_requests) + 1;
     const std::int64_t slot_blocks = layout_offsets.back();
     const std::int64_t layouts = static_cast<std::int64_t>(descriptors.size());
     const std::int64_t draft_slots = static_cast<std::int64_t>(shape.draft_slots);
@@ -55,20 +55,20 @@ request_table make_request_table(
     const at::TensorOptions options = at::device(device);
 
     return request_table{
-        .block_ptrs = at::zeros({slots, slot_blocks}, options.dtype(at::kLong)),
-        .block_rope_positions = at::zeros({slots, slot_blocks}, options.dtype(at::kInt)),
-        .block_counts = at::zeros({slots, layouts}, options.dtype(at::kInt)),
-        .temperatures = at::zeros({slots}, options.dtype(at::kFloat)),
-        .top_k = at::zeros({slots}, options.dtype(at::kLong)),
-        .top_p = at::zeros({slots}, options.dtype(at::kFloat)),
-        .seeds = at::zeros({slots}, options.dtype(at::kLong)),
-        .tokens = at::zeros({slots, draft_slots}, options.dtype(at::kLong)),
-        .draft_counts = at::zeros({slots}, options.dtype(at::kInt)),
-        .draft_logits = at::zeros({slots, draft_slots - 1, rows}, options.dtype(logits_dtype)),
-        .history_positions = at::zeros({slots}, options.dtype(at::kLong)),
-        .rope_positions = at::zeros({slots}, options.dtype(at::kLong)),
-        .draw_counts = at::zeros({slots}, options.dtype(at::kLong)),
-        .remaining_tokens = at::zeros({slots}, options.dtype(at::kLong)),
+        .block_ptrs = at::zeros({table_rows, slot_blocks}, options.dtype(at::kLong)),
+        .block_rope_positions = at::zeros({table_rows, slot_blocks}, options.dtype(at::kInt)),
+        .block_counts = at::zeros({table_rows, layouts}, options.dtype(at::kInt)),
+        .temperatures = at::zeros({table_rows}, options.dtype(at::kFloat)),
+        .top_k = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .top_p = at::zeros({table_rows}, options.dtype(at::kFloat)),
+        .seeds = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .tokens = at::zeros({table_rows, draft_slots}, options.dtype(at::kLong)),
+        .draft_counts = at::zeros({table_rows}, options.dtype(at::kInt)),
+        .draft_logits = at::zeros({table_rows, draft_slots - 1, rows}, options.dtype(logits_dtype)),
+        .history_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .rope_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .draw_counts = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .remaining_tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
         .layout_offsets = at::tensor(layout_offsets, at::dtype(at::kInt)).to(device),
     };
 }
