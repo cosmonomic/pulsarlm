@@ -77,6 +77,11 @@ struct request_table {
      * draft_slots, for a kv layout, and 0 for a layout of another kind. The shard never changes this tensor.
      */
     at::Tensor layout_mass_widths;  // int64 [layouts, 2]
+    /*!
+     * @brief The offset in a row of block_ptrs of the blocks of each recurrent state layout, in the order of the
+     * descriptors. The shard never changes this tensor.
+     */
+    at::Tensor recurrent_layout_offsets;  // int64 [recurrent state layouts]
 };
 
 /*!

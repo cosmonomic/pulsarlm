@@ -43,8 +43,12 @@ request_table make_request_table(
 
     std::vector<std::int32_t> layout_offsets{0};
     std::vector<std::int64_t> layout_mass_widths;
+    std::vector<std::int64_t> recurrent_layout_offsets;
     for (const block_descriptor& descriptor : descriptors) {
         const std::size_t capacity = layout_block_capacity(descriptor, shape);
+        if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor)) {
+            recurrent_layout_offsets.push_back(layout_offsets.back());
+        }
         layout_offsets.push_back(layout_offsets.back() + static_cast<std::int32_t>(capacity));
         if (const auto* kv = std::get_if<kv_block_descriptor>(&descriptor)) {
             layout_mass_widths.push_back(static_cast<std::int64_t>(shape.draft_slots * kv->query_heads));
@@ -79,6 +83,7 @@ request_table make_request_table(
         .remaining_tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
         .layout_offsets = at::tensor(layout_offsets, at::dtype(at::kInt)).to(device),
         .layout_mass_widths = at::tensor(layout_mass_widths, at::dtype(at::kLong)).view({layouts, 2}).to(device),
+        .recurrent_layout_offsets = at::tensor(recurrent_layout_offsets, at::dtype(at::kLong)).to(device),
     };
 }
 
