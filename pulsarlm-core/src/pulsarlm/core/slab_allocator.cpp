@@ -1,5 +1,6 @@
 #include "pulsarlm/core/slab_allocator.hpp"
 
+#include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/driver_api.h>
 
@@ -27,16 +28,31 @@ void check(CUresult result, const char* call) {
     }
 }
 
+CUmemLocation memory_location(at::Device device) {
+    CUmemLocation location{};
+    if (device.is_cpu()) {
+        location.type = CU_MEM_LOCATION_TYPE_HOST;
+        location.id = 0;
+    } else {
+        location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        location.id = device.index();
+    }
+    return location;
+}
+
+c10::DeviceIndex guard_device_index(at::Device device) {
+    return device.is_cpu() ? c10::cuda::current_device() : device.index();
+}
+
 CUmemAllocationProp allocation_properties(at::Device device) {
     CUmemAllocationProp properties{};
     properties.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    properties.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    properties.location.id = device.index();
+    properties.location = memory_location(device);
     return properties;
 }
 
 std::size_t find_slab_shift(at::Device device) {
-    c10::cuda::CUDAGuard guard(device.index());
+    c10::cuda::CUDAGuard guard(guard_device_index(device));
     CUmemAllocationProp properties = allocation_properties(device);
     std::size_t granularity = 0;
     check(
@@ -52,7 +68,7 @@ std::size_t find_pool_shift(std::size_t capacity_bytes) {
 }
 
 slab_allocator::ptr_type reserve(at::Device device, std::size_t pool_count, std::size_t pool_shift) {
-    c10::cuda::CUDAGuard guard(device.index());
+    c10::cuda::CUDAGuard guard(guard_device_index(device));
     CUdeviceptr ptr = 0;
     std::size_t window = std::size_t{1} << pool_shift;
     check(driver().cuMemAddressReserve_(&ptr, pool_count * window, window, 0, 0), "cuMemAddressReserve");
@@ -170,7 +186,7 @@ slab_allocator::slab_allocator(
             static_cast<std::uint32_t>(std::size_t{1} << (this->pool_shift - this->slab_shift))
         );
     }
-    c10::cuda::CUDAGuard guard(device.index());
+    c10::cuda::CUDAGuard guard(guard_device_index(device));
     try {
         for (std::size_t slab_id = 0; slab_id < this->slab_capacity; slab_id++) {
             this->slab_handles[slab_id] = slab_handle(std::size_t{1} << this->slab_shift, device);
@@ -186,7 +202,7 @@ slab_allocator::slab_allocator(
 }
 
 slab_allocator::~slab_allocator() {
-    c10::cuda::CUDAGuard guard(this->device.index());
+    c10::cuda::CUDAGuard guard(guard_device_index(this->device));
     for (std::size_t slab_id = 0; slab_id < this->slab_handles.size(); slab_id++) {
         if (this->slab_handles[slab_id].mapped()) {
             driver().cuMemUnmap_(
@@ -355,8 +371,7 @@ CUresult slab_allocator::map_slab(std::size_t slab_id) {
     slab.is_mapped = true;
     this->size_classes[slab_id >> (this->pool_shift - this->slab_shift)].mapped_slabs++;
     CUmemAccessDesc access{};
-    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id = this->device.index();
+    access.location = memory_location(this->device);
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     return driver().cuMemSetAccess_(ptr, bytes, &access, 1);
 }
@@ -492,7 +507,7 @@ slab_allocator::allocation_result slab_allocator::allocate(std::size_t size) {
         return std::unexpected(allocation_error{allocation_error::cause_type::no_free_slab, CUDA_SUCCESS});
     }
 
-    c10::cuda::CUDAGuard guard(this->device.index());
+    c10::cuda::CUDAGuard guard(guard_device_index(this->device));
     std::vector<ptr_range_type> evicted_blocks;
     std::optional<slab_id_range_type> remapped_slab_ids;
     CUresult failure = CUDA_SUCCESS;
