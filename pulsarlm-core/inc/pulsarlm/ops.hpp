@@ -15,6 +15,7 @@
 #include "pulsarlm/ops/cuda/p2p_collectives.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
 #include "pulsarlm/ops/cuda/routed_experts.hpp"
+#include "pulsarlm/ops/cuda/row_ranges.hpp"
 #include "pulsarlm/ops/cuda/small_batch_linear.hpp"
 #include "pulsarlm/ops/cuda/uniform_draws.hpp"
 #include "pulsarlm/ops/rope.hpp"
