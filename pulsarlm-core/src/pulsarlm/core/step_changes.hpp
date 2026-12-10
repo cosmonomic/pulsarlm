@@ -43,6 +43,11 @@ struct step_changes {
      */
     at::Tensor generates;  // bool [max_running_requests]
     /*!
+     * @brief Whether the first input token of the request has no draft key yet, which is the case in the first step
+     * of a request and in the first step after a resume.
+     */
+    at::Tensor reads_hidden_state_block;  // bool [max_running_requests]
+    /*!
      * @brief The input tokens of the prefill chunks, each at the position of the input token in the step. The other
      * positions have undefined contents.
      */
