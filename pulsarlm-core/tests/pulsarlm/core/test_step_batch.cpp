@@ -1,8 +1,7 @@
-#include "pulsarlm/core/step_batch.hpp"
+#include "pulsarlm/core/step.hpp"
 
 #include "pulsarlm/core/cuda_fixtures.hpp"
 #include "pulsarlm/core/request_table.hpp"
-#include "pulsarlm/core/step_changes.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>

@@ -1,4 +1,4 @@
-#include "pulsarlm/core/step_changes.hpp"
+#include "pulsarlm/core/step.hpp"
 
 #include "pulsarlm/core/cuda_fixtures.hpp"
 
