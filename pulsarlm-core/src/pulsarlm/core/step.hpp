@@ -29,26 +29,29 @@ struct step_output {
 };
 
 /*!
- * @brief Queues one step on stream: the changes of the step on the table, the batch, the model, the head, the
- * verification of the draft tokens, the draft passes, and the new state of the requests of the step in the table.
+ * @brief Queues one step on stream: the changes of the step on the table, the draft passes, the batch, the model,
+ * the head, the verification of the draft tokens, the keys and values of the draft model for the kept tokens, and
+ * the new state of the requests of the step in the table.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
+ *
+ * A request that drafts has its token of the table as its first input token and the draft tokens of the step after
+ * it. The step keeps the first input token and the accepted draft tokens of such a request, and its next token is
+ * the token that the verification draws. A request whose input token is its token of the table without drafts keeps
+ * that token. A prefill chunk keeps all of its input tokens. The verification draws the next token of every request
+ * that generates. The call writes the next token of each request that generates, and for every request of the step
+ * its positions, its draw count, its remaining tokens and the draft hidden state of its last kept token, to the row
+ * of the request in table.
  *
  * For every recurrent state layout, the call also turns the draft slots of each request of the step, so that the
  * block of the state after the last kept input token is the block of the last draft slot. The call changes no other
  * block of a recurrent state layout.
  *
- * A request whose input tokens are tokens of the table keeps its accepted draft tokens, and its next token is the
- * token that the verification draws. A prefill chunk keeps all of its input tokens. Its next token is the token that
- * the verification draws when the request generates, and its next prefill token otherwise. The call writes the next
- * token and the draft tokens of each request, its positions, its draw count and its remaining tokens to the row of
- * the request in table.
- *
  * @param changes The changes of the step on the GPU of table.
  * @param drafter The draft sampler, or null when the engine has no draft model.
  * @param stop_tokens int64 [stop tokens] on the GPU of table, the tokens after which a request accepts no more
  * tokens.
- * @param num_drafts The number of draft tokens that the step samples for each request that generates.
+ * @param num_drafts The number of draft tokens that the step samples for each request that drafts.
  * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
  * @pre The step has at least one request, and every request of the step has at least one input token and at least
  * one remaining token.

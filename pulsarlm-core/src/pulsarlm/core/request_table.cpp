@@ -33,8 +33,8 @@ std::size_t layout_block_capacity(const block_descriptor& descriptor, const engi
 request_table make_request_table(
     const engine_shape& shape,
     std::span<const block_descriptor> descriptors,
-    std::size_t vocabulary_rows,
-    at::ScalarType logits_dtype,
+    std::size_t draft_hidden_dim,
+    at::ScalarType hidden_dtype,
     at::Device device
 ) {
     assert(shape.draft_slots >= 1);
@@ -62,8 +62,7 @@ request_table make_request_table(
     const std::int64_t table_rows = static_cast<std::int64_t>(shape.max_running_requests) + 1;
     const std::int64_t slot_blocks = layout_offsets.back();
     const std::int64_t layouts = static_cast<std::int64_t>(descriptors.size());
-    const std::int64_t draft_slots = static_cast<std::int64_t>(shape.draft_slots);
-    const std::int64_t rows = static_cast<std::int64_t>(vocabulary_rows);
+    const std::int64_t hidden_columns = static_cast<std::int64_t>(draft_hidden_dim);
     const at::TensorOptions options = at::device(device);
 
     return request_table{
@@ -74,9 +73,8 @@ request_table make_request_table(
         .top_k = at::zeros({table_rows}, options.dtype(at::kLong)),
         .top_p = at::zeros({table_rows}, options.dtype(at::kFloat)),
         .seeds = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .tokens = at::zeros({table_rows, draft_slots}, options.dtype(at::kLong)),
-        .draft_counts = at::zeros({table_rows}, options.dtype(at::kInt)),
-        .draft_logits = at::zeros({table_rows, draft_slots - 1, rows}, options.dtype(logits_dtype)),
+        .tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .draft_hidden = at::zeros({table_rows, hidden_columns}, options.dtype(hidden_dtype)),
         .history_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
         .rope_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
         .draw_counts = at::zeros({table_rows}, options.dtype(at::kLong)),
@@ -84,6 +82,7 @@ request_table make_request_table(
         .layout_offsets = at::tensor(layout_offsets, at::dtype(at::kInt)).to(device),
         .layout_mass_widths = at::tensor(layout_mass_widths, at::dtype(at::kLong)).view({layouts, 2}).to(device),
         .recurrent_layout_offsets = at::tensor(recurrent_layout_offsets, at::dtype(at::kLong)).to(device),
+        .draft_slots = shape.draft_slots,
     };
 }
 

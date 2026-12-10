@@ -74,7 +74,7 @@ step_changes make_step_changes(
         2 * recurrent_state_layouts * shape.max_running_requests
     );
 
-    const std::int64_t used_bytes = 8 * (prefill_token_count + requests + appended_blocks + replaced_blocks) +
+    const std::int64_t used_bytes = 8 * (prefill_token_count + appended_blocks + replaced_blocks) +
         4 * (3 * requests + 4 * appended_blocks + 2 * replaced_blocks) + 3 * requests;
     const std::int64_t buffer_bytes = (used_bytes + 15) / 16 * 16;
     at::Tensor buffer = make_zero_buffer(buffer_bytes, device);
@@ -88,7 +88,6 @@ step_changes make_step_changes(
     };
 
     at::Tensor prefill_tokens = take_part(prefill_token_count, at::kLong);
-    at::Tensor next_prefill_tokens = take_part(requests, at::kLong);
     at::Tensor appended_block_ptrs = take_part(appended_blocks, at::kLong);
     at::Tensor replaced_block_ptrs = take_part(replaced_blocks, at::kLong);
     at::Tensor request_slot_ids = take_part(requests, at::kInt);
@@ -101,8 +100,8 @@ step_changes make_step_changes(
     at::Tensor replaced_block_slots = take_part(replaced_blocks, at::kInt);
     at::Tensor replaced_block_indices = take_part(replaced_blocks, at::kInt);
     at::Tensor reads_table_tokens = take_part(requests, at::kBool);
+    at::Tensor drafts = take_part(requests, at::kBool);
     at::Tensor generates = take_part(requests, at::kBool);
-    at::Tensor reads_hidden_state_block = take_part(requests, at::kBool);
     assert(end == used_bytes);
 
     return step_changes{
@@ -110,10 +109,9 @@ step_changes make_step_changes(
         .request_slot_ids = std::move(request_slot_ids),
         .input_token_counts = std::move(input_token_counts),
         .reads_table_tokens = std::move(reads_table_tokens),
+        .drafts = std::move(drafts),
         .generates = std::move(generates),
-        .reads_hidden_state_block = std::move(reads_hidden_state_block),
         .prefill_tokens = std::move(prefill_tokens),
-        .next_prefill_tokens = std::move(next_prefill_tokens),
         .written_block_counts = std::move(written_block_counts),
         .appended_block_slots = std::move(appended_block_slots),
         .appended_block_layouts = std::move(appended_block_layouts),

@@ -45,26 +45,49 @@ sampling_inputs gather_sampling_inputs(const request_table& table, const at::Ten
     };
 }
 
-at::Tensor make_draft_counts(const step_changes& changes) {
-    const at::Tensor& counts = changes.input_token_counts;
-    return at::where(changes.reads_table_tokens & (counts >= 1), counts - 1, at::zeros_like(counts));
+/*!
+ * @brief The draft tokens and draft logits of a step without drafts, which have no columns.
+ */
+draft_output make_empty_drafts(std::int64_t requests, const pulsarlm::lm_head& head, at::Device device) {
+    const auto [first_token_id, last_token_id] = head.vocab_rows();
+    return draft_output{
+        .draft_tokens = at::zeros({requests, 0}, at::device(device).dtype(at::kLong)),
+        .draft_logits = at::zeros({requests, 0, last_token_id - first_token_id}, at::device(device).dtype(at::kFloat)),
+    };
+}
+
+/*!
+ * @brief The input tokens of b with draft token j of each request r that drafts at input token j + 1 of r.
+ */
+at::Tensor insert_draft_tokens(const batch& b, const at::Tensor& draft_tokens, const at::Tensor& drafts) {
+    const std::int64_t requests = draft_tokens.size(0);
+    const std::int64_t num_drafts = draft_tokens.size(1);
+    const std::int64_t tokens = b.request_token_ids.size(0);
+    const at::Tensor offsets = b.request_offsets.to(at::kLong);
+    const at::Tensor positions = at::arange(tokens, offsets.options());
+    const at::Tensor owners = at::searchsorted(offsets.narrow(0, 1, requests), positions, false, true)
+                                  .clamp_max(requests - 1);
+    const at::Tensor input_indices = positions - offsets.index_select(0, owners);
+    const at::Tensor at_draft = drafts.index_select(0, owners) & input_indices.ge(1) & input_indices.le(num_drafts);
+    const at::Tensor draft_cells = owners * num_drafts + (input_indices - 1).clamp(0, num_drafts - 1);
+    return at::where(at_draft, draft_tokens.reshape({-1}).index_select(0, draft_cells), b.request_token_ids);
 }
 
 void turn_draft_slots(
     request_table& table,
     const at::Tensor& slots,
     const at::Tensor& input_token_counts,
-    const at::Tensor& advanced_counts
+    const at::Tensor& kept_counts,
+    std::int64_t draft_slots
 ) {
     if (table.recurrent_layout_offsets.size(0) == 0) {
         return;
     }
-    const std::int64_t draft_slots = table.tokens.size(1);
     const std::int64_t slot_blocks = table.block_ptrs.size(1);
     const at::Tensor counts = input_token_counts.to(at::kLong);
     const at::Tensor shifts = at::where(
         counts <= draft_slots,
-        counts - advanced_counts.to(at::kLong),
+        counts - kept_counts.to(at::kLong),
         at::zeros_like(counts)
     );
 
@@ -79,28 +102,33 @@ void turn_draft_slots(
     flat_block_ptrs.index_copy_(0, destinations, flat_block_ptrs.index_select(0, sources));
 }
 
-void write_drafts_to_table(request_table& table, const at::Tensor& slots, const draft_output& drafts) {
-    const std::int64_t num_drafts = drafts.draft_tokens.size(1);
-    const at::Tensor slot_indices = slots.to(at::kLong);
-    table.tokens.narrow(1, 1, num_drafts).index_copy_(0, slot_indices, drafts.draft_tokens);
-    table.draft_logits.narrow(1, 0, num_drafts).index_copy_(0, slot_indices, drafts.draft_logits);
+void write_draft_hidden_to_table(
+    request_table& table,
+    const at::Tensor& slots,
+    const at::Tensor& draft_hidden,
+    const at::Tensor& request_offsets,
+    const at::Tensor& kept_counts
+) {
+    const std::int64_t requests = kept_counts.size(0);
+    const std::int64_t tokens = draft_hidden.size(0);
+    const at::Tensor last_kept_rows = (request_offsets.narrow(0, 0, requests).to(at::kLong) + kept_counts - 1)
+                                          .clamp(0, tokens - 1);
+    table.draft_hidden.index_copy_(0, slots.to(at::kLong), draft_hidden.index_select(0, last_kept_rows));
 }
 
 void write_requests_to_table(
     request_table& table,
     const at::Tensor& slots,
-    const at::Tensor& next_tokens,
-    const at::Tensor& draft_counts,
-    const at::Tensor& advanced_counts,
+    const at::Tensor& tokens,
+    const at::Tensor& kept_counts,
     const at::Tensor& generated_counts
 ) {
     const at::Tensor slot_indices = slots.to(at::kLong);
-    const at::Tensor advanced = advanced_counts.to(at::kLong);
+    const at::Tensor kept = kept_counts.to(at::kLong);
     const at::Tensor generated = generated_counts.to(at::kLong);
-    table.tokens.select(1, 0).index_copy_(0, slot_indices, next_tokens);
-    table.draft_counts.index_copy_(0, slot_indices, draft_counts);
-    table.history_positions.index_add_(0, slot_indices, advanced);
-    table.rope_positions.index_add_(0, slot_indices, advanced);
+    table.tokens.index_copy_(0, slot_indices, tokens);
+    table.history_positions.index_add_(0, slot_indices, kept);
+    table.rope_positions.index_add_(0, slot_indices, kept);
     table.draw_counts.index_add_(0, slot_indices, generated);
     table.remaining_tokens.index_add_(0, slot_indices, -generated);
 }
@@ -120,72 +148,76 @@ step_output queue_step(
     c10::cuda::CUDAStream stream
 ) {
     c10::cuda::CUDAStreamGuard guard(stream);
-    const std::int64_t draft_slots = table.tokens.size(1);
+    const auto draft_slots = static_cast<std::int64_t>(table.draft_slots);
     const std::int64_t tokens = changes.prefill_tokens.size(0);
+    const std::int64_t requests = changes.request_slot_ids.size(0);
     const at::Tensor& slots = changes.request_slot_ids;
     const at::Tensor& input_token_counts = changes.input_token_counts;
-    const at::Tensor& reads_table_tokens = changes.reads_table_tokens;
-    const at::Tensor& generates = changes.generates;
     assert(num_drafts >= 0 && num_drafts <= draft_slots - 1);
     assert(num_drafts == 0 || drafter != nullptr);
 
     apply_step_changes(table, changes, stream);
-    const batch b = make_batch(table, changes, stream);
-    const model_output output = model(b, stream);
+    batch b = make_batch(table, changes, stream);
 
+    const sampling_inputs sampling = gather_sampling_inputs(table, slots, filters);
+    const at::Tensor first_tokens = table.tokens.index_select(0, slots);
+    const at::Tensor hidden_before = table.draft_hidden.index_select(0, slots);
+    const at::Tensor max_accepted = table.remaining_tokens.index_select(0, slots).clamp_max(draft_slots).to(at::kInt);
+
+    const draft_output drafted = num_drafts > 0
+        ? drafter->draft(b, first_tokens, hidden_before, changes.drafts, sampling, num_drafts, stream)
+        : make_empty_drafts(requests, head, stream.device());
+    if (num_drafts > 0) {
+        b.request_token_ids = insert_draft_tokens(b, drafted.draft_tokens, changes.drafts);
+    }
+
+    const model_output output = model(b, stream);
     const at::Tensor logit_row_counts = input_token_counts.clamp_max(draft_slots);
     const at::Tensor logit_offsets = make_logit_offsets(logit_row_counts);
     const at::Tensor rows = make_logit_rows(b.request_offsets, logit_offsets, logit_row_counts, draft_slots, tokens);
     const at::Tensor logits = head(output.hidden, rows, stream);
 
-    const at::Tensor draft_tokens = table.tokens.index_select(0, slots).narrow(1, 1, draft_slots - 1);
-    const sampling_inputs sampling = gather_sampling_inputs(table, slots, filters);
     const verification_output verification = verifier(
         verification_inputs{
             .logits = logits,
             .logit_offsets = logit_offsets,
-            .draft_tokens = draft_tokens,
-            .draft_logits = table.draft_logits.index_select(0, slots),
-            .draft_counts = make_draft_counts(changes),
+            .draft_tokens = drafted.draft_tokens,
+            .draft_logits = drafted.draft_logits,
+            .draft_counts = at::where(changes.drafts, num_drafts, 0).to(at::kInt),
             .stop_tokens = stop_tokens,
-            .max_accepted = table.remaining_tokens.index_select(0, slots).clamp_max(draft_slots).to(at::kInt),
+            .max_accepted = max_accepted,
         },
         sampling,
         stream
     );
 
     const at::Tensor zero_counts = at::zeros_like(input_token_counts);
-    const at::Tensor next_tokens = at::where(generates, verification.next_tokens, changes.next_prefill_tokens);
-    const at::Tensor accepted_counts = at::where(reads_table_tokens, verification.accepted_count, zero_counts);
-    const at::Tensor generated_counts = at::where(generates, accepted_counts + 1, zero_counts);
-    const at::Tensor advanced_counts = at::where(reads_table_tokens, accepted_counts + 1, input_token_counts);
+    const at::Tensor accepted_counts = at::where(changes.drafts, verification.accepted_count, zero_counts);
+    const at::Tensor kept_counts = at::where(changes.reads_table_tokens, accepted_counts + 1, input_token_counts);
+    const at::Tensor generated_counts = at::where(changes.generates, accepted_counts + 1, zero_counts);
 
     at::Tensor generated_tokens = at::cat(
-        {draft_tokens, at::zeros({draft_tokens.size(0), 1}, draft_tokens.options())},
+        {drafted.draft_tokens, at::zeros({requests, draft_slots - num_drafts}, drafted.draft_tokens.options())},
         1
     );
-    generated_tokens.scatter_(1, accepted_counts.to(at::kLong).unsqueeze(1), next_tokens.unsqueeze(1));
+    generated_tokens.scatter_(1, accepted_counts.to(at::kLong).unsqueeze(1), verification.next_tokens.unsqueeze(1));
 
-    turn_draft_slots(table, slots, input_token_counts, advanced_counts);
+    turn_draft_slots(table, slots, input_token_counts, kept_counts, draft_slots);
 
-    if (num_drafts > 0) {
-        const draft_output drafts = (*drafter)(
-            b,
-            draft_inputs{
-                .draft_hidden = output.draft_hidden,
-                .next_tokens = next_tokens,
-                .accepted_count = (advanced_counts - 1).clamp_min(0).to(at::kInt),
-                .reads_hidden_state_block = changes.reads_hidden_state_block,
-            },
-            sampling,
-            num_drafts,
-            stream
-        );
-        write_drafts_to_table(table, slots, drafts);
+    if (drafter != nullptr) {
+        drafter->write_keys(b, output.draft_hidden, hidden_before, kept_counts, stream);
     }
 
-    const at::Tensor draft_counts = at::where(generates, num_drafts, 0).to(at::kInt);
-    write_requests_to_table(table, slots, next_tokens, draft_counts, advanced_counts, generated_counts);
+    if (table.draft_hidden.size(1) > 0) {
+        write_draft_hidden_to_table(table, slots, output.draft_hidden, b.request_offsets, kept_counts);
+    }
+    write_requests_to_table(
+        table,
+        slots,
+        at::where(changes.generates, verification.next_tokens, first_tokens),
+        kept_counts,
+        generated_counts
+    );
 
     return step_output{
         .generated_tokens = std::move(generated_tokens),

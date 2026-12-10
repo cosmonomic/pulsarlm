@@ -26,7 +26,6 @@ batch make_batch(const request_table& table, const step_changes& changes, c10::c
     const std::int64_t requests = table.block_counts.size(0) - 1;
     const std::int64_t layouts = table.block_counts.size(1);
     const std::int64_t slot_blocks = table.block_ptrs.size(1);
-    const std::int64_t draft_slots = table.tokens.size(1);
     const std::int64_t tokens = changes.prefill_tokens.size(0);
     const at::Tensor& slots = changes.request_slot_ids;
 
@@ -36,11 +35,11 @@ batch make_batch(const request_table& table, const step_changes& changes, c10::c
     const at::Tensor token_requests = at::searchsorted(request_offsets.narrow(0, 1, requests), positions, false, true)
                                           .clamp_max(requests - 1);
     const at::Tensor token_indices = positions - request_offsets.index_select(0, token_requests);
-    const at::Tensor table_token_cells = slots.index_select(0, token_requests).to(at::kLong) * draft_slots +
-        token_indices.clamp(0, draft_slots - 1);
+    const at::Tensor table_tokens = table.tokens.index_select(0, slots).index_select(0, token_requests);
+    const at::Tensor reads_table_tokens = changes.reads_table_tokens.index_select(0, token_requests);
     at::Tensor request_token_ids = at::where(
-        changes.reads_table_tokens.index_select(0, token_requests),
-        table.tokens.view({-1}).index_select(0, table_token_cells),
+        reads_table_tokens,
+        at::where(token_indices.eq(0), table_tokens, at::zeros_like(table_tokens)),
         changes.prefill_tokens
     );
 

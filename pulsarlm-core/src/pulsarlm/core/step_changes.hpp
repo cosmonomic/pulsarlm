@@ -33,29 +33,25 @@ struct step_changes {
      */
     at::Tensor input_token_counts;  // int32 [max_running_requests]
     /*!
-     * @brief Whether the input tokens of the request are tokens of the request table. Otherwise they are a prefill
-     * chunk in prefill_tokens.
+     * @brief Whether the first input token of the request is its token of the request table. The input tokens after
+     * it are the draft tokens of the step. Otherwise the input tokens are a prefill chunk in prefill_tokens.
      */
     at::Tensor reads_table_tokens;  // bool [max_running_requests]
+    /*!
+     * @brief Whether the step drafts tokens for the request and verifies them. Such a request has reads_table_tokens
+     * set and one input token more than the step has drafts.
+     */
+    at::Tensor drafts;  // bool [max_running_requests]
     /*!
      * @brief Whether the step samples the next token of the request. false for a prefill chunk that does not
      * complete the tokens that the request computes before it generates.
      */
     at::Tensor generates;  // bool [max_running_requests]
     /*!
-     * @brief Whether the first input token of the request has no draft key yet, which is the case in the first step
-     * of a request and in the first step after a resume.
-     */
-    at::Tensor reads_hidden_state_block;  // bool [max_running_requests]
-    /*!
      * @brief The input tokens of the prefill chunks, each at the position of the input token in the step. The other
      * positions have undefined contents.
      */
     at::Tensor prefill_tokens;  // int64 [size bucket]
-    /*!
-     * @brief For a request that does not generate, the token that the request computes first in its next step.
-     */
-    at::Tensor next_prefill_tokens;  // int64 [max_running_requests]
     /*!
      * @brief The number of blocks at the end of the block list of each page layout of the request that the step
      * writes, from the block that contains the first input token of the request on.

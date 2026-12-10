@@ -38,17 +38,15 @@ struct request_table {
     at::Tensor seeds;  // int64 [slots + 1]
 
     /*!
-     * @brief Column 0 contains the next input token of the request. The columns after it contain its draft tokens.
+     * @brief The next input token of the request.
      */
-    at::Tensor tokens;  // int64 [slots + 1, draft_slots]
+    at::Tensor tokens;  // int64 [slots + 1]
     /*!
-     * @brief The number of draft tokens of tokens that are valid.
+     * @brief The draft hidden state of the model for the last token of the request that is computed and accepted,
+     * which the draft model reads for the next input token. Zeros at the start of a history. The tensor has no
+     * columns when the engine has no draft model.
      */
-    at::Tensor draft_counts;  // int32 [slots + 1]
-    /*!
-     * @brief The logits that each draft token of tokens was sampled from.
-     */
-    at::Tensor draft_logits;  // [slots + 1, draft_slots - 1, vocabulary rows of this GPU]
+    at::Tensor draft_hidden;  // [slots + 1, draft hidden dim]
     /*!
      * @brief The number of tokens of the request that are computed and accepted.
      */
@@ -82,6 +80,11 @@ struct request_table {
      * descriptors. The shard never changes this tensor.
      */
     at::Tensor recurrent_layout_offsets;  // int64 [recurrent state layouts]
+    /*!
+     * @brief The largest number of input tokens of a request in a step that the step can generate from, which is
+     * shape.draft_slots. The shard never changes this value.
+     */
+    std::size_t draft_slots;
 };
 
 /*!
@@ -100,16 +103,16 @@ std::size_t layout_block_capacity(const block_descriptor& descriptor, const engi
  * @brief Makes the table of a GPU with every entry 0. slots is shape.max_running_requests.
  *
  * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
- * @param vocabulary_rows The number of vocabulary rows of the logits on this GPU.
- * @param logits_dtype The dtype of the logits.
+ * @param draft_hidden_dim The number of entries of a draft hidden state, or 0 when the engine has no draft model.
+ * @param hidden_dtype The dtype of the hidden states of the model.
  * @pre check_block_descriptors(descriptors) is true.
  * @pre shape.draft_slots and shape.max_running_requests are at least 1.
  */
 request_table make_request_table(
     const engine_shape& shape,
     std::span<const block_descriptor> descriptors,
-    std::size_t vocabulary_rows,
-    at::ScalarType logits_dtype,
+    std::size_t draft_hidden_dim,
+    at::ScalarType hidden_dtype,
     at::Device device
 );
 
