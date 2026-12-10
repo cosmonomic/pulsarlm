@@ -125,7 +125,7 @@ class block_manager {
      * @return Nothing once every block has its content, or the error of the first failed allocation, or the error
      * of the store. After an error the manager has no request with the id request_id.
      */
-    task<std::expected<void, std::variant<allocation_error, block_store_io_error>>> add_request(
+    task<std::expected<void, std::variant<allocation_error, block_store::block_store_io_error>>> add_request(
         request_id_type request_id,
         const block_store::lease& lease,
         std::span<const std::vector<block_key>> block_keys,
@@ -144,6 +144,7 @@ class block_manager {
      * @param token_counts The largest number of tokens that each request can have when work completes.
      * @pre The returned tasks start in the order of the steps of the shard, and for one request the calls of work
      * complete in the order in which the tasks started.
+     * @pre When work completes, no queued GPU work still writes a block of a page that work returns as complete.
      * @return Nothing, or the error of the first failed allocation. After an error no request has grown, and work
      * did not run.
      */
@@ -158,8 +159,9 @@ class block_manager {
      * store.
      *
      * @param lease The lease of the request in the store.
+     * @pre No queued GPU work still writes a block of the request that has a key.
      */
-    task<std::expected<void, block_store_io_error>>
+    task<std::expected<void, block_store::block_store_io_error>>
     store_blocks(request_id_type request_id, const block_store::lease& lease, std::stop_token cancellation);
 
     /*!
