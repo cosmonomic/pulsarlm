@@ -208,6 +208,18 @@ batch make_batch(const request_table& table, const step_changes& changes, c10::c
     };
 }
 
+step_output make_host_step_output(const engine_shape& shape) {
+    const auto requests = static_cast<std::int64_t>(shape.max_running_requests);
+    const auto draft_slots = static_cast<std::int64_t>(shape.draft_slots);
+    return step_output{
+        .generated_tokens = at::zeros(
+            {requests, draft_slots},
+            at::TensorOptions().dtype(at::kLong).pinned_memory(true)
+        ),
+        .generated_counts = at::zeros({requests}, at::TensorOptions().dtype(at::kInt).pinned_memory(true)),
+    };
+}
+
 namespace {
 
 at::Tensor make_logit_offsets(const at::Tensor& logit_row_counts) {
