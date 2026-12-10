@@ -12,6 +12,7 @@
 namespace pulsarlm::core::testing {
 
 inline const at::Device device(at::kCUDA, 0);
+inline const at::Device host_device(at::kCPU);
 
 inline std::size_t slab_bytes() {
     at::empty({1}, at::device(device));
@@ -19,6 +20,21 @@ inline std::size_t slab_bytes() {
     properties.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     properties.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     properties.location.id = device.index();
+    std::size_t granularity = 0;
+    REQUIRE(
+        c10::cuda::DriverAPI::get()
+            ->cuMemGetAllocationGranularity_(&granularity, &properties, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) ==
+        CUDA_SUCCESS
+    );
+    return granularity;
+}
+
+inline std::size_t host_slab_bytes() {
+    at::empty({1}, at::device(device));
+    CUmemAllocationProp properties{};
+    properties.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    properties.location.type = CU_MEM_LOCATION_TYPE_HOST;
+    properties.location.id = 0;
     std::size_t granularity = 0;
     REQUIRE(
         c10::cuda::DriverAPI::get()

@@ -10,6 +10,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <set>
 #include <vector>
 
@@ -87,6 +88,20 @@ std::vector<ptr_range_type> require_driver_error(slab_allocator& slabs, std::siz
     REQUIRE(result.block.error().cause == slab_allocator::allocation_error::cause_type::driver_error);
     REQUIRE(result.block.error().result == expected);
     return result.evicted_blocks;
+}
+
+void fill_host(ptr_type ptr, std::size_t bytes, unsigned char value) {
+    std::memset(reinterpret_cast<void*>(ptr), value, bytes);
+}
+
+bool host_contains_only(ptr_type ptr, std::size_t bytes, unsigned char value) {
+    const unsigned char* data = reinterpret_cast<const unsigned char*>(ptr);
+    for (std::size_t i = 0; i < bytes; i++) {
+        if (data[i] != value) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -1041,6 +1056,93 @@ TEST_CASE("statistics count no mapped slab after a map that fails at the access 
     slab_allocator::statistics_type statistics = slabs.statistics();
     REQUIRE(statistics.pools[0].mapped_slabs == 0);
     REQUIRE(statistics.free_slabs == 1);
+}
+
+TEST_CASE("a host allocator allocates blocks that the host writes and reads") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = host_slab_bytes();
+    const std::vector<std::size_t> size_classes{4096};
+    slab_allocator slabs(host_device, size_classes, 2 * slab, record_eviction);
+    const ptr_type first = allocate(slabs, 4096);
+    const ptr_type second = allocate(slabs, 4096);
+    REQUIRE(first != second);
+    fill_host(first, 4096, 0x11);
+    fill_host(second, 4096, 0x22);
+    REQUIRE(host_contains_only(first, 4096, 0x11));
+    REQUIRE(host_contains_only(second, 4096, 0x22));
+}
+
+TEST_CASE("a freed host block keeps its content until an allocation reuses its memory") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = host_slab_bytes();
+    const std::vector<std::size_t> size_classes{4096};
+    slab_allocator slabs(host_device, size_classes, 2 * slab, record_eviction);
+    const ptr_type block = allocate(slabs, 4096);
+    fill_host(block, 4096, 0x33);
+    slabs.free(block);
+    REQUIRE(slabs.reclaim(block));
+    REQUIRE(host_contains_only(block, 4096, 0x33));
+}
+
+TEST_CASE("a host allocation that reuses the memory of a freed block evicts that block") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = host_slab_bytes();
+    const std::vector<std::size_t> size_classes{slab / 2};
+    slab_allocator slabs(host_device, size_classes, slab, record_eviction);
+    const ptr_type a = allocate(slabs, slab / 2);
+    allocate(slabs, slab / 2);
+    slabs.free(a);
+    recorded_allocation c = allocate_recorded(slabs, slab / 2);
+    REQUIRE(c.block.has_value());
+    REQUIRE(*c.block == a);
+    REQUIRE(std::ranges::contains(sorted(c.evicted_blocks), a));
+}
+
+TEST_CASE("a host allocator without a free slab returns no_free_slab") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = host_slab_bytes();
+    const std::vector<std::size_t> size_classes{slab / 2};
+    slab_allocator slabs(host_device, size_classes, slab, record_eviction);
+    allocate(slabs, slab / 2);
+    allocate(slabs, slab / 2);
+    require_no_free_slab(slabs, slab / 2);
+}
+
+TEST_CASE("a GPU reads a host block and writes a host block") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = host_slab_bytes();
+    const std::vector<std::size_t> size_classes{4096};
+    slab_allocator slabs(host_device, size_classes, 2 * slab, record_eviction);
+    const ptr_type block = allocate(slabs, 4096);
+    fill_host(block, 4096, 0x44);
+    at::Tensor gpu = at::empty({4096}, at::device(device).dtype(at::kByte));
+    REQUIRE(
+        cudaMemcpy(gpu.data_ptr(), reinterpret_cast<const void*>(block), 4096, cudaMemcpyHostToDevice) == cudaSuccess
+    );
+    REQUIRE(at::all(gpu.cpu() == 0x44).item<bool>());
+    gpu.fill_(0x55);
+    REQUIRE(cudaMemcpy(reinterpret_cast<void*>(block), gpu.data_ptr(), 4096, cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(host_contains_only(block, 4096, 0x55));
+}
+
+TEST_CASE("the statistics of a host allocator count its slabs") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = host_slab_bytes();
+    const std::vector<std::size_t> size_classes{4096};
+    slab_allocator slabs(host_device, size_classes, 2 * slab, record_eviction);
+    REQUIRE(slabs.statistics().slab_capacity == 2);
 }
 
 }  // namespace pulsarlm::core::testing
