@@ -45,8 +45,7 @@ std::vector<at::Tensor> fields_that_start_as_zero(const request_table& table) {
         table.top_p,
         table.seeds,
         table.tokens,
-        table.draft_counts,
-        table.draft_logits,
+        table.draft_hidden,
         table.history_positions,
         table.rope_positions,
         table.draw_counts,
@@ -121,9 +120,8 @@ TEST_CASE("the table has one row per slot, one scratch row and the columns of it
     REQUIRE((table.top_k.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.top_p.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.seeds.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.tokens.sizes() == at::IntArrayRef{5, 3}));
-    REQUIRE((table.draft_counts.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.draft_logits.sizes() == at::IntArrayRef{5, 2, 11}));
+    REQUIRE((table.tokens.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.draft_hidden.sizes() == at::IntArrayRef{5, 11}));
     REQUIRE((table.history_positions.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.rope_positions.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.draw_counts.sizes() == at::IntArrayRef{5}));
@@ -140,8 +138,7 @@ TEST_CASE("the table has one row per slot, one scratch row and the columns of it
     REQUIRE(table.top_p.scalar_type() == at::kFloat);
     REQUIRE(table.seeds.scalar_type() == at::kLong);
     REQUIRE(table.tokens.scalar_type() == at::kLong);
-    REQUIRE(table.draft_counts.scalar_type() == at::kInt);
-    REQUIRE(table.draft_logits.scalar_type() == at::kHalf);
+    REQUIRE(table.draft_hidden.scalar_type() == at::kHalf);
     REQUIRE(table.history_positions.scalar_type() == at::kLong);
     REQUIRE(table.rope_positions.scalar_type() == at::kLong);
     REQUIRE(table.draw_counts.scalar_type() == at::kLong);
@@ -218,16 +215,22 @@ TEST_CASE("the mass widths of a kv layout are its query heads times the draft sl
     REQUIRE((widths == std::vector<std::vector<std::int64_t>>{{6, 3}, {0, 0}, {0, 0}, {0, 0}}));
 }
 
-TEST_CASE("a table without drafts has no draft logits") {
+TEST_CASE("a table of an engine without a draft model has no draft hidden states") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    engine_shape shape = make_shape();
-    shape.draft_slots = 1;
     const std::vector<block_descriptor> descriptors = make_descriptors();
-    const request_table table = make_request_table(shape, descriptors, 11, at::kHalf, device);
-    REQUIRE(table.draft_logits.size(1) == 0);
-    REQUIRE(table.tokens.size(1) == 1);
+    const request_table table = make_request_table(make_shape(), descriptors, 0, at::kHalf, device);
+    REQUIRE(table.draft_hidden.size(1) == 0);
+}
+
+TEST_CASE("the table has the draft slots of its shape") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+    REQUIRE(table.draft_slots == 3);
 }
 
 }  // namespace pulsarlm::core::testing

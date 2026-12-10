@@ -12,7 +12,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <variant>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace pulsarlm::core::testing {
@@ -30,22 +31,62 @@ constexpr std::int64_t num_drafts = slots - 1;
 constexpr double tolerance = 1e-2;
 
 /*!
- * @brief A step of every request: its prefill chunk, and whether its first input token has no draft key yet.
+ * @brief The first input token of each request in the step after its prefix.
  */
-struct draft_step {
-    request_chunk chunk;
-    bool reads_hidden_state_block;
+const std::vector<std::int64_t> first_positions{21, 15, 24};
+
+/*!
+ * @brief A draft model that runs model and records every pass and its hidden states.
+ */
+class recording_draft_model final : public pulsarlm::draft_model {
+  public:
+    std::vector<std::pair<batch, at::Tensor>> passes;
+
+    explicit recording_draft_model(pulsarlm::draft_model& model)
+    : model(model) {}
+
+    std::span<const block_descriptor> block_descriptors() const override {
+        return this->model.block_descriptors();
+    }
+
+    model_output operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) override {
+        this->passes.emplace_back(pass, hidden);
+        return this->model(pass, hidden, stream);
+    }
+
+  private:
+    pulsarlm::draft_model& model;
 };
 
 /*!
- * @brief The draft tokens and draft logits of draft_sampler in one step, and those of draft passes that the test
- * builds on the host from the same blocks, on the host.
+ * @brief The draft tokens and draft logits of the drafting requests from draft_sampler::draft and from draft passes
+ * that the test builds on the host, and the number of input tokens of each request in each recorded pass, on the
+ * host.
  */
-struct step_drafts {
-    at::Tensor draft_tokens;  // int64 [requests, num_drafts]
-    at::Tensor draft_logits;  // [requests, num_drafts, vocabulary rows of this GPU]
+struct draft_result {
+    at::Tensor draft_tokens;  // int64 [drafting requests, num_drafts]
+    at::Tensor draft_logits;  // [drafting requests, num_drafts, vocabulary rows of this GPU]
     at::Tensor expected_tokens;
     at::Tensor expected_logits;
+    std::vector<std::vector<std::int64_t>> pass_token_counts;  // [passes][max_running_requests]
+};
+
+/*!
+ * @brief The inputs of the one pass of draft_sampler::write_keys and of the pass that the test builds on the host, on
+ * the host.
+ */
+struct key_pass_result {
+    std::size_t passes;
+    std::vector<std::int32_t> request_offsets;
+    std::vector<std::int32_t> expected_request_offsets;
+    std::vector<std::int64_t> token_ids;
+    std::vector<std::int64_t> expected_token_ids;
+    at::Tensor hidden;  // [kept tokens, draft hidden dim]
+    at::Tensor expected_hidden;
+    at::Tensor positions;  // int64 [2, max_running_requests], the history and the RoPE positions
+    at::Tensor expected_positions;
+    at::Tensor request_block_offsets;
+    at::Tensor expected_request_block_offsets;
 };
 
 sampling_inputs greedy_inputs() {
@@ -55,27 +96,43 @@ sampling_inputs greedy_inputs() {
     return make_inputs(temperatures, top_k, top_p, 1, 0);
 }
 
-/*!
- * @brief Runs the steps on the model of each of size ranks and drafts after each step with draft_sampler. Each step
- * keeps every input token, and the token after the chunk is the next prompt token. The expected drafts come from draft
- * passes built on the host: the first over the kept tokens and the next token, each with the hidden state of the token
- * before it, and the second over the first draft token with the draft model's hidden state.
- */
-std::vector<std::vector<step_drafts>> run(std::int64_t size, const std::vector<draft_step>& steps) {
-    const any_model_config config = make_config(full_model, std::nullopt);
-    const weight_map weights = model_weights(make_weights(full_model), at::kHalf, std::nullopt).first;
+model_schedule make_three_request_schedule() {
     model_schedule schedule = make_schedule();
     schedule.draft_slots = slots;
+    const at::Tensor tokens = at::randint(qwen3_5_fixtures::vocab_size, {history}, at::dtype(at::kLong));
+    schedule.tokens.emplace_back(tokens.data_ptr<std::int64_t>(), tokens.data_ptr<std::int64_t>() + history);
+    return schedule;
+}
+
+template <typename element_type> std::vector<element_type> host_vector(const at::Tensor& tensor) {
+    const at::Tensor host = tensor.cpu().contiguous();
+    return std::vector<element_type>(host.data_ptr<element_type>(), host.data_ptr<element_type>() + host.numel());
+}
+
+std::vector<std::int64_t> token_counts(const batch& pass) {
+    const std::vector<std::int32_t> offsets = host_vector<std::int32_t>(pass.request_offsets);
+    std::vector<std::int64_t> counts;
+    for (std::size_t request = 0; request + 1 < offsets.size(); request++) {
+        counts.push_back(offsets[request + 1] - offsets[request]);
+    }
+    return counts;
+}
+
+/*!
+ * @brief Runs body(schedule, modules, descriptors, lists, memory, comm, stream) on the model of each of size ranks.
+ */
+template <typename body_type> void on_every_model_rank(std::int64_t size, body_type body) {
+    const any_model_config config = make_config(full_model, std::nullopt);
+    const weight_map weights = model_weights(make_weights(full_model), at::kHalf, std::nullopt).first;
+    const model_schedule schedule = make_three_request_schedule();
     std::vector<weight_map> sliced;
     for (std::int64_t rank = 0; rank < size; rank++) {
         sliced.push_back(rank_weights(weights, rank, size, std::nullopt, false));
     }
     std::vector<communicator> communicators = make_communicators(size);
-    std::vector<std::vector<step_drafts>> results(static_cast<std::size_t>(size));
     c10::cuda::device_synchronize();
     on_every_rank(static_cast<std::size_t>(size), [&](std::size_t rank, c10::cuda::CUDAStream stream) {
-        communicator draft_comm = communicators[rank];
-        communicator reference_comm = communicators[rank];
+        const communicator comm = communicators[rank];
         model_modules modules = make_model(
             config,
             sliced[rank],
@@ -91,164 +148,246 @@ std::vector<std::vector<step_drafts>> run(std::int64_t size, const std::vector<d
         );
         const auto draft_descriptors = modules.draft_model->block_descriptors();
         descriptors.insert(descriptors.end(), draft_descriptors.begin(), draft_descriptors.end());
-        std::size_t hidden_state_layout = 0;
-        while (!std::holds_alternative<hidden_state_block_descriptor>(descriptors[hidden_state_layout])) {
-            hidden_state_layout++;
-        }
         const std::int64_t bytes = largest_block_bytes(descriptors);
         const ops::testing::block_lists
             lists = place_blocks(descriptors, schedule, bytes, static_cast<std::uint32_t>(rank) + 1);
         const ops::testing::block_memory memory(total_blocks(lists) * bytes);
-        draft_sampler
-            drafts(*modules.draft_model, *modules.lm_head, std::move(draft_comm), page_size, hidden_state_layout);
-        sampler greedy(std::move(reference_comm), modules.lm_head->vocab_rows(), noise_stream::draft);
-        const sampling_inputs sampling = greedy_inputs();
-        std::vector<at::Tensor> previous_hidden(requests);
+        body(rank, schedule, modules, descriptors, lists, memory, comm, stream);
+    });
+}
 
-        for (const draft_step& step : steps) {
-            const std::vector<request_chunk> chunks(requests, step.chunk);
-            model_batch batch = make_model_batch(descriptors, memory, lists, schedule, chunks);
-            const model_output output = (*modules.model)(batch.b, stream);
-            const auto [first, last] = step.chunk;
-            std::vector<std::int64_t> next_tokens(max_running_requests, 0);
-            std::vector<std::int64_t> accepted(max_running_requests, 0);
-            std::vector<std::int64_t> reads(max_running_requests, 0);
+/*!
+ * @brief The model_output::draft_hidden of the model for the token before first_positions[r] of each request r,
+ * after the model has run on the tokens before first_positions.
+ */
+at::Tensor run_prefixes(
+    const model_schedule& schedule,
+    model_modules& modules,
+    std::span<const block_descriptor> descriptors,
+    const ops::testing::block_lists& lists,
+    const ops::testing::block_memory& memory,
+    c10::cuda::CUDAStream stream
+) {
+    std::vector<request_chunk> chunks;
+    for (const std::int64_t position : first_positions) {
+        chunks.emplace_back(0, position);
+    }
+    const model_batch prefix = make_model_batch(descriptors, memory, lists, schedule, chunks);
+    const model_output output = (*modules.model)(prefix.b, stream);
+    std::vector<std::int64_t> last_rows;
+    for (std::size_t request = 0; request < first_positions.size(); request++) {
+        last_rows.push_back(prefix.request_offsets[request + 1] - 1);
+    }
+    return output.draft_hidden.index_select(0, ops::testing::int64_device(last_rows));
+}
+
+std::vector<draft_result> run_drafts(std::int64_t size, const std::vector<bool>& drafting) {
+    std::vector<draft_result> results(static_cast<std::size_t>(size));
+    on_every_model_rank(
+        size,
+        [&](std::size_t rank,
+            const model_schedule& schedule,
+            model_modules& modules,
+            std::span<const block_descriptor> descriptors,
+            const ops::testing::block_lists& lists,
+            const ops::testing::block_memory& memory,
+            const communicator& comm,
+            c10::cuda::CUDAStream stream) {
+            const at::Tensor hidden = run_prefixes(schedule, modules, descriptors, lists, memory, stream);
+            const auto requests = static_cast<std::int64_t>(first_positions.size());
+            std::vector<request_chunk> step_chunks;
+            std::vector<std::int64_t> next_tokens;
+            std::vector<std::int64_t> drafts;
+            std::vector<std::int64_t> drafting_requests;
             for (std::int64_t request = 0; request < requests; request++) {
-                next_tokens[static_cast<std::size_t>(request)] = schedule.tokens[static_cast<std::size_t>(request)]
-                                                                                [static_cast<std::size_t>(last)];
-                accepted[static_cast<std::size_t>(request)] = last - first - 1;
-                reads[static_cast<std::size_t>(request)] = step.reads_hidden_state_block ? 1 : 0;
+                const auto index = static_cast<std::size_t>(request);
+                const std::int64_t first = first_positions[index];
+                step_chunks.emplace_back(first, first + 1 + (drafting[index] ? num_drafts : 0));
+                next_tokens.push_back(schedule.tokens[index][static_cast<std::size_t>(first)]);
+                drafts.push_back(drafting[index] ? 1 : 0);
+                if (drafting[index]) {
+                    drafting_requests.push_back(request);
+                }
             }
+            const model_batch step = make_model_batch(descriptors, memory, lists, schedule, step_chunks);
+            const at::Tensor drafting_rows = ops::testing::int64_device(drafting_requests);
+            const sampling_inputs sampling = greedy_inputs();
+
             const at::Tensor saved = memory.bytes().clone();
-            const draft_output drafted = drafts(
-                batch.b,
-                draft_inputs{
-                    .draft_hidden = output.draft_hidden,
-                    .next_tokens = ops::testing::int64_device(next_tokens),
-                    .accepted_count = ops::testing::int32_device(accepted),
-                    .reads_hidden_state_block = ops::testing::int64_device(reads).to(at::kBool),
-                },
+            recording_draft_model recorder(*modules.draft_model);
+            draft_sampler drafter(recorder, *modules.lm_head, communicator(comm), page_size);
+            const draft_output drafted = drafter.draft(
+                step.b,
+                ops::testing::int64_device(next_tokens),
+                hidden,
+                ops::testing::int64_device(drafts).to(at::kBool),
                 sampling,
                 num_drafts,
                 stream
             );
-            step_drafts result{
-                .draft_tokens = drafted.draft_tokens.narrow(0, 0, requests).cpu(),
-                .draft_logits = drafted.draft_logits.narrow(0, 0, requests).cpu().to(at::kFloat),
+            draft_result result{
+                .draft_tokens = drafted.draft_tokens.index_select(0, drafting_rows).cpu(),
+                .draft_logits = drafted.draft_logits.index_select(0, drafting_rows).cpu().to(at::kFloat),
                 .expected_tokens = at::Tensor(),
                 .expected_logits = at::Tensor(),
+                .pass_token_counts = {},
             };
+            for (const auto& [pass, pass_hidden] : recorder.passes) {
+                result.pass_token_counts.push_back(token_counts(pass));
+            }
 
             memory.bytes().copy_(saved);
-            const std::int64_t pass_first = step.reads_hidden_state_block ? first : first + 1;
-            model_batch pass = make_model_batch(
-                descriptors,
-                memory,
-                lists,
-                schedule,
-                std::vector<request_chunk>(requests, request_chunk{pass_first, last + 1})
-            );
-            at::Tensor hidden = at::zeros(
-                {pass.b.request_token_ids.size(0), hidden_dim},
-                output.draft_hidden.options()
-            );
-            for (std::int64_t request = 0; request < requests; request++) {
-                const std::int64_t row = pass.request_offsets[static_cast<std::size_t>(request)];
-                const std::int64_t step_row = batch.request_offsets[static_cast<std::size_t>(request)];
-                if (step.reads_hidden_state_block) {
-                    if (first > 0) {
-                        hidden[row].copy_(previous_hidden[static_cast<std::size_t>(request)]);
-                    }
-                    hidden.narrow(0, row + 1, last - first)
-                        .copy_(output.draft_hidden.narrow(0, step_row, last - first));
-                } else {
-                    hidden.narrow(0, row, last - first).copy_(output.draft_hidden.narrow(0, step_row, last - first));
-                }
-                previous_hidden[static_cast<std::size_t>(request)] = output.draft_hidden[step_row + last - first - 1]
-                                                                         .clone();
-            }
+            sampler greedy(communicator(comm), modules.lm_head->vocab_rows(), noise_stream::draft);
             model_schedule drafted_schedule = schedule;
+            at::Tensor previous_hidden = hidden;
             std::vector<at::Tensor> expected_tokens;
             std::vector<at::Tensor> expected_logits;
-            at::Tensor pass_hidden = hidden;
             for (std::int64_t draft = 0; draft < num_drafts; draft++) {
-                const model_output passed = (*modules.draft_model)(pass.b, pass_hidden, stream);
-                std::vector<std::int64_t> last_rows(max_running_requests, 0);
+                std::vector<request_chunk> chunks;
                 for (std::int64_t request = 0; request < requests; request++) {
-                    last_rows[static_cast<std::size_t>(
-                        request
-                    )] = pass.request_offsets[static_cast<std::size_t>(request) + 1] - 1;
+                    const auto index = static_cast<std::size_t>(request);
+                    const std::int64_t first = first_positions[index] + (drafting[index] ? draft : 0);
+                    chunks.emplace_back(first, drafting[index] ? first + 1 : first);
                 }
-                const at::Tensor rows = ops::testing::int64_device(last_rows);
-                const at::Tensor logits = (*modules.lm_head)(passed.hidden, rows, stream);
+                const model_batch pass = make_model_batch(descriptors, memory, lists, drafted_schedule, chunks);
+                at::Tensor pass_hidden = at::zeros({pass.b.request_token_ids.size(0), hidden_dim}, hidden.options());
+                std::vector<std::int64_t> rows(max_running_requests, 0);
+                for (const std::int64_t request : drafting_requests) {
+                    const std::int64_t row = pass.request_offsets[static_cast<std::size_t>(request)];
+                    pass_hidden[row].copy_(previous_hidden[request]);
+                    rows[static_cast<std::size_t>(request)] = row;
+                }
+                const model_output passed = (*modules.draft_model)(pass.b, pass_hidden, stream);
+                const at::Tensor row_indices = ops::testing::int64_device(rows);
+                const at::Tensor logits = (*modules.lm_head)(passed.hidden, row_indices, stream);
                 sampling_inputs counted = sampling;
                 counted.draws = sampling.draws.clone();
-                counted.draws[1] += last - first + draft;
+                counted.draws[1] += draft;
                 const at::Tensor tokens = greedy(logits, counted, stream);
-                expected_tokens.push_back(tokens.narrow(0, 0, requests).cpu());
-                expected_logits.push_back(logits.narrow(0, 0, requests).cpu().to(at::kFloat));
-                const at::Tensor host_tokens = tokens.cpu();
-                for (std::int64_t request = 0; request < requests; request++) {
+                expected_tokens.push_back(tokens.index_select(0, drafting_rows).cpu());
+                expected_logits.push_back(logits.index_select(0, drafting_rows).cpu().to(at::kFloat));
+                const std::vector<std::int64_t> host_tokens = host_vector<std::int64_t>(tokens);
+                for (const std::int64_t request : drafting_requests) {
+                    const auto index = static_cast<std::size_t>(request);
                     drafted_schedule
-                        .tokens[static_cast<std::size_t>(request)]
-                               [static_cast<std::size_t>(last + 1 + draft)] = host_tokens[request].item<std::int64_t>();
+                        .tokens[index]
+                               [static_cast<std::size_t>(first_positions[index] + draft + 1)] = host_tokens[index];
                 }
-                pass = make_model_batch(
-                    descriptors,
-                    memory,
-                    lists,
-                    drafted_schedule,
-                    std::vector<request_chunk>(requests, request_chunk{last + 1 + draft, last + 2 + draft})
-                );
-                pass_hidden = passed.draft_hidden.index_select(0, rows.narrow(0, 0, requests));
-                pass_hidden = at::cat(
-                    {pass_hidden,
-                     at::zeros({pass.b.request_token_ids.size(0) - requests, hidden_dim}, pass_hidden.options())}
-                );
+                previous_hidden = passed.draft_hidden.index_select(0, row_indices);
             }
             result.expected_tokens = at::stack(expected_tokens, 1);
             result.expected_logits = at::stack(expected_logits, 1);
-            results[rank].push_back(result);
+            results[rank] = result;
         }
-    });
+    );
     return results;
 }
 
-void check(const std::vector<std::vector<step_drafts>>& results) {
-    for (std::size_t rank = 0; rank < results.size(); rank++) {
-        CAPTURE(rank);
-        for (std::size_t step = 0; step < results[rank].size(); step++) {
-            CAPTURE(step);
-            const step_drafts& drafts = results[rank][step];
-            CHECK(at::equal(drafts.draft_tokens, drafts.expected_tokens));
-            const std::int64_t columns = drafts.expected_logits.size(2);
-            CHECK(max_relative_error(drafts.draft_logits.narrow(2, 0, columns), drafts.expected_logits) < tolerance);
+key_pass_result run_key_pass(
+    const model_schedule& schedule,
+    model_modules& modules,
+    std::span<const block_descriptor> descriptors,
+    const ops::testing::block_lists& lists,
+    const ops::testing::block_memory& memory,
+    const communicator& comm,
+    c10::cuda::CUDAStream stream
+) {
+    const at::Tensor hidden = run_prefixes(schedule, modules, descriptors, lists, memory, stream);
+    const std::vector<request_chunk> step_chunks{{21, 24}, {15, 16}, {24, 24}};
+    const std::vector<std::int64_t> kept_counts{2, 1, 0};
+    const model_batch step = make_model_batch(descriptors, memory, lists, schedule, step_chunks);
+    const model_output output = (*modules.model)(step.b, stream);
+
+    recording_draft_model recorder(*modules.draft_model);
+    draft_sampler drafter(recorder, *modules.lm_head, communicator(comm), page_size);
+    drafter.write_keys(step.b, output.draft_hidden, hidden, ops::testing::int32_device(kept_counts), stream);
+
+    const std::int64_t step_row = step.request_offsets[0];
+    const at::Tensor expected_hidden = at::stack({hidden[0], output.draft_hidden[step_row], hidden[1]});
+    const std::vector<std::int64_t> expected_token_ids{
+        schedule.tokens[0][21],
+        schedule.tokens[0][22],
+        schedule.tokens[1][15],
+    };
+    const auto kept_tokens = static_cast<std::int64_t>(expected_token_ids.size());
+    const auto& [pass, pass_hidden] = recorder.passes.front();
+    return key_pass_result{
+        .passes = recorder.passes.size(),
+        .request_offsets = host_vector<std::int32_t>(pass.request_offsets),
+        .expected_request_offsets = {0, 2, 3, 3},
+        .token_ids = host_vector<std::int64_t>(pass.request_token_ids.narrow(0, 0, kept_tokens)),
+        .expected_token_ids = expected_token_ids,
+        .hidden = pass_hidden.narrow(0, 0, kept_tokens).cpu(),
+        .expected_hidden = expected_hidden.cpu(),
+        .positions = at::stack({pass.request_history_positions, pass.request_rope_positions}).cpu(),
+        .expected_positions = at::stack({step.b.request_history_positions, step.b.request_rope_positions}).cpu(),
+        .request_block_offsets = pass.request_block_offsets.cpu(),
+        .expected_request_block_offsets = step.b.request_block_offsets.cpu(),
+    };
+}
+
+std::vector<key_pass_result> run_key_passes(std::int64_t size) {
+    std::vector<key_pass_result> results(static_cast<std::size_t>(size));
+    on_every_model_rank(
+        size,
+        [&](std::size_t rank,
+            const model_schedule& schedule,
+            model_modules& modules,
+            std::span<const block_descriptor> descriptors,
+            const ops::testing::block_lists& lists,
+            const ops::testing::block_memory& memory,
+            const communicator& comm,
+            c10::cuda::CUDAStream stream) {
+            results[rank] = run_key_pass(schedule, modules, descriptors, lists, memory, comm, stream);
         }
-    }
+    );
+    return results;
 }
 
 }  // namespace
 
-TEST_CASE("draft_sampler drafts after a prefill chunk as draft passes built on the host", "[core][cuda]") {
+TEST_CASE(
+    "draft_sampler drafts from the next token and the hidden state of each request as draft passes built on the host",
+    "[core][cuda]"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
-    check(run(size, {draft_step{.chunk = {0, 21}, .reads_hidden_state_block = true}}));
+    const std::vector<std::vector<std::int64_t>> expected_pass_token_counts(num_drafts, {0, 1, 1});
+
+    const std::vector<draft_result> results = run_drafts(size, {false, true, true});
+
+    for (std::size_t rank = 0; rank < results.size(); rank++) {
+        CAPTURE(rank);
+        const draft_result& result = results[rank];
+        CHECK(at::equal(result.draft_tokens, result.expected_tokens));
+        const std::int64_t columns = result.expected_logits.size(2);
+        CHECK(max_relative_error(result.draft_logits.narrow(2, 0, columns), result.expected_logits) < tolerance);
+        CHECK((result.pass_token_counts == expected_pass_token_counts));
+    }
 }
 
-TEST_CASE("draft_sampler drafts after a resume from the hidden state block of the page before", "[core][cuda]") {
+TEST_CASE("draft_sampler writes the keys of the kept tokens from the hidden states of the model", "[core][cuda]") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::int64_t size = GENERATE(1, 2, 4);
     CAPTURE(size);
-    check(
-        run(size,
-            {draft_step{.chunk = {0, 16}, .reads_hidden_state_block = true},
-             draft_step{.chunk = {16, 21}, .reads_hidden_state_block = true}})
-    );
+
+    const std::vector<key_pass_result> results = run_key_passes(size);
+
+    for (std::size_t rank = 0; rank < results.size(); rank++) {
+        CAPTURE(rank);
+        const key_pass_result& result = results[rank];
+        REQUIRE(result.passes == 1);
+        CHECK((result.request_offsets == result.expected_request_offsets));
+        CHECK((result.token_ids == result.expected_token_ids));
+        CHECK(at::equal(result.hidden, result.expected_hidden));
+        CHECK(at::equal(result.positions, result.expected_positions));
+        CHECK(at::equal(result.request_block_offsets, result.expected_request_block_offsets));
+    }
 }
 
 }  // namespace pulsarlm::core::testing

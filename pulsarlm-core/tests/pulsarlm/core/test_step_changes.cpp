@@ -39,7 +39,6 @@ std::vector<block_descriptor> make_descriptors() {
 std::vector<at::Tensor> parts_in_buffer_order(const step_changes& changes) {
     return std::vector<at::Tensor>{
         changes.prefill_tokens,
-        changes.next_prefill_tokens,
         changes.appended_block_ptrs,
         changes.replaced_block_ptrs,
         changes.request_slot_ids,
@@ -52,8 +51,8 @@ std::vector<at::Tensor> parts_in_buffer_order(const step_changes& changes) {
         changes.replaced_block_slots,
         changes.replaced_block_indices,
         changes.reads_table_tokens,
+        changes.drafts,
         changes.generates,
-        changes.reads_hidden_state_block,
     };
 }
 
@@ -71,13 +70,12 @@ TEST_CASE("the parts of the changes have the sizes of their size bucket") {
     const step_changes changes = make_step_changes(make_shape(), descriptors, 24, device);
 
     REQUIRE((changes.prefill_tokens.sizes() == at::IntArrayRef{24}));
-    REQUIRE((changes.next_prefill_tokens.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.request_slot_ids.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.input_token_counts.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.written_block_counts.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.reads_table_tokens.sizes() == at::IntArrayRef{4}));
+    REQUIRE((changes.drafts.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.generates.sizes() == at::IntArrayRef{4}));
-    REQUIRE((changes.reads_hidden_state_block.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.appended_block_slots.sizes() == at::IntArrayRef{18}));
     REQUIRE((changes.appended_block_layouts.sizes() == at::IntArrayRef{18}));
     REQUIRE((changes.appended_block_offsets.sizes() == at::IntArrayRef{18}));
@@ -97,7 +95,6 @@ TEST_CASE("the parts of the changes have their dtypes") {
 
     REQUIRE(changes.buffer.scalar_type() == at::kByte);
     REQUIRE(changes.prefill_tokens.scalar_type() == at::kLong);
-    REQUIRE(changes.next_prefill_tokens.scalar_type() == at::kLong);
     REQUIRE(changes.appended_block_ptrs.scalar_type() == at::kLong);
     REQUIRE(changes.replaced_block_ptrs.scalar_type() == at::kLong);
     REQUIRE(changes.request_slot_ids.scalar_type() == at::kInt);
@@ -110,8 +107,8 @@ TEST_CASE("the parts of the changes have their dtypes") {
     REQUIRE(changes.replaced_block_slots.scalar_type() == at::kInt);
     REQUIRE(changes.replaced_block_indices.scalar_type() == at::kInt);
     REQUIRE(changes.reads_table_tokens.scalar_type() == at::kBool);
+    REQUIRE(changes.drafts.scalar_type() == at::kBool);
     REQUIRE(changes.generates.scalar_type() == at::kBool);
-    REQUIRE(changes.reads_hidden_state_block.scalar_type() == at::kBool);
 }
 
 TEST_CASE("the buffer contains the parts one after another") {
@@ -126,10 +123,9 @@ TEST_CASE("the buffer contains the parts one after another") {
         offsets.push_back(byte_offset(part, changes.buffer));
     }
     REQUIRE(
-        (offsets ==
-         std::vector<std::int64_t>{0, 192, 224, 368, 432, 448, 464, 480, 552, 624, 696, 768, 800, 832, 836, 840})
+        (offsets == std::vector<std::int64_t>{0, 192, 336, 400, 416, 432, 448, 520, 592, 664, 736, 768, 800, 804, 808})
     );
-    REQUIRE(changes.buffer.numel() == 848);
+    REQUIRE(changes.buffer.numel() == 816);
 }
 
 TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has padding at its end") {
@@ -139,10 +135,8 @@ TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has
     const std::vector<block_descriptor> descriptors = make_descriptors();
     const step_changes changes = make_step_changes(make_shape(), descriptors, 1, device);
 
-    REQUIRE(
-        byte_offset(changes.reads_hidden_state_block, changes.buffer) + changes.reads_hidden_state_block.numel() == 588
-    );
-    REQUIRE(changes.buffer.numel() == 592);
+    REQUIRE(byte_offset(changes.generates, changes.buffer) + changes.generates.numel() == 556);
+    REQUIRE(changes.buffer.numel() == 560);
     REQUIRE(changes.buffer.numel() % 16 == 0);
 }
 
@@ -179,7 +173,7 @@ TEST_CASE("a write to a part changes the buffer") {
     changes.input_token_counts.fill_(7);
 
     std::vector<std::int32_t> counts(4);
-    std::memcpy(counts.data(), changes.buffer.data_ptr<std::uint8_t>() + 448, counts.size() * sizeof(std::int32_t));
+    std::memcpy(counts.data(), changes.buffer.data_ptr<std::uint8_t>() + 416, counts.size() * sizeof(std::int32_t));
     REQUIRE((counts == std::vector<std::int32_t>{7, 7, 7, 7}));
     REQUIRE(at::any(changes.buffer != 0).item<bool>());
 }
@@ -195,13 +189,14 @@ TEST_CASE("a copy of the host buffer to the GPU buffer copies every part") {
     host.prefill_tokens.fill_(5);
     host.appended_block_ptrs.fill_(9);
     host.request_slot_ids.fill_(3);
-    host.generates.fill_(true);
+    host.drafts.fill_(true);
     gpu.buffer.copy_(host.buffer);
 
     REQUIRE(at::all(gpu.prefill_tokens == 5).item<bool>());
     REQUIRE(at::all(gpu.appended_block_ptrs == 9).item<bool>());
     REQUIRE(at::all(gpu.request_slot_ids == 3).item<bool>());
-    REQUIRE(at::all(gpu.generates).item<bool>());
+    REQUIRE(at::all(gpu.drafts).item<bool>());
+    REQUIRE_FALSE(at::any(gpu.generates).item<bool>());
     REQUIRE(at::all(gpu.input_token_counts == 0).item<bool>());
 }
 

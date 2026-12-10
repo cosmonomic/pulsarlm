@@ -118,11 +118,13 @@ void write_requests(
     const std::vector<std::int32_t>& slots,
     const std::vector<std::int32_t>& input_token_counts,
     const std::vector<std::uint8_t>& reads_table_tokens,
+    const std::vector<std::uint8_t>& drafts,
     const std::vector<std::int32_t>& written_block_counts
 ) {
     assign(changes.request_slot_ids, slots);
     assign(changes.input_token_counts, input_token_counts);
     assign(changes.reads_table_tokens, reads_table_tokens);
+    assign(changes.drafts, drafts);
     changes.generates.fill_(true);
     assign(changes.written_block_counts, written_block_counts);
 }
@@ -174,7 +176,6 @@ batch make_reference_batch(const request_table& table, const step_changes& chang
     const std::int64_t requests = table.block_counts.size(0) - 1;
     const std::int64_t layouts = table.block_counts.size(1);
     const std::int64_t slot_blocks = table.block_ptrs.size(1);
-    const std::int64_t draft_slots = table.tokens.size(1);
     const std::int64_t tokens = changes.prefill_tokens.size(0);
 
     const std::vector<std::int64_t> block_ptrs = host_copy<std::int64_t>(table.block_ptrs);
@@ -215,8 +216,7 @@ batch make_reference_batch(const request_table& table, const step_changes& chang
         r = std::min(r, requests - 1);
         const std::int64_t i = p - request_offsets[r];
         if (reads_table_tokens[r]) {
-            const std::int64_t column = std::min(std::max(i, std::int64_t{0}), draft_slots - 1);
-            request_token_ids.push_back(table_tokens[slots[r] * draft_slots + column]);
+            request_token_ids.push_back(i == 0 ? table_tokens[slots[r]] : 0);
         } else {
             request_token_ids.push_back(prefill_tokens[p]);
         }
@@ -349,13 +349,13 @@ request_table make_step_table() {
     }
     assign(table.history_positions, std::vector<std::int64_t>{10, 20, 30, 0});
     assign(table.rope_positions, std::vector<std::int64_t>{11, 21, 31, 0});
-    assign(table.tokens, std::vector<std::int64_t>{100, 200, 101, 201, 102, 202, 0, 0});
+    assign(table.tokens, std::vector<std::int64_t>{100, 101, 102, 0});
     return table;
 }
 
 step_changes make_step_changes_of_three_requests() {
     step_changes changes = make_padding_changes();
-    write_requests(changes, {2, 0, 1}, {5, 1, 2}, {0, 1, 1}, {2, 1, 1});
+    write_requests(changes, {2, 0, 1}, {5, 1, 2}, {0, 1, 1}, {0, 0, 1}, {2, 1, 1});
     assign(changes.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 0, 0, 0});
     return changes;
 }
@@ -485,7 +485,7 @@ TEST_CASE("the batch of a step with a prefill chunk, a decode and a verify equal
     REQUIRE((host_copy<std::int32_t>(step_batch.request_offsets) == std::vector<std::int32_t>{0, 5, 6, 8}));
     REQUIRE(
         (first_entries<std::int64_t>(step_batch.request_token_ids, 8) ==
-         std::vector<std::int64_t>{1, 2, 3, 4, 5, 100, 101, 201})
+         std::vector<std::int64_t>{1, 2, 3, 4, 5, 100, 101, 0})
     );
     REQUIRE((host_copy<std::int64_t>(step_batch.request_history_positions) == std::vector<std::int64_t>{30, 10, 20}));
     REQUIRE((sequence_offsets_row(step_batch, 0) == std::vector<std::int32_t>{0, 3, 4, 6}));
@@ -529,7 +529,7 @@ TEST_CASE("a step with fewer requests than slots gives the missing requests no t
     }
     const request_table table = make_step_table();
     const step_changes changes = make_padding_changes();
-    write_requests(changes, {1, scratch_slot, scratch_slot}, {1, 0, 0}, {1, 0, 0}, {1, 0, 0});
+    write_requests(changes, {1, scratch_slot, scratch_slot}, {1, 0, 0}, {1, 0, 0}, {0, 0, 0}, {1, 0, 0});
 
     const batch step_batch = make_batch(table, changes, c10::cuda::getCurrentCUDAStream());
 
@@ -549,7 +549,7 @@ TEST_CASE("the batch after applied changes contains the appended blocks") {
     request_table table = make_step_table();
     const step_changes changes = make_padding_changes();
     write_appended_blocks(changes, {1}, {0}, {0}, {7777}, {8});
-    write_requests(changes, {1, scratch_slot, scratch_slot}, {1, 0, 0}, {1, 0, 0}, {1, 0, 0});
+    write_requests(changes, {1, scratch_slot, scratch_slot}, {1, 0, 0}, {1, 0, 0}, {0, 0, 0}, {1, 0, 0});
 
     apply_step_changes(table, changes, c10::cuda::getCurrentCUDAStream());
     const batch step_batch = make_batch(table, changes, c10::cuda::getCurrentCUDAStream());

@@ -88,6 +88,11 @@ class successor_head final : public pulsarlm::lm_head {
  */
 class successor_draft_model final : public pulsarlm::draft_model {
   public:
+    /*!
+     * @brief The batch of every pass that the draft model received, in the order of the passes.
+     */
+    std::vector<batch> passes;
+
     explicit successor_draft_model(std::int64_t step)
     : step(step) {}
 
@@ -97,6 +102,7 @@ class successor_draft_model final : public pulsarlm::draft_model {
 
     model_output operator()(const batch& pass, const at::Tensor&, c10::cuda::CUDAStream stream) override {
         c10::cuda::CUDAStreamGuard guard(stream);
+        this->passes.push_back(pass);
         const at::Tensor drafted_hidden = one_hot_tokens(pass.request_token_ids + (this->step - 1));
         const at::Tensor no_mass = at::empty({0}, drafted_hidden.options());
         return model_output{
@@ -130,13 +136,9 @@ inline engine_shape step_shape() {
 
 /*!
  * @brief A draft sampler on one GPU with the page size of step_shape().
- *
- * @param hidden_state_layout The position of the layout that the draft sampler reads hidden states from. A request
- * that reads no hidden state block reads nothing from that layout.
  */
-inline draft_sampler
-make_single_gpu_drafter(successor_draft_model& model, successor_head& head, std::size_t hidden_state_layout) {
-    return draft_sampler(model, head, communicator(), step_shape().page_size, hidden_state_layout);
+inline draft_sampler make_single_gpu_drafter(successor_draft_model& model, successor_head& head) {
+    return draft_sampler(model, head, communicator(), step_shape().page_size);
 }
 
 template <typename element_type> void assign(const at::Tensor& part, const std::vector<element_type>& values) {
