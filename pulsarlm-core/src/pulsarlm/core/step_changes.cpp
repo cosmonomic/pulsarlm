@@ -75,7 +75,7 @@ step_changes make_step_changes(
     );
 
     const std::int64_t used_bytes = 8 * (prefill_token_count + requests + appended_blocks + replaced_blocks) +
-        4 * (3 * requests + 4 * appended_blocks + 2 * replaced_blocks) + 2 * requests;
+        4 * (3 * requests + 4 * appended_blocks + 2 * replaced_blocks) + 3 * requests;
     const std::int64_t buffer_bytes = (used_bytes + 15) / 16 * 16;
     at::Tensor buffer = make_zero_buffer(buffer_bytes, device);
 
@@ -102,6 +102,7 @@ step_changes make_step_changes(
     at::Tensor replaced_block_indices = take_part(replaced_blocks, at::kInt);
     at::Tensor reads_table_tokens = take_part(requests, at::kBool);
     at::Tensor generates = take_part(requests, at::kBool);
+    at::Tensor reads_hidden_state_block = take_part(requests, at::kBool);
     assert(end == used_bytes);
 
     return step_changes{
@@ -110,6 +111,7 @@ step_changes make_step_changes(
         .input_token_counts = std::move(input_token_counts),
         .reads_table_tokens = std::move(reads_table_tokens),
         .generates = std::move(generates),
+        .reads_hidden_state_block = std::move(reads_hidden_state_block),
         .prefill_tokens = std::move(prefill_tokens),
         .next_prefill_tokens = std::move(next_prefill_tokens),
         .written_block_counts = std::move(written_block_counts),

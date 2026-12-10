@@ -46,6 +46,8 @@ struct step_output {
  * tokens.
  * @param num_drafts The number of draft tokens that the step samples for each request that generates.
  * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
+ * @pre The step has at least one request, and every request of the step has at least one input token and at least
+ * one remaining token.
  * @pre num_drafts is at most the draft slots of table minus 1, and 0 when drafter is null.
  */
 step_output queue_step(
