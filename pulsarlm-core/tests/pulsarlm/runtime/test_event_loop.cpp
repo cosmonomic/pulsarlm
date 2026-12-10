@@ -20,12 +20,17 @@
 
 namespace {
 
+using pulsarlm::attempt_error;
 using pulsarlm::event;
 using pulsarlm::event_loop;
 using pulsarlm::external_task;
+using pulsarlm::retry;
+using pulsarlm::retry_error;
+using pulsarlm::retry_policy;
 using pulsarlm::semaphore;
 using pulsarlm::semaphore_guard;
 using pulsarlm::shared_task;
+using pulsarlm::sleep_for;
 using pulsarlm::task;
 using pulsarlm::timeout;
 
@@ -374,6 +379,281 @@ task<void> wait_for_two_timeouts(bool* late_requested_at_early, bool* completed)
         co_await pulsarlm::yield();
     }
     *completed = true;
+    stop_current();
+}
+
+task<void> sleep_for_duration(std::chrono::steady_clock::duration* elapsed) {
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    co_await sleep_for(std::chrono::milliseconds(20), std::stop_token{});
+    *elapsed = std::chrono::steady_clock::now() - start;
+    stop_current();
+}
+
+task<void> sleep_until_cancellation(std::chrono::steady_clock::duration* elapsed) {
+    std::stop_source source;
+    timeout early(std::chrono::milliseconds(20), std::stop_token{});
+    std::stop_callback request(early.token(), [&source] { source.request_stop(); });
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    co_await sleep_for(std::chrono::hours(1), source.get_token());
+    *elapsed = std::chrono::steady_clock::now() - start;
+    stop_current();
+}
+
+task<void> sleep_after_cancellation(std::chrono::steady_clock::duration* elapsed) {
+    std::stop_source source;
+    source.request_stop();
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    co_await sleep_for(std::chrono::hours(1), source.get_token());
+    *elapsed = std::chrono::steady_clock::now() - start;
+    stop_current();
+}
+
+task<void> retry_until_third_attempt(
+    std::expected<int, retry_error<int>>* result,
+    std::size_t* attempt_count,
+    std::chrono::steady_clock::duration* elapsed
+) {
+    retry_policy policy{
+        .attempts = 4,
+        .attempt_timeout = std::chrono::milliseconds(50),
+        .first_delay = std::chrono::milliseconds(10),
+        .max_delay = std::chrono::milliseconds(20)
+    };
+    std::size_t count = 0;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    *result = co_await retry(
+        policy,
+        std::stop_token{},
+        [&count](std::stop_token) -> task<std::expected<int, attempt_error<int>>> {
+            count++;
+            if (count < 3) {
+                co_return std::unexpected(attempt_error<int>{.error = static_cast<int>(count), .retryable = true});
+            }
+            co_return 7;
+        }
+    );
+    *elapsed = std::chrono::steady_clock::now() - start;
+    *attempt_count = count;
+    stop_current();
+}
+
+task<void> retry_without_value(
+    std::expected<int, retry_error<int>>* result,
+    std::size_t* attempt_count,
+    std::chrono::steady_clock::duration* elapsed
+) {
+    retry_policy policy{
+        .attempts = 4,
+        .attempt_timeout = std::chrono::milliseconds(50),
+        .first_delay = std::chrono::milliseconds(10),
+        .max_delay = std::chrono::milliseconds(20)
+    };
+    std::size_t count = 0;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    *result = co_await retry(
+        policy,
+        std::stop_token{},
+        [&count](std::stop_token) -> task<std::expected<int, attempt_error<int>>> {
+            count++;
+            co_return std::unexpected(attempt_error<int>{.error = static_cast<int>(count), .retryable = true});
+        }
+    );
+    *elapsed = std::chrono::steady_clock::now() - start;
+    *attempt_count = count;
+    stop_current();
+}
+
+task<void> retry_until_attempt_timeouts(
+    std::expected<int, retry_error<int>>* result,
+    std::size_t* attempt_count,
+    std::vector<bool>* requested_at_start,
+    std::chrono::steady_clock::duration* elapsed
+) {
+    retry_policy policy{
+        .attempts = 2,
+        .attempt_timeout = std::chrono::milliseconds(20),
+        .first_delay = std::chrono::milliseconds(1),
+        .max_delay = std::chrono::milliseconds(1)
+    };
+    std::size_t count = 0;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    *result = co_await retry(
+        policy,
+        std::stop_token{},
+        [&count,
+         requested_at_start](std::stop_token attempt_cancellation) -> task<std::expected<int, attempt_error<int>>> {
+            count++;
+            requested_at_start->push_back(attempt_cancellation.stop_requested());
+            co_await sleep_for(std::chrono::hours(1), attempt_cancellation);
+            co_return std::unexpected(attempt_error<int>{.error = static_cast<int>(count), .retryable = true});
+        }
+    );
+    *elapsed = std::chrono::steady_clock::now() - start;
+    *attempt_count = count;
+    stop_current();
+}
+
+task<void> retry_cancelled_during_attempt(std::expected<int, retry_error<int>>* result, std::size_t* attempt_count) {
+    retry_policy policy{
+        .attempts = 4,
+        .attempt_timeout = std::chrono::milliseconds(50),
+        .first_delay = std::chrono::milliseconds(10),
+        .max_delay = std::chrono::milliseconds(20)
+    };
+    std::stop_source source;
+    std::size_t count = 0;
+    *result = co_await retry(
+        policy,
+        source.get_token(),
+        [&count, &source](std::stop_token) -> task<std::expected<int, attempt_error<int>>> {
+            count++;
+            source.request_stop();
+            co_return std::unexpected(attempt_error<int>{.error = 1, .retryable = true});
+        }
+    );
+    *attempt_count = count;
+    stop_current();
+}
+
+task<void> retry_cancelled_during_wait(
+    std::expected<int, retry_error<int>>* result,
+    std::size_t* attempt_count,
+    std::chrono::steady_clock::duration* elapsed
+) {
+    retry_policy policy{
+        .attempts = 3,
+        .attempt_timeout = std::chrono::milliseconds(50),
+        .first_delay = std::chrono::hours(1),
+        .max_delay = std::chrono::hours(1)
+    };
+    std::stop_source source;
+    timeout early(std::chrono::milliseconds(20), std::stop_token{});
+    std::stop_callback request(early.token(), [&source] { source.request_stop(); });
+    std::size_t count = 0;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    *result = co_await retry(
+        policy,
+        source.get_token(),
+        [&count](std::stop_token) -> task<std::expected<int, attempt_error<int>>> {
+            count++;
+            co_return std::unexpected(attempt_error<int>{.error = 1, .retryable = true});
+        }
+    );
+    *elapsed = std::chrono::steady_clock::now() - start;
+    *attempt_count = count;
+    stop_current();
+}
+
+task<void> retry_cancelled_before(std::expected<int, retry_error<int>>* result, std::size_t* attempt_count) {
+    retry_policy policy{
+        .attempts = 4,
+        .attempt_timeout = std::chrono::milliseconds(50),
+        .first_delay = std::chrono::milliseconds(10),
+        .max_delay = std::chrono::milliseconds(20)
+    };
+    std::stop_source source;
+    source.request_stop();
+    std::size_t count = 0;
+    *result = co_await retry(
+        policy,
+        source.get_token(),
+        [&count](std::stop_token) -> task<std::expected<int, attempt_error<int>>> {
+            count++;
+            co_return std::unexpected(attempt_error<int>{.error = 1, .retryable = true});
+        }
+    );
+    *attempt_count = count;
+    stop_current();
+}
+
+task<void>
+retry_error_value(std::expected<std::expected<int, int>, retry_error<int>>* result, std::size_t* attempt_count) {
+    retry_policy policy{
+        .attempts = 4,
+        .attempt_timeout = std::chrono::milliseconds(50),
+        .first_delay = std::chrono::milliseconds(10),
+        .max_delay = std::chrono::milliseconds(20)
+    };
+    std::size_t count = 0;
+    *result = co_await retry(
+        policy,
+        std::stop_token{},
+        [&count](std::stop_token) -> task<std::expected<std::expected<int, int>, attempt_error<int>>> {
+            count++;
+            co_return std::expected<std::expected<int, int>, attempt_error<int>>(std::in_place, std::unexpected(5));
+        }
+    );
+    *attempt_count = count;
+    stop_current();
+}
+
+task<void> retry_void_value(std::expected<void, retry_error<int>>* result, std::size_t* attempt_count) {
+    retry_policy policy{
+        .attempts = 4,
+        .attempt_timeout = std::chrono::milliseconds(50),
+        .first_delay = std::chrono::milliseconds(10),
+        .max_delay = std::chrono::milliseconds(20)
+    };
+    std::size_t count = 0;
+    *result = co_await retry(
+        policy,
+        std::stop_token{},
+        [&count](std::stop_token) -> task<std::expected<void, attempt_error<int>>> {
+            count++;
+            if (count < 2) {
+                co_return std::unexpected(attempt_error<int>{.error = 1, .retryable = true});
+            }
+            co_return {};
+        }
+    );
+    *attempt_count = count;
+    stop_current();
+}
+
+task<std::expected<int, attempt_error<int>>> count_and_return(std::size_t* count) {
+    (*count)++;
+    co_return 3;
+}
+
+task<void> retry_plain_function(std::expected<int, retry_error<int>>* result, std::size_t* attempt_count) {
+    retry_policy policy{
+        .attempts = 4,
+        .attempt_timeout = std::chrono::milliseconds(50),
+        .first_delay = std::chrono::milliseconds(10),
+        .max_delay = std::chrono::milliseconds(20)
+    };
+    std::size_t count = 0;
+    *result = co_await retry(policy, std::stop_token{}, [&count](std::stop_token) { return count_and_return(&count); });
+    *attempt_count = count;
+    stop_current();
+}
+
+task<void> retry_until_not_retryable(
+    std::expected<int, retry_error<int>>* result,
+    std::size_t* attempt_count,
+    std::chrono::steady_clock::duration* elapsed
+) {
+    retry_policy policy{
+        .attempts = 4,
+        .attempt_timeout = std::chrono::milliseconds(50),
+        .first_delay = std::chrono::milliseconds(10),
+        .max_delay = std::chrono::milliseconds(20)
+    };
+    std::size_t count = 0;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    *result = co_await retry(
+        policy,
+        std::stop_token{},
+        [&count](std::stop_token) -> task<std::expected<int, attempt_error<int>>> {
+            count++;
+            if (count < 2) {
+                co_return std::unexpected(attempt_error<int>{.error = 1, .retryable = true});
+            }
+            co_return std::unexpected(attempt_error<int>{.error = 2, .retryable = false});
+        }
+    );
+    *elapsed = std::chrono::steady_clock::now() - start;
+    *attempt_count = count;
     stop_current();
 }
 
@@ -775,4 +1055,166 @@ TEST_CASE("timeouts request their cancellations in the order of their deadlines"
     CHECK(loop.run() == nullptr);
     CHECK(!late_requested_at_early);
     CHECK(completed);
+}
+
+TEST_CASE("sleep_for completes after its duration") {
+    event_loop loop;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(sleep_for_duration(&elapsed));
+    CHECK(loop.run() == nullptr);
+    CHECK(elapsed >= std::chrono::milliseconds(20));
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("sleep_for completes when its cancellation is requested") {
+    event_loop loop;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(sleep_until_cancellation(&elapsed));
+    CHECK(loop.run() == nullptr);
+    CHECK(elapsed >= std::chrono::milliseconds(20));
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("sleep_for completes at once when its cancellation was requested before") {
+    event_loop loop;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(sleep_after_cancellation(&elapsed));
+    CHECK(loop.run() == nullptr);
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("retry returns the result of the first attempt that returns one") {
+    event_loop loop;
+    std::expected<int, retry_error<int>> result;
+    std::size_t attempt_count = 0;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(retry_until_third_attempt(&result, &attempt_count, &elapsed));
+    CHECK(loop.run() == nullptr);
+    REQUIRE(result.has_value());
+    CHECK(*result == 7);
+    CHECK(attempt_count == 3);
+    CHECK(elapsed >= std::chrono::milliseconds(30));
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("retry returns attempts_exhausted when every attempt asks for another attempt") {
+    event_loop loop;
+    std::expected<int, retry_error<int>> result;
+    std::size_t attempt_count = 0;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(retry_without_value(&result, &attempt_count, &elapsed));
+    CHECK(loop.run() == nullptr);
+    REQUIRE(!result.has_value());
+    CHECK(result.error().cause == retry_error<int>::cause_type::attempts_exhausted);
+    CHECK((result.error().errors == std::vector<int>{1, 2, 3, 4}));
+    CHECK(attempt_count == 4);
+    CHECK(elapsed >= std::chrono::milliseconds(50));
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("retry requests the cancellation of an attempt after the attempt timeout") {
+    event_loop loop;
+    std::expected<int, retry_error<int>> result;
+    std::size_t attempt_count = 0;
+    std::vector<bool> requested_at_start;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(retry_until_attempt_timeouts(&result, &attempt_count, &requested_at_start, &elapsed));
+    CHECK(loop.run() == nullptr);
+    REQUIRE(!result.has_value());
+    CHECK(result.error().cause == retry_error<int>::cause_type::attempts_exhausted);
+    CHECK((result.error().errors == std::vector<int>{1, 2}));
+    CHECK(attempt_count == 2);
+    CHECK((requested_at_start == std::vector<bool>{false, false}));
+    CHECK(elapsed >= std::chrono::milliseconds(40));
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("retry returns cancelled when its cancellation is requested during an attempt") {
+    event_loop loop;
+    std::expected<int, retry_error<int>> result;
+    std::size_t attempt_count = 0;
+    loop.spawn(retry_cancelled_during_attempt(&result, &attempt_count));
+    CHECK(loop.run() == nullptr);
+    REQUIRE(!result.has_value());
+    CHECK(result.error().cause == retry_error<int>::cause_type::cancelled);
+    CHECK((result.error().errors == std::vector<int>{1}));
+    CHECK(attempt_count == 1);
+}
+
+TEST_CASE("retry returns cancelled when its cancellation is requested during a wait") {
+    event_loop loop;
+    std::expected<int, retry_error<int>> result;
+    std::size_t attempt_count = 0;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(retry_cancelled_during_wait(&result, &attempt_count, &elapsed));
+    CHECK(loop.run() == nullptr);
+    REQUIRE(!result.has_value());
+    CHECK(result.error().cause == retry_error<int>::cause_type::cancelled);
+    CHECK((result.error().errors == std::vector<int>{1}));
+    CHECK(attempt_count == 1);
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("retry returns cancelled without an attempt when its cancellation was requested before") {
+    event_loop loop;
+    std::expected<int, retry_error<int>> result;
+    std::size_t attempt_count = 0;
+    loop.spawn(retry_cancelled_before(&result, &attempt_count));
+    CHECK(loop.run() == nullptr);
+    REQUIRE(!result.has_value());
+    CHECK(result.error().cause == retry_error<int>::cause_type::cancelled);
+    CHECK(result.error().errors.empty());
+    CHECK(attempt_count == 0);
+}
+
+TEST_CASE("retry returns a value that is itself an error without another attempt") {
+    event_loop loop;
+    std::expected<std::expected<int, int>, retry_error<int>> result;
+    std::size_t attempt_count = 0;
+    loop.spawn(retry_error_value(&result, &attempt_count));
+    CHECK(loop.run() == nullptr);
+    REQUIRE(result.has_value());
+    REQUIRE(!result->has_value());
+    CHECK(result->error() == 5);
+    CHECK(attempt_count == 1);
+}
+
+TEST_CASE("retry returns nothing for an attempt without a value type") {
+    event_loop loop;
+    std::expected<void, retry_error<int>> result = std::unexpected(
+        retry_error<int>{
+            .cause = retry_error<int>::cause_type::cancelled,
+            .errors = {},
+        }
+    );
+    std::size_t attempt_count = 0;
+    loop.spawn(retry_void_value(&result, &attempt_count));
+    CHECK(loop.run() == nullptr);
+    CHECK(result.has_value());
+    CHECK(attempt_count == 2);
+}
+
+TEST_CASE("retry takes a function that is no coroutine") {
+    event_loop loop;
+    std::expected<int, retry_error<int>> result;
+    std::size_t attempt_count = 0;
+    loop.spawn(retry_plain_function(&result, &attempt_count));
+    CHECK(loop.run() == nullptr);
+    REQUIRE(result.has_value());
+    CHECK(*result == 3);
+    CHECK(attempt_count == 1);
+}
+
+TEST_CASE("retry ends at once when an attempt returns an error that is not retryable") {
+    event_loop loop;
+    std::expected<int, retry_error<int>> result;
+    std::size_t attempt_count = 0;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn(retry_until_not_retryable(&result, &attempt_count, &elapsed));
+    CHECK(loop.run() == nullptr);
+    REQUIRE(!result.has_value());
+    CHECK(result.error().cause == retry_error<int>::cause_type::not_retryable);
+    CHECK((result.error().errors == std::vector<int>{1, 2}));
+    CHECK(attempt_count == 2);
+    CHECK(elapsed < std::chrono::seconds(2));
 }
