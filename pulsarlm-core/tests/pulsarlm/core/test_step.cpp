@@ -23,7 +23,6 @@ constexpr std::size_t size_bucket = 8;
 constexpr std::int32_t scratch_slot = 3;
 constexpr std::int64_t used_slots = 3;
 
-constexpr std::int64_t page_size = 4;
 constexpr std::int64_t no_drafts = 0;
 constexpr std::int64_t one_draft = 1;
 constexpr std::int64_t agreeing_draft_step = 1;
@@ -136,7 +135,6 @@ class step_setup {
             this->stop_tokens,
             num_drafts,
             false,
-            page_size,
             c10::cuda::getCurrentCUDAStream()
         );
     }
@@ -181,13 +179,14 @@ void set_input_token_count_of_first_request(step_setup& setup, std::int32_t inpu
 void decode_slot_1_and_verify_its_draft(
     step_setup& setup,
     std::int64_t first_history_position,
-    std::int64_t second_history_position
+    std::int64_t second_history_position,
+    const std::vector<std::int64_t>& recurrent_block_ptrs
 ) {
     setup_decoding_slot_1(setup);
     setup.table.history_positions[1].fill_(first_history_position);
-    setup.set_recurrent_blocks(1, {700, 701, 702, 703});
+    setup.set_recurrent_blocks(1, recurrent_block_ptrs);
     setup.run(one_draft);
-    setup.set_recurrent_blocks(1, {700, 701, 702, 703});
+    setup.set_recurrent_blocks(1, recurrent_block_ptrs);
     setup.table.history_positions[1].fill_(second_history_position);
     set_input_token_count_of_first_request(setup, 2);
     setup.run(one_draft);
@@ -445,7 +444,7 @@ TEST_CASE("a rejected draft moves the state after the kept token to the last dra
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
 
-    decode_slot_1_and_verify_its_draft(setup, 0, 5);
+    decode_slot_1_and_verify_its_draft(setup, 0, 5, {700, 701, 702, 703});
 
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{701, 700, 702, 703}));
 }
@@ -456,12 +455,12 @@ TEST_CASE("an accepted draft leaves the draft slots in place") {
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, agreeing_draft_step);
 
-    decode_slot_1_and_verify_its_draft(setup, 0, 5);
+    decode_slot_1_and_verify_its_draft(setup, 0, 5, {700, 701, 702, 703});
 
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{700, 701, 702, 703}));
 }
 
-TEST_CASE("a kept input token that ends a page makes the page-end block the head block") {
+TEST_CASE("a prefill chunk leaves every block of a recurrent state layout in place") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -473,29 +472,42 @@ TEST_CASE("a kept input token that ends a page makes the page-end block the head
 
     setup.run(no_drafts);
 
-    REQUIRE((setup.recurrent_blocks(0) == std::vector<std::int64_t>{700, 701, 703, 703}));
+    REQUIRE((setup.recurrent_blocks(0) == std::vector<std::int64_t>{700, 701, 702, 703}));
 }
 
-TEST_CASE("a rejected input token that ends a page leaves the head block") {
+TEST_CASE("a rejected draft turns the draft slots and leaves the other blocks of the layout") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
 
-    decode_slot_1_and_verify_its_draft(setup, 2, 2);
+    decode_slot_1_and_verify_its_draft(setup, 2, 2, {700, 701, 702, 703});
 
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{701, 700, 702, 703}));
 }
 
-TEST_CASE("an accepted input token that ends a page makes the page-end block the head block") {
+TEST_CASE("an accepted draft at the end of a page leaves every block of a recurrent state layout in place") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, agreeing_draft_step);
 
-    decode_slot_1_and_verify_its_draft(setup, 2, 2);
+    decode_slot_1_and_verify_its_draft(setup, 2, 2, {700, 701, 702, 703});
 
-    REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{700, 701, 703, 703}));
+    REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{700, 701, 702, 703}));
+}
+
+TEST_CASE("the draft slots of a request outside the step stay in place") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
+    setup.set_recurrent_blocks(0, {700, 701, 702, 703});
+
+    decode_slot_1_and_verify_its_draft(setup, 0, 5, {800, 801, 802, 803});
+
+    REQUIRE((setup.recurrent_blocks(0) == std::vector<std::int64_t>{700, 701, 702, 703}));
+    REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{801, 800, 802, 803}));
 }
 
 }  // namespace pulsarlm::core::testing
