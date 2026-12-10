@@ -44,8 +44,10 @@ std::vector<at::Tensor> parts_in_buffer_order(const step_changes& changes) {
         changes.replaced_block_ptrs,
         changes.request_slot_ids,
         changes.input_token_counts,
+        changes.written_block_counts,
         changes.appended_block_slots,
         changes.appended_block_layouts,
+        changes.appended_block_offsets,
         changes.appended_block_rope_positions,
         changes.replaced_block_slots,
         changes.replaced_block_indices,
@@ -71,10 +73,12 @@ TEST_CASE("the parts of the changes have the sizes of their size bucket") {
     REQUIRE((changes.next_prefill_tokens.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.request_slot_ids.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.input_token_counts.sizes() == at::IntArrayRef{4}));
+    REQUIRE((changes.written_block_counts.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.reads_table_tokens.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.generates.sizes() == at::IntArrayRef{4}));
     REQUIRE((changes.appended_block_slots.sizes() == at::IntArrayRef{18}));
     REQUIRE((changes.appended_block_layouts.sizes() == at::IntArrayRef{18}));
+    REQUIRE((changes.appended_block_offsets.sizes() == at::IntArrayRef{18}));
     REQUIRE((changes.appended_block_ptrs.sizes() == at::IntArrayRef{18}));
     REQUIRE((changes.appended_block_rope_positions.sizes() == at::IntArrayRef{18}));
     REQUIRE((changes.replaced_block_slots.sizes() == at::IntArrayRef{8}));
@@ -96,8 +100,10 @@ TEST_CASE("the parts of the changes have their dtypes") {
     REQUIRE(changes.replaced_block_ptrs.scalar_type() == at::kLong);
     REQUIRE(changes.request_slot_ids.scalar_type() == at::kInt);
     REQUIRE(changes.input_token_counts.scalar_type() == at::kInt);
+    REQUIRE(changes.written_block_counts.scalar_type() == at::kInt);
     REQUIRE(changes.appended_block_slots.scalar_type() == at::kInt);
     REQUIRE(changes.appended_block_layouts.scalar_type() == at::kInt);
+    REQUIRE(changes.appended_block_offsets.scalar_type() == at::kInt);
     REQUIRE(changes.appended_block_rope_positions.scalar_type() == at::kInt);
     REQUIRE(changes.replaced_block_slots.scalar_type() == at::kInt);
     REQUIRE(changes.replaced_block_indices.scalar_type() == at::kInt);
@@ -116,8 +122,10 @@ TEST_CASE("the buffer contains the parts one after another") {
     for (const at::Tensor& part : parts_in_buffer_order(changes)) {
         offsets.push_back(byte_offset(part, changes.buffer));
     }
-    REQUIRE((offsets == std::vector<std::int64_t>{0, 192, 224, 368, 432, 448, 464, 536, 608, 680, 712, 744, 748}));
-    REQUIRE(changes.buffer.numel() == 752);
+    REQUIRE(
+        (offsets == std::vector<std::int64_t>{0, 192, 224, 368, 432, 448, 464, 480, 552, 624, 696, 768, 800, 832, 836})
+    );
+    REQUIRE(changes.buffer.numel() == 848);
 }
 
 TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has padding at its end") {
@@ -127,8 +135,8 @@ TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has
     const std::vector<block_descriptor> descriptors = make_descriptors();
     const step_changes changes = make_step_changes(make_shape(), descriptors, 1, device);
 
-    REQUIRE(byte_offset(changes.generates, changes.buffer) + changes.generates.numel() == 508);
-    REQUIRE(changes.buffer.numel() == 512);
+    REQUIRE(byte_offset(changes.generates, changes.buffer) + changes.generates.numel() == 584);
+    REQUIRE(changes.buffer.numel() == 592);
     REQUIRE(changes.buffer.numel() % 16 == 0);
 }
 
