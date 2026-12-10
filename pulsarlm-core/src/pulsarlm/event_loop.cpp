@@ -330,6 +330,13 @@ std::stop_token timeout::token() const noexcept {
     return this->source.get_token();
 }
 
+task<void> sleep_for(std::chrono::steady_clock::duration duration, std::stop_token cancellation) {
+    timeout limit(duration, std::move(cancellation));
+    auto [done, resolver] = external_task<void>::make();
+    std::stop_callback wake(limit.token(), [resolver] { resolver.resolve(); });
+    co_await std::move(done);
+}
+
 task<std::expected<void, cudaError_t>> synchronize(cudaStream_t stream) {
     auto [done, resolver] = external_task<cudaError_t>::make();
     auto owned = std::make_unique<cuda_resolver>(std::move(resolver));

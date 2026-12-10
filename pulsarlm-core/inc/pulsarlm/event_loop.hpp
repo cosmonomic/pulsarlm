@@ -6,6 +6,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -23,6 +24,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace pulsarlm {
 
@@ -323,48 +325,125 @@ struct retry_policy {
 };
 
 /*!
- * @brief The reason why no attempt of retry returned a result.
+ * @brief The error of one attempt of retry.
  */
-enum class retry_error {
+template <typename error_type> struct attempt_error {
+    error_type error;
     /*!
-     * @brief Every attempt that the policy allows asked for another attempt.
+     * @brief Whether retry runs another attempt, when the policy allows one.
      */
-    attempts_exhausted,
-    /*!
-     * @brief The cancellation of retry was requested.
-     */
-    cancelled,
-};
-
-template <typename attempt_task_type> struct attempt_result;
-
-template <typename result_type> struct attempt_result<task<std::optional<result_type>>> {
-    using type = result_type;
+    bool retryable;
 };
 
 /*!
- * @brief The type of the result that an attempt function of retry returns inside its std::optional.
+ * @brief The failure of retry.
+ */
+template <typename error_type> struct retry_error {
+    enum class cause_type {
+        /*!
+         * @brief Every attempt that the policy allows returned a retryable error.
+         */
+        attempts_exhausted,
+        /*!
+         * @brief An attempt returned an error that is not retryable.
+         */
+        not_retryable,
+        /*!
+         * @brief The cancellation of retry was requested.
+         */
+        cancelled,
+    };
+
+    cause_type cause;
+    /*!
+     * @brief The error of each attempt that returned one, in the order of the attempts.
+     */
+    std::vector<error_type> errors;
+};
+
+template <typename attempt_task_type> struct attempt_types;
+
+template <typename value_type, typename error_type>
+struct attempt_types<task<std::expected<value_type, attempt_error<error_type>>>> {
+    using value = value_type;
+    using error = error_type;
+};
+
+/*!
+ * @brief The type of the value that an attempt function of retry returns in its std::expected.
  */
 template <typename attempt_type>
-using attempt_result_type = typename attempt_result<std::invoke_result_t<attempt_type&, std::stop_token>>::type;
+using attempt_value_type = typename attempt_types<std::invoke_result_t<attempt_type&, std::stop_token>>::value;
 
 /*!
- * @brief Runs attempt until an attempt returns a result, until policy.attempts attempts have completed, or until
- * cancellation is requested.
+ * @brief The type of the error that an attempt function of retry returns in its attempt_error.
+ */
+template <typename attempt_type>
+using attempt_error_type = typename attempt_types<std::invoke_result_t<attempt_type&, std::stop_token>>::error;
+
+/*!
+ * @brief Runs attempt until an attempt returns a value, until an attempt returns an error that is not retryable,
+ * until policy.attempts attempts have completed, or until cancellation is requested.
  *
  * Each attempt receives a cancellation that the loop requests after policy.attempt_timeout, or as soon as
  * cancellation is requested. Between two attempts the function waits, first for policy.first_delay and then twice as
  * long after every further attempt, up to policy.max_delay. The wait ends at once when cancellation is requested.
  *
- * @param attempt A function that takes a std::stop_token and returns a task of a std::optional. An attempt that
- * returns nothing asks for another attempt.
+ * @param attempt A function that takes a std::stop_token and returns a task of a std::expected whose error is an
+ * attempt_error. An attempt that returns a retryable error asks for another attempt.
  * @pre policy.attempts is at least 1.
+ * @pre policy stays valid until the task completes.
  * @pre The task runs on the thread of a running event loop.
- * @return The result of the attempt that returned one, or the reason why no attempt did.
+ * @return The value of the first attempt that returned one. Otherwise the reason why no attempt did, with the errors
+ * of the attempts.
  */
 template <typename attempt_type>
-task<std::expected<attempt_result_type<attempt_type>, retry_error>>
+task<std::expected<attempt_value_type<attempt_type>, retry_error<attempt_error_type<attempt_type>>>>
 retry(const retry_policy& policy, std::stop_token cancellation, attempt_type attempt);
+
+template <typename attempt_type>
+task<std::expected<attempt_value_type<attempt_type>, retry_error<attempt_error_type<attempt_type>>>>
+retry(const retry_policy& policy, std::stop_token cancellation, attempt_type attempt) {
+    using value_type = attempt_value_type<attempt_type>;
+    using error_type = attempt_error_type<attempt_type>;
+    using failure_type = retry_error<error_type>;
+    using cause_type = typename failure_type::cause_type;
+    using result_type = std::expected<value_type, failure_type>;
+    assert(policy.attempts >= 1);
+    std::vector<error_type> errors;
+    std::chrono::steady_clock::duration delay = std::min(policy.first_delay, policy.max_delay);
+    for (std::size_t attempt_index = 0; attempt_index < policy.attempts; attempt_index++) {
+        if (cancellation.stop_requested()) {
+            co_return std::unexpected(failure_type{cause_type::cancelled, std::move(errors)});
+        }
+        std::optional<std::expected<value_type, attempt_error<error_type>>> outcome;
+        {
+            timeout limit(policy.attempt_timeout, cancellation);
+            outcome.emplace(co_await attempt(limit.token()));
+        }
+        if (outcome->has_value()) {
+            if constexpr (std::is_void_v<value_type>) {
+                co_return result_type();
+            } else {
+                co_return result_type(std::in_place, std::move(**outcome));
+            }
+        }
+        const bool retryable = outcome->error().retryable;
+        errors.push_back(std::move(outcome->error().error));
+        if (!retryable) {
+            co_return std::unexpected(failure_type{cause_type::not_retryable, std::move(errors)});
+        }
+        if (cancellation.stop_requested()) {
+            co_return std::unexpected(failure_type{cause_type::cancelled, std::move(errors)});
+        }
+        if (attempt_index + 1 == policy.attempts) {
+            break;
+        }
+        co_await sleep_for(delay, cancellation);
+        delay = std::min(delay * 2, policy.max_delay);
+    }
+    co_return std::unexpected(failure_type{cause_type::attempts_exhausted, std::move(errors)});
+}
 
 /*!
  * @brief Completes once the work that was queued on stream before the task started has finished, whatever work is
