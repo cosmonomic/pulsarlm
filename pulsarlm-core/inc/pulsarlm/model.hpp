@@ -40,8 +40,8 @@ struct kv_block_descriptor {
      */
     std::uint32_t layout_id;
     /*!
-     * @brief The number of query heads that read a block of this layout, over every attention layer that reads it and
-     * over every GPU.
+     * @brief The number of query heads of this GPU that read a block of this layout, over every attention layer that
+     * reads it.
      */
     std::size_t query_heads;
 };
@@ -231,10 +231,6 @@ struct model_output {
      * Column j contains the mass from input token j of a request with at most draft_slots input tokens. For a request
      * with more input tokens, the mass from all input tokens adds into column 0. When every input token of a request
      * has the mass weight 0, the rows of the request have undefined contents. The tensor has padding at the end.
-     *
-     * With more than one GPU, each GPU fills only the entries of its query heads in the last dimension of a segment,
-     * from the position of its first query head within the group of query heads of the KV head. The other entries have
-     * undefined contents.
      */
     at::Tensor sequence_mass;  // fp32 [mass elements]
     /*!
