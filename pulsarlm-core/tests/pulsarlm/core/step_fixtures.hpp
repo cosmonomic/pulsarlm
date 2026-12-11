@@ -117,6 +117,90 @@ class constant_mass_model final : public pulsarlm::model {
 };
 
 /*!
+ * @brief A successor_model of one kv layout with one query head whose mass of a block for one input token is the
+ * mass weight of the token times the entry of page_masses at the page of the RoPE position of the block, and whose norm
+ * is the weight times the entry of page_norms at that page.
+ *
+ * Column j of a block of a request with at most draft_slots input tokens contains the mass of input token j, and
+ * column 0 of a block of a request with more input tokens contains the sum of the masses of all its input tokens, as
+ * accumulate_mass reads them. The test can change page_masses and page_norms between steps, also after the capture of
+ * the step graphs.
+ */
+class page_mass_model final : public pulsarlm::model {
+  public:
+    /*!
+     * @param page_masses float32 [pages] on the GPU of the step.
+     * @param page_norms float32 [pages] on the GPU of the step.
+     */
+    page_mass_model(
+        const at::Tensor& page_masses,
+        const at::Tensor& page_norms,
+        std::size_t page_size,
+        std::size_t draft_slots
+    )
+    : successor(model_layouts::kv),
+      page_masses(page_masses),
+      page_norms(page_norms),
+      page_size(static_cast<std::int64_t>(page_size)),
+      draft_slots(static_cast<std::int64_t>(draft_slots)) {}
+
+    std::span<const block_descriptor> block_descriptors() const override {
+        return this->successor.block_descriptors();
+    }
+
+    model_output operator()(const batch& b, c10::cuda::CUDAStream stream) override {
+        c10::cuda::CUDAStreamGuard guard(stream);
+        model_output output = this->successor(b, stream);
+        const std::int64_t requests = b.request_offsets.size(0) - 1;
+        const std::int64_t tokens = b.request_token_ids.size(0);
+        const at::Tensor request_offsets = b.request_offsets.to(at::kLong);
+        const at::Tensor request_ends = request_offsets.narrow(0, 1, requests);
+        const at::Tensor token_ids = at::arange(tokens, request_offsets.options());
+        const at::Tensor token_requests = at::searchsorted(request_ends, token_ids, false, true)
+                                              .clamp_max(requests - 1);
+        const at::Tensor token_indices = token_ids - request_offsets.index_select(0, token_requests);
+        const at::Tensor input_counts = (request_ends - request_offsets.narrow(0, 0, requests))
+                                            .index_select(0, token_requests);
+        const at::Tensor columns = at::where(
+                                       input_counts.gt(this->draft_slots),
+                                       at::zeros_like(token_indices),
+                                       token_indices
+        )
+                                       .clamp_max(this->draft_slots - 1);
+        const at::Tensor request_weights = at::zeros({requests * this->draft_slots}, b.request_mass_weights.options())
+                                               .index_add_(
+                                                   0,
+                                                   token_requests * this->draft_slots + columns,
+                                                   b.request_mass_weights
+                                               )
+                                               .view({requests, this->draft_slots});
+
+        const std::int64_t blocks = b.sequence_block_ptrs.size(0);
+        const at::Tensor sequence_offsets = b.sequence_offsets[0].to(at::kLong);
+        const at::Tensor block_ids = at::arange(blocks, sequence_offsets.options());
+        const at::Tensor
+            block_requests = at::searchsorted(sequence_offsets.narrow(0, 1, requests), block_ids, false, true)
+                                 .clamp_max(requests - 1);
+        const at::Tensor block_weights = request_weights.index_select(0, block_requests) *
+            block_ids.lt(sequence_offsets.select(0, requests)).unsqueeze(1).to(at::kFloat);
+        const at::Tensor block_pages = at::div(b.sequence_rope_positions.to(at::kLong), this->page_size, "floor")
+                                           .clamp(0, this->page_masses.size(0) - 1);
+        output.sequence_mass = (this->page_masses.index_select(0, block_pages).unsqueeze(1) * block_weights)
+                                   .reshape({-1});
+        output.sequence_mass_norm = (this->page_norms.index_select(0, block_pages).unsqueeze(1) * block_weights)
+                                        .reshape({-1});
+        return output;
+    }
+
+  private:
+    successor_model successor;
+    at::Tensor page_masses;  // fp32 [pages]
+    at::Tensor page_norms;  // fp32 [pages]
+    std::int64_t page_size;
+    std::int64_t draft_slots;
+};
+
+/*!
  * @brief A head whose largest logit of a row of successor_model is at the token after the input token, modulo
  * vocabulary.
  */

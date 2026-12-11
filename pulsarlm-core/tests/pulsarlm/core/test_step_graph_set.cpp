@@ -511,7 +511,6 @@ TEST_CASE("a replayed step of the largest size bucket with an appended block equ
     change.appended_block_layouts[0].fill_(0);
     change.appended_block_offsets[0].fill_(0);
     change.appended_block_ptrs[0].fill_(4096);
-    change.appended_block_rope_positions[0].fill_(4);
     for (request_table* table : setup.tables()) {
         table->tokens[1].fill_(9);
         table->tokens[2].fill_(20);

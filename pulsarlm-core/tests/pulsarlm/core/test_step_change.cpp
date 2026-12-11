@@ -49,7 +49,6 @@ std::vector<at::Tensor> parts_in_buffer_order(const step_change& change) {
         change.appended_block_slots,
         change.appended_block_layouts,
         change.appended_block_offsets,
-        change.appended_block_rope_positions,
         change.replaced_block_slots,
         change.replaced_block_indices,
         change.reads_table_tokens,
@@ -83,7 +82,6 @@ TEST_CASE("the parts of the change of a step have the sizes of their size bucket
     REQUIRE((change.appended_block_layouts.sizes() == at::IntArrayRef{18}));
     REQUIRE((change.appended_block_offsets.sizes() == at::IntArrayRef{18}));
     REQUIRE((change.appended_block_ptrs.sizes() == at::IntArrayRef{18}));
-    REQUIRE((change.appended_block_rope_positions.sizes() == at::IntArrayRef{18}));
     REQUIRE((change.replaced_block_slots.sizes() == at::IntArrayRef{8}));
     REQUIRE((change.replaced_block_indices.sizes() == at::IntArrayRef{8}));
     REQUIRE((change.replaced_block_ptrs.sizes() == at::IntArrayRef{8}));
@@ -107,7 +105,6 @@ TEST_CASE("the parts of the change of a step have their dtypes") {
     REQUIRE(change.appended_block_slots.scalar_type() == at::kInt);
     REQUIRE(change.appended_block_layouts.scalar_type() == at::kInt);
     REQUIRE(change.appended_block_offsets.scalar_type() == at::kInt);
-    REQUIRE(change.appended_block_rope_positions.scalar_type() == at::kInt);
     REQUIRE(change.replaced_block_slots.scalar_type() == at::kInt);
     REQUIRE(change.replaced_block_indices.scalar_type() == at::kInt);
     REQUIRE(change.reads_table_tokens.scalar_type() == at::kBool);
@@ -127,10 +124,9 @@ TEST_CASE("the buffer contains the parts one after another") {
         offsets.push_back(byte_offset(part, change.buffer));
     }
     REQUIRE(
-        (offsets ==
-         std::vector<std::int64_t>{0, 192, 336, 400, 416, 432, 448, 456, 528, 600, 672, 744, 776, 808, 812, 816})
+        (offsets == std::vector<std::int64_t>{0, 192, 336, 400, 416, 432, 448, 456, 528, 600, 672, 704, 736, 740, 744})
     );
-    REQUIRE(change.buffer.numel() == 832);
+    REQUIRE(change.buffer.numel() == 752);
 }
 
 TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has padding at its end") {
@@ -140,8 +136,8 @@ TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has
     const std::vector<block_descriptor> descriptors = make_descriptors();
     const step_change change = make_step_change(make_shape(), descriptors, 1, device);
 
-    REQUIRE(byte_offset(change.generates, change.buffer) + change.generates.numel() == 564);
-    REQUIRE(change.buffer.numel() == 576);
+    REQUIRE(byte_offset(change.generates, change.buffer) + change.generates.numel() == 504);
+    REQUIRE(change.buffer.numel() == 512);
     REQUIRE(change.buffer.numel() % 16 == 0);
 }
 

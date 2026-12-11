@@ -601,6 +601,54 @@ class thread_recording_block_store final : public forwarding_block_store {
     }
 };
 
+/*!
+ * @brief A forwarding store that appends the keys of every call of release_blocks to released_keys.
+ */
+class release_recording_block_store final : public forwarding_block_store {
+    std::vector<block_key>& released_keys;
+
+  public:
+    release_recording_block_store(block_store& target, std::vector<block_key>& released_keys)
+    : forwarding_block_store(target),
+      released_keys(released_keys) {}
+
+    void release_blocks(const lease& owner, std::span<const block_key> keys) noexcept override {
+        this->released_keys.insert(this->released_keys.end(), keys.begin(), keys.end());
+        forwarding_block_store::release_blocks(owner, keys);
+    }
+};
+
+/*!
+ * @brief A forwarding store whose write_blocks waits until gate is set.
+ */
+class gated_block_store final : public forwarding_block_store {
+    event& gate;
+
+  public:
+    gated_block_store(block_store& target, event& gate)
+    : forwarding_block_store(target),
+      gate(gate) {}
+
+    task<std::expected<void, block_store_io_error>> write_blocks(
+        const lease& writer,
+        std::span<const block_key> keys,
+        std::span<const std::size_t> block_bytes,
+        std::span<const std::uintptr_t> sources,
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
+    ) override {
+        co_await this->gate;
+        co_return co_await forwarding_block_store::write_blocks(
+            writer,
+            keys,
+            block_bytes,
+            sources,
+            stream,
+            std::move(cancellation)
+        );
+    }
+};
+
 class stalling_block_store final : public forwarding_block_store {
   public:
     using forwarding_block_store::forwarding_block_store;

@@ -1452,4 +1452,23 @@ TEST_CASE("two ranks evict one request of 5 pages eagerly and in a replayed CUDA
     }
 }
 
+TEST_CASE("normal_quantile is minus infinity at 0, plus infinity at 1 and 0 at one half") {
+    REQUIRE(normal_quantile(0.0) == -std::numeric_limits<double>::infinity());
+    REQUIRE(normal_quantile(1.0) == std::numeric_limits<double>::infinity());
+    REQUIRE(std::abs(normal_quantile(0.5)) <= 1e-15);
+}
+
+TEST_CASE("normal_quantile is symmetric around one half") {
+    for (const double probability : {1.0 / 1024, 0.015625, 0.0625, 0.125, 0.25, 0.375}) {
+        REQUIRE(std::abs(normal_quantile(probability) + normal_quantile(1.0 - probability)) <= 1e-12);
+    }
+}
+
+TEST_CASE("normal_quantile equals known quantiles of the standard normal distribution") {
+    REQUIRE(std::abs(normal_quantile(0.975) - 1.959963984540054) <= 1e-12);
+    REQUIRE(std::abs(normal_quantile(0.8) - 0.8416212335729143) <= 1e-12);
+    REQUIRE(std::abs(normal_quantile(0.025) + 1.959963984540054) <= 1e-12);
+    REQUIRE(std::abs(normal_quantile(0.001) + 3.090232306167813) <= 1e-12);
+}
+
 }  // namespace pulsarlm::core::testing

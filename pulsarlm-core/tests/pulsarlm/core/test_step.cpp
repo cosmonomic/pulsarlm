@@ -336,7 +336,6 @@ void setup_prefill_chunk_at_cycle_end(step_setup& setup) {
     setup.change.appended_block_layouts[0].fill_(0);
     setup.change.appended_block_offsets[0].fill_(0);
     setup.change.appended_block_ptrs[0].fill_(102);
-    setup.change.appended_block_rope_positions[0].fill_(8);
     setup.table.history_positions[0].fill_(8);
     setup.table.rope_positions[0].fill_(8);
     setup.table.cycle_tokens[0].fill_(4);

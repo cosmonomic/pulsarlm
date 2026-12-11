@@ -10,6 +10,7 @@
 #include <c10/cuda/CUDAFunctions.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -32,14 +33,14 @@ namespace {
 
 using pulsarlm::testing::forwarding_block_store;
 using pulsarlm::testing::memory_block_store;
+using pulsarlm::testing::release_recording_block_store;
 using pulsarlm::testing::rethrow;
 
 using io_error_type = block_store::block_store_io_error;
 using add_result_type = std::expected<void, std::variant<block_manager::allocation_error, io_error_type>>;
 using step_result_type = std::expected<step_result, block_manager::allocation_error>;
-using stored_keys_type = std::expected<std::vector<std::vector<block_key>>, io_error_type>;
+using stored_state_type = std::expected<std::optional<state_record>, io_error_type>;
 using token_lists_type = std::vector<std::vector<std::int64_t>>;
-using key_lists_type = std::vector<std::vector<block_key>>;
 
 constexpr std::int64_t agreeing_draft_step = 1;
 constexpr std::int64_t disagreeing_draft_step = 2;
@@ -91,6 +92,10 @@ successor_modules(model_layouts layouts, std::optional<std::int64_t> draft_step,
     };
 }
 
+step_plan plan(std::vector<std::uint32_t> slots, std::vector<std::uint32_t> input_token_counts) {
+    return step_plan{.request_slot_ids = std::move(slots), .input_token_counts = std::move(input_token_counts)};
+}
+
 template <typename value_type>
 task<void> keep_result(external_task<value_type> awaited, std::optional<value_type>& result) {
     result.emplace(co_await std::move(awaited));
@@ -124,22 +129,34 @@ task<block_cache::statistics_type> read_statistics(const shard& target) {
 }
 
 /*!
- * @brief The engine store of a test: a threaded store over a host store over memory_block_store.
+ * @brief The engine store of a test: a threaded store over a host store over a store that records the released keys
+ * over memory_block_store.
  */
 class test_store {
   public:
+    std::vector<block_key> released_keys;
     memory_block_store back;
     threaded_block_store store;
 
     explicit test_store(std::span<const block_descriptor> layouts)
-    : back(),
+    : released_keys(),
+      back(),
       store(
           std::make_unique<host_block_store>(
               layouts,
               4 * host_slab_bytes(),
-              std::make_unique<forwarding_block_store>(this->back)
+              std::make_unique<release_recording_block_store>(this->back, this->released_keys)
           )
       ) {}
+
+    /*!
+     * @return The keys of every call of release_blocks so far. The call of statistics runs after the releases on the
+     * thread of the threaded store.
+     */
+    std::vector<block_key> released() {
+        this->store.statistics();
+        return this->released_keys;
+    }
 };
 
 /*!
@@ -173,16 +190,10 @@ class shard_setup {
   public:
     shard tested_shard;
 
-    shard_setup(
-        block_store& store,
-        model_layouts layouts,
-        std::optional<std::int64_t> draft_step,
-        std::size_t block_bytes,
-        std::size_t capacity_bytes
-    )
+    shard_setup(block_store& store, std::move_only_function<model_modules()> make_modules, std::size_t capacity_bytes)
     : tested_shard(
           device,
-          successor_modules(layouts, draft_step, block_bytes),
+          std::move(make_modules),
           communicator(),
           shard_shape(),
           std::span<const std::int64_t>(),
@@ -191,17 +202,26 @@ class shard_setup {
           single_attempt()
       ) {}
 
+    shard_setup(
+        block_store& store,
+        model_layouts layouts,
+        std::optional<std::int64_t> draft_step,
+        std::size_t block_bytes,
+        std::size_t capacity_bytes
+    )
+    : shard_setup(store, successor_modules(layouts, draft_step, block_bytes), capacity_bytes) {}
+
     shard_setup(block_store& store, model_layouts layouts, std::optional<std::int64_t> draft_step)
     : shard_setup(store, layouts, draft_step, successor_block_bytes, slab_bytes()) {}
 
-    std::size_t layout_count() const {
-        return this->tested_shard.block_descriptors().size();
+    std::span<const block_descriptor> descriptors() const {
+        return this->tested_shard.block_descriptors();
     }
 
-    add_result_type add(std::uint32_t slot, add_request_params start, const block_store::lease& lease) {
+    add_result_type add(std::uint32_t slot, add_request_params params, const block_store::lease& lease) {
         return wait_for(run_on(
             this->tested_shard.loop(),
-            this->tested_shard.add_request(slot, std::move(start), lease, std::stop_token{})
+            this->tested_shard.add_request(slot, std::move(params), lease, std::stop_token{})
         ));
     }
 
@@ -218,8 +238,25 @@ class shard_setup {
         return result->generated_tokens;
     }
 
-    stored_keys_type store_blocks(std::uint32_t slot) {
+    stored_state_type store_blocks(std::uint32_t slot) {
         return wait_for(run_on(this->tested_shard.loop(), this->tested_shard.store_blocks(slot)));
+    }
+
+    /*!
+     * @return The state that store_blocks returns for the request, which has one.
+     */
+    state_record stored_state(std::uint32_t slot) {
+        const stored_state_type stored = this->store_blocks(slot);
+        REQUIRE(stored.has_value());
+        REQUIRE(stored->has_value());
+        return **stored;
+    }
+
+    /*!
+     * @return The tokens that a step of one decoding request with one input token generates.
+     */
+    std::vector<std::int64_t> decode(std::uint32_t slot) {
+        return this->generate(plan({slot}, {1}))[0];
     }
 
     void remove(std::uint32_t slot) {
@@ -231,21 +268,170 @@ class shard_setup {
     }
 };
 
-add_request_params new_request(std::vector<std::int64_t> tokens, std::size_t layout_count) {
+state_record empty_state(std::span<const block_descriptor> descriptors) {
+    state_record state{.token_count = 0, .rope_position = 0, .layout_states = {}};
+    for (const block_descriptor& descriptor : descriptors) {
+        state.layout_states.push_back(
+            layout_state{
+                .layout_id = std::visit([](const auto& kind) { return kind.layout_id; }, descriptor),
+                .page_digests = {},
+                .rope_positions = {},
+                .eviction = std::nullopt,
+            }
+        );
+    }
+    return state;
+}
+
+add_request_params new_request(
+    std::vector<std::int64_t> tokens,
+    std::span<const block_descriptor> descriptors,
+    eviction_policy eviction = eviction_policy{}
+) {
     return add_request_params{
         .tokens = std::move(tokens),
         .sampling = sampling_params{},
         .max_generated_tokens = 100,
-        .token_count = 0,
-        .rope_position = 0,
+        .eviction = eviction,
         .last_page_digest = root_digest,
-        .block_keys = key_lists_type(layout_count),
-        .block_rope_positions = std::vector<std::vector<std::int32_t>>(layout_count),
+        .state = empty_state(descriptors),
     };
 }
 
-step_plan plan(std::vector<std::uint32_t> slots, std::vector<std::uint32_t> input_token_counts) {
-    return step_plan{.request_slot_ids = std::move(slots), .input_token_counts = std::move(input_token_counts)};
+std::vector<std::int32_t> consecutive_rope_positions(std::size_t pages) {
+    std::vector<std::int32_t> positions;
+    for (std::size_t page = 0; page < pages; page++) {
+        positions.push_back(static_cast<std::int32_t>(page * page_size));
+    }
+    return positions;
+}
+
+layout_state page_layout_state(std::uint32_t layout_id, std::span<const digest> page_digests) {
+    return layout_state{
+        .layout_id = layout_id,
+        .page_digests = std::vector<digest>(page_digests.begin(), page_digests.end()),
+        .rope_positions = consecutive_rope_positions(page_digests.size()),
+        .eviction = std::nullopt,
+    };
+}
+
+eviction_policy capacity_policy() {
+    return eviction_policy{
+        .n_sink = 4,
+        .n_working = 4,
+        .cycle_tokens = 4,
+        .mass_tokens = std::nullopt,
+        .max_context_capacity = 16,
+        .eviction_threshold = 0.0,
+        .eviction_warmup = 1,
+        .attention_mass_decay = 0.25,
+    };
+}
+
+eviction_policy score_policy() {
+    return eviction_policy{
+        .n_sink = 4,
+        .n_working = 4,
+        .cycle_tokens = 4,
+        .mass_tokens = std::nullopt,
+        .max_context_capacity = 0,
+        .eviction_threshold = 1e-12,
+        .eviction_warmup = 1,
+        .attention_mass_decay = 0.25,
+    };
+}
+
+/*!
+ * @brief A policy of cycles of 2 pages that evicts by score and by a capacity of 5 pages.
+ */
+eviction_policy score_and_capacity_policy() {
+    return eviction_policy{
+        .n_sink = 4,
+        .n_working = 8,
+        .cycle_tokens = 8,
+        .mass_tokens = std::nullopt,
+        .max_context_capacity = 20,
+        .eviction_threshold = 0.25,
+        .eviction_warmup = 1,
+        .attention_mass_decay = 0.25,
+    };
+}
+
+/*!
+ * @return The page digests that a request with capacity_policy() has at a cycle end with the complete pages of
+ * page_digests: the sink page and the 2 newest pages.
+ */
+std::vector<digest> capacity_kept_digests(std::span<const digest> page_digests) {
+    if (page_digests.size() <= 3) {
+        return std::vector<digest>(page_digests.begin(), page_digests.end());
+    }
+    return {page_digests[0], page_digests[page_digests.size() - 2], page_digests[page_digests.size() - 1]};
+}
+
+/*!
+ * @brief Requires that state is the state of a request with capacity_policy() at a cycle end after the kept tokens
+ * history.
+ */
+void require_capacity_state(const state_record& state, std::span<const std::int64_t> history) {
+    const std::vector<digest> kept = capacity_kept_digests(make_page_digests(root_digest, history, page_size));
+    REQUIRE(state.token_count == history.size());
+    REQUIRE(state.rope_position == static_cast<std::int64_t>(kept.size() * page_size));
+    REQUIRE(state.layout_states.size() == 1);
+    REQUIRE((state.layout_states[0] == page_layout_state(kv_layout, kept)));
+}
+
+constexpr std::int64_t mass_table_pages = 16;
+
+/*!
+ * @brief Sets the mass of the page at each RoPE position to 1 + (page % 3) with the norm 1, and to 0 with the norm 0
+ * for the pages that start at cold_positions.
+ */
+void set_page_masses(
+    const at::Tensor& page_masses,
+    const at::Tensor& page_norms,
+    const std::vector<std::int32_t>& cold_positions
+) {
+    std::vector<float> masses;
+    std::vector<float> norms;
+    for (std::int64_t page = 0; page < mass_table_pages; page++) {
+        const bool cold = std::ranges::contains(cold_positions, static_cast<std::int32_t>(page * page_size));
+        masses.push_back(cold ? 0.0F : static_cast<float>(1 + page % 3));
+        norms.push_back(cold ? 0.0F : 1.0F);
+    }
+    page_masses.copy_(at::tensor(masses, at::kFloat).to(device));
+    page_norms.copy_(at::tensor(norms, at::kFloat).to(device));
+    c10::cuda::device_synchronize();
+}
+
+at::Tensor make_page_table() {
+    return at::zeros({mass_table_pages}, at::device(device).dtype(at::kFloat));
+}
+
+std::move_only_function<model_modules()>
+page_mass_modules(const at::Tensor& page_masses, const at::Tensor& page_norms) {
+    return [page_masses, page_norms]() {
+        return model_modules{
+            .model = std::make_unique<page_mass_model>(page_masses, page_norms, page_size, shard_shape().draft_slots),
+            .lm_head = std::make_unique<successor_head>(),
+            .draft_model = nullptr,
+        };
+    };
+}
+
+/*!
+ * @return The history pages that the request of the score test keeps at the cycle end after cycle_end pages. The
+ * request evicts by score from its cycle end 6 on. Cycle end 6 evicts the cold page 2. Cycle end 7 evicts the cold
+ * page 5, which is the working page at cycle end 6.
+ */
+std::vector<std::size_t> score_kept_pages(std::size_t cycle_end) {
+    std::vector<std::size_t> pages;
+    for (std::size_t page = 0; page < cycle_end; page++) {
+        if ((page == 2 && cycle_end >= 6) || (page == 5 && cycle_end >= 7)) {
+            continue;
+        }
+        pages.push_back(page);
+    }
+    return pages;
 }
 
 std::vector<std::int64_t> successors(std::int64_t first, std::size_t count) {
@@ -254,14 +440,6 @@ std::vector<std::int64_t> successors(std::int64_t first, std::size_t count) {
         tokens.push_back((first + static_cast<std::int64_t>(i)) % vocabulary);
     }
     return tokens;
-}
-
-std::vector<block_key> layout_keys(std::span<const digest> page_digests, std::uint32_t layout_id) {
-    std::vector<block_key> keys;
-    for (const digest& page : page_digests) {
-        keys.push_back(block_key{.page_digest = page, .layout_id = layout_id});
-    }
-    return keys;
 }
 
 std::uint64_t store_reads(const block_store& store) {
@@ -277,37 +455,41 @@ std::uint64_t store_reads(const block_store& store) {
  */
 std::vector<std::int64_t>
 generate_after_resume(shard_setup& source, shard_setup& resumed, const block_store::lease& lease, bool recurrent) {
-    REQUIRE(source.add(0, new_request(successors(1, 6), source.layout_count()), lease).has_value());
+    REQUIRE(source.add(0, new_request(successors(1, 6), source.descriptors()), lease).has_value());
     REQUIRE((source.generate(plan({0}, {6})) == token_lists_type{{7}}));
     for (const std::int64_t token : successors(8, 3)) {
         REQUIRE((source.generate(plan({0}, {1})) == token_lists_type{{token}}));
     }
 
     const std::vector<digest> page_digests = make_page_digests(root_digest, successors(1, 8), page_size);
-    const stored_keys_type keys = source.store_blocks(0);
-    REQUIRE(keys.has_value());
-    key_lists_type expected_keys{layout_keys(page_digests, kv_layout)};
+    const state_record state = source.stored_state(0);
+    state_record expected{
+        .token_count = 8,
+        .rope_position = 8,
+        .layout_states = {page_layout_state(kv_layout, page_digests)},
+    };
     if (recurrent) {
-        expected_keys.push_back(layout_keys(std::span<const digest>(page_digests).last(1), recurrent_layout));
+        expected.layout_states.push_back(
+            layout_state{
+                .layout_id = recurrent_layout,
+                .page_digests = {page_digests.back()},
+                .rope_positions = {},
+                .eviction = std::nullopt,
+            }
+        );
     }
-    REQUIRE((*keys == expected_keys));
+    REQUIRE((state == expected));
     source.remove(0);
 
-    std::vector<std::vector<std::int32_t>> block_rope_positions{{0, 4}};
-    if (recurrent) {
-        block_rope_positions.emplace_back();
-    }
-    const add_request_params start{
+    const add_request_params params{
         .tokens = {9, 10},
         .sampling = sampling_params{},
         .max_generated_tokens = 100,
-        .token_count = 8,
-        .rope_position = 8,
+        .eviction = eviction_policy{},
         .last_page_digest = page_digests.back(),
-        .block_keys = *keys,
-        .block_rope_positions = std::move(block_rope_positions),
+        .state = state,
     };
-    REQUIRE(resumed.add(0, start, lease).has_value());
+    REQUIRE(resumed.add(0, params, lease).has_value());
     std::vector<std::int64_t> generated = resumed.generate(plan({0}, {2}))[0];
     for (std::size_t step = 0; step < 2; step++) {
         const token_lists_type decoded = resumed.generate(plan({0}, {1}));
@@ -321,7 +503,7 @@ generate_after_resume(shard_setup& source, shard_setup& resumed, const block_sto
  * an interruption in slot 1 of target.
  */
 std::vector<std::int64_t> generate_without_interruption(shard_setup& target, const block_store::lease& lease) {
-    REQUIRE(target.add(1, new_request(successors(1, 6), target.layout_count()), lease).has_value());
+    REQUIRE(target.add(1, new_request(successors(1, 6), target.descriptors()), lease).has_value());
     REQUIRE((target.generate(plan({1}, {6})) == token_lists_type{{7}}));
     std::vector<std::int64_t> generated;
     for (std::size_t step = 0; step < 6; step++) {
@@ -370,7 +552,7 @@ TEST_CASE(
     shard_setup setup(store.store, model_layouts::kv, std::nullopt);
     const block_store::lease lease = store.store.open_lease();
 
-    REQUIRE(setup.add(0, new_request({3, 4, 5}, setup.layout_count()), lease).has_value());
+    REQUIRE(setup.add(0, new_request({3, 4, 5}, setup.descriptors()), lease).has_value());
 
     REQUIRE((setup.generate(plan({0}, {3})) == token_lists_type{{6}}));
     setup.remove(0);
@@ -383,7 +565,7 @@ TEST_CASE("a request that prefills in two chunks generates only in the step that
     test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
     shard_setup setup(store.store, model_layouts::kv, std::nullopt);
     const block_store::lease lease = store.store.open_lease();
-    REQUIRE(setup.add(0, new_request(successors(1, 6), setup.layout_count()), lease).has_value());
+    REQUIRE(setup.add(0, new_request(successors(1, 6), setup.descriptors()), lease).has_value());
 
     REQUIRE((setup.generate(plan({0}, {4})) == token_lists_type{std::vector<std::int64_t>{}}));
     REQUIRE((setup.generate(plan({0}, {2})) == token_lists_type{{7}}));
@@ -397,7 +579,7 @@ TEST_CASE("a decoding request without drafts generates the successor of its prev
     test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
     shard_setup setup(store.store, model_layouts::kv, std::nullopt);
     const block_store::lease lease = store.store.open_lease();
-    REQUIRE(setup.add(0, new_request({3}, setup.layout_count()), lease).has_value());
+    REQUIRE(setup.add(0, new_request({3}, setup.descriptors()), lease).has_value());
     REQUIRE((setup.generate(plan({0}, {1})) == token_lists_type{{4}}));
 
     for (const std::int64_t token : successors(5, 4)) {
@@ -418,7 +600,7 @@ TEST_CASE(
     shard_setup disagreeing(store.store, model_layouts::kv, disagreeing_draft_step);
     const block_store::lease lease = store.store.open_lease();
     for (shard_setup* setup : {&agreeing, &disagreeing}) {
-        REQUIRE(setup->add(0, new_request({3}, setup->layout_count()), lease).has_value());
+        REQUIRE(setup->add(0, new_request({3}, setup->descriptors()), lease).has_value());
         REQUIRE((setup->generate(plan({0}, {1})) == token_lists_type{{4}}));
     }
 
@@ -439,8 +621,8 @@ TEST_CASE("a prefill chunk and a decoding request that share a step generate the
     shard_setup separate(store.store, model_layouts::kv, std::nullopt);
     const block_store::lease lease = store.store.open_lease();
     for (shard_setup* setup : {&shared, &separate}) {
-        REQUIRE(setup->add(0, new_request({10, 11, 12}, setup->layout_count()), lease).has_value());
-        REQUIRE(setup->add(1, new_request({3}, setup->layout_count()), lease).has_value());
+        REQUIRE(setup->add(0, new_request({10, 11, 12}, setup->descriptors()), lease).has_value());
+        REQUIRE(setup->add(1, new_request({3}, setup->descriptors()), lease).has_value());
         REQUIRE((setup->generate(plan({1}, {1})) == token_lists_type{{4}}));
     }
 
@@ -463,8 +645,8 @@ TEST_CASE("two requests that decode in the same steps each generate their own se
     test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
     shard_setup setup(store.store, model_layouts::kv, std::nullopt);
     const block_store::lease lease = store.store.open_lease();
-    REQUIRE(setup.add(0, new_request({3}, setup.layout_count()), lease).has_value());
-    REQUIRE(setup.add(2, new_request({20}, setup.layout_count()), lease).has_value());
+    REQUIRE(setup.add(0, new_request({3}, setup.descriptors()), lease).has_value());
+    REQUIRE(setup.add(2, new_request({20}, setup.descriptors()), lease).has_value());
     REQUIRE((setup.generate(plan({0, 2}, {1, 1})) == token_lists_type{{4}, {21}}));
 
     for (std::int64_t step = 0; step < 3; step++) {
@@ -484,20 +666,22 @@ TEST_CASE(
     test_store store(successor_descriptors(model_layouts::kv, true, successor_block_bytes));
     shard_setup setup(store.store, model_layouts::kv, agreeing_draft_step);
     const block_store::lease lease = store.store.open_lease();
-    REQUIRE(setup.add(0, new_request({1, 2, 3}, setup.layout_count()), lease).has_value());
+    REQUIRE(setup.add(0, new_request({1, 2, 3}, setup.descriptors()), lease).has_value());
     REQUIRE((setup.generate(plan({0}, {3})) == token_lists_type{{4}}));
 
     for (std::int64_t step = 0; step < 4; step++) {
         REQUIRE((setup.generate(plan({0}, {2})) == token_lists_type{successors(5 + 2 * step, 2)}));
     }
-    const stored_keys_type keys = setup.store_blocks(0);
+    const state_record state = setup.stored_state(0);
 
     const std::vector<digest> page_digests = make_page_digests(root_digest, successors(1, 11), page_size);
     REQUIRE(page_digests.size() == 2);
-    REQUIRE(keys.has_value());
-    REQUIRE(
-        (*keys == key_lists_type{layout_keys(page_digests, kv_layout), layout_keys(page_digests, draft_kv_layout)})
-    );
+    const state_record expected{
+        .token_count = 8,
+        .rope_position = 8,
+        .layout_states = {page_layout_state(kv_layout, page_digests), page_layout_state(draft_kv_layout, page_digests)},
+    };
+    REQUIRE((state == expected));
     setup.remove(0);
 }
 
@@ -532,9 +716,9 @@ TEST_CASE(
     test_store store(successor_descriptors(model_layouts::kv, false, block_bytes));
     shard_setup setup(store.store, model_layouts::kv, std::nullopt, block_bytes, slab_bytes());
     const block_store::lease lease = store.store.open_lease();
-    REQUIRE(setup.add(0, new_request({1, 2, 3}, setup.layout_count()), lease).has_value());
+    REQUIRE(setup.add(0, new_request({1, 2, 3}, setup.descriptors()), lease).has_value());
     REQUIRE((setup.generate(plan({0}, {3})) == token_lists_type{{4}}));
-    REQUIRE(setup.add(1, new_request(successors(10, 16), setup.layout_count()), lease).has_value());
+    REQUIRE(setup.add(1, new_request(successors(10, 16), setup.descriptors()), lease).has_value());
     REQUIRE((setup.generate(plan({1}, {8})) == token_lists_type{std::vector<std::int64_t>{}}));
 
     const step_result_type eight_tokens = setup.step(plan({1}, {8}));
@@ -558,24 +742,30 @@ TEST_CASE("an add_request whose store read fails returns the error of the store 
     threaded_block_store store(std::make_unique<refusing_read_block_store>(back));
     shard_setup setup(store, model_layouts::kv, std::nullopt);
     const block_store::lease lease = store.open_lease();
-    const block_key stored_key{.page_digest = pulsarlm::testing::page_digest(1), .layout_id = kv_layout};
-    const add_request_params start{
+    const add_request_params params{
         .tokens = {5},
         .sampling = sampling_params{},
         .max_generated_tokens = 100,
-        .token_count = 4,
-        .rope_position = 4,
+        .eviction = eviction_policy{},
         .last_page_digest = pulsarlm::testing::page_digest(1),
-        .block_keys = {{stored_key}},
-        .block_rope_positions = {{0}},
+        .state = state_record{
+            .token_count = 4,
+            .rope_position = 4,
+            .layout_states = {layout_state{
+                .layout_id = kv_layout,
+                .page_digests = {pulsarlm::testing::page_digest(1)},
+                .rope_positions = {0},
+                .eviction = std::nullopt,
+            }},
+        },
     };
 
-    const add_result_type failed = setup.add(0, start, lease);
+    const add_result_type failed = setup.add(0, params, lease);
 
     REQUIRE(!failed.has_value());
     REQUIRE(std::holds_alternative<io_error_type>(failed.error()));
     REQUIRE(std::get<io_error_type>(failed.error()).cause == io_error_type::cause_type::store_error);
-    REQUIRE(setup.add(0, new_request({1, 2, 3}, setup.layout_count()), lease).has_value());
+    REQUIRE(setup.add(0, new_request({1, 2, 3}, setup.descriptors()), lease).has_value());
     REQUIRE((setup.generate(plan({0}, {3})) == token_lists_type{{4}}));
     setup.remove(0);
 }
@@ -588,7 +778,7 @@ TEST_CASE("after remove_request no block has a reference") {
     test_store store(successor_descriptors(layouts, true, successor_block_bytes));
     shard_setup setup(store.store, layouts, agreeing_draft_step);
     const block_store::lease lease = store.store.open_lease();
-    REQUIRE(setup.add(0, new_request(successors(1, 6), setup.layout_count()), lease).has_value());
+    REQUIRE(setup.add(0, new_request(successors(1, 6), setup.descriptors()), lease).has_value());
     REQUIRE((setup.generate(plan({0}, {6})) == token_lists_type{{7}}));
     REQUIRE((setup.generate(plan({0}, {2})) == token_lists_type{{8, 9}}));
     REQUIRE(setup.store_blocks(0).has_value());
@@ -597,6 +787,227 @@ TEST_CASE("after remove_request no block has a reference") {
     setup.remove(0);
 
     REQUIRE(setup.statistics().referenced_blocks == 0);
+}
+
+TEST_CASE("a request with a capacity keeps its sink page and its newest pages at each cycle end") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
+    shard_setup setup(store.store, model_layouts::kv, std::nullopt);
+    const block_store::lease lease = store.store.open_lease();
+    REQUIRE(setup.add(0, new_request(successors(1, 4), setup.descriptors(), capacity_policy()), lease).has_value());
+    REQUIRE((setup.generate(plan({0}, {4})) == token_lists_type{{5}}));
+
+    for (std::size_t cycle_end = 1; cycle_end <= 6; cycle_end++) {
+        const std::vector<std::int64_t> history = successors(1, 4 * cycle_end);
+        const state_record state = setup.stored_state(0);
+        require_capacity_state(state, history);
+        REQUIRE(setup.statistics().referenced_blocks == state.layout_states[0].page_digests.size());
+        for (std::size_t step = 0; step < 4; step++) {
+            REQUIRE((setup.decode(0) == successors(static_cast<std::int64_t>(4 * cycle_end + 2 + step), 1)));
+        }
+    }
+    const std::vector<std::int64_t> history = successors(1, 28);
+    const std::vector<digest> page_digests = make_page_digests(root_digest, history, page_size);
+    const std::vector<block_key> released = store.released();
+    REQUIRE(released.size() == 4);
+    for (std::size_t page = 1; page <= 4; page++) {
+        REQUIRE(std::ranges::contains(released, block_key{.page_digest = page_digests[page], .layout_id = kv_layout}));
+    }
+    setup.remove(0);
+}
+
+TEST_CASE("store_blocks returns no state for an evicting request before its first cycle end") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
+    shard_setup setup(store.store, model_layouts::kv, std::nullopt);
+    const block_store::lease lease = store.store.open_lease();
+    REQUIRE(setup.add(0, new_request(successors(1, 3), setup.descriptors(), capacity_policy()), lease).has_value());
+    REQUIRE((setup.generate(plan({0}, {3})) == token_lists_type{{4}}));
+
+    const stored_state_type before = setup.store_blocks(0);
+    REQUIRE(before.has_value());
+    REQUIRE(!before->has_value());
+
+    REQUIRE((setup.decode(0) == std::vector<std::int64_t>{5}));
+    const stored_state_type after = setup.store_blocks(0);
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    require_capacity_state(**after, successors(1, 4));
+    setup.remove(0);
+}
+
+TEST_CASE("a request with a score policy evicts its pages without mass after the warm-up and releases their blocks") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const at::Tensor page_masses = make_page_table();
+    const at::Tensor page_norms = make_page_table();
+    const std::vector<std::size_t> cold_pages{2, 5};
+    set_page_masses(page_masses, page_norms, {8, 20});
+    test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
+    shard_setup setup(store.store, page_mass_modules(page_masses, page_norms), slab_bytes());
+    const block_store::lease lease = store.store.open_lease();
+    REQUIRE(setup.add(0, new_request(successors(1, 4), setup.descriptors(), score_policy()), lease).has_value());
+    REQUIRE((setup.generate(plan({0}, {4})) == token_lists_type{{5}}));
+    const std::vector<digest> page_digests = make_page_digests(root_digest, successors(1, 32), page_size);
+
+    state_record last_state;
+    for (std::size_t cycle_end = 1; cycle_end <= 8; cycle_end++) {
+        const state_record state = setup.stored_state(0);
+        const std::vector<std::size_t> kept_pages = score_kept_pages(cycle_end);
+        std::vector<digest> expected_digests;
+        for (const std::size_t page : kept_pages) {
+            expected_digests.push_back(page_digests[page]);
+        }
+        REQUIRE(state.token_count == cycle_end * page_size);
+        REQUIRE(state.rope_position == static_cast<std::int64_t>(kept_pages.size() * page_size));
+        REQUIRE(state.layout_states.size() == 1);
+        const layout_state& layout = state.layout_states[0];
+        REQUIRE((layout.page_digests == expected_digests));
+        REQUIRE((layout.rope_positions == consecutive_rope_positions(kept_pages.size())));
+        REQUIRE(layout.eviction.has_value());
+        REQUIRE(layout.eviction->mass_norms.size() == kept_pages.size());
+        REQUIRE(layout.eviction->mass_sums.size() == kept_pages.size());
+        REQUIRE(layout.eviction->density_means.size() == 1);
+        REQUIRE(layout.eviction->density_m2s.size() == 1);
+        REQUIRE(setup.statistics().referenced_blocks == kept_pages.size());
+
+        std::vector<std::int32_t> cold_positions;
+        for (std::size_t j = 0; j < kept_pages.size(); j++) {
+            if (std::ranges::contains(cold_pages, kept_pages[j])) {
+                cold_positions.push_back(layout.rope_positions[j]);
+            }
+        }
+        if (std::ranges::contains(cold_pages, cycle_end)) {
+            cold_positions.push_back(static_cast<std::int32_t>(state.rope_position));
+        }
+        set_page_masses(page_masses, page_norms, cold_positions);
+        last_state = state;
+        if (cycle_end < 8) {
+            for (std::size_t step = 0; step < 4; step++) {
+                REQUIRE((setup.decode(0) == successors(static_cast<std::int64_t>(4 * cycle_end + 2 + step), 1)));
+            }
+        }
+    }
+    REQUIRE(last_state.layout_states[0].eviction->density_count == 4);
+    REQUIRE(last_state.layout_states[0].eviction->score_count == 3);
+    REQUIRE(std::ranges::all_of(last_state.layout_states[0].eviction->mass_norms, [](float norm) {
+        return norm > 0.0F;
+    }));
+
+    REQUIRE((setup.decode(0) == std::vector<std::int64_t>{34 % vocabulary}));
+    REQUIRE((setup.decode(0) == std::vector<std::int64_t>{35 % vocabulary}));
+    REQUIRE((setup.stored_state(0) == last_state));
+    REQUIRE(
+        (store.released() ==
+         std::vector<block_key>{
+             block_key{.page_digest = page_digests[2], .layout_id = kv_layout},
+             block_key{.page_digest = page_digests[5], .layout_id = kv_layout},
+         })
+    );
+    setup.remove(0);
+}
+
+TEST_CASE(
+    "a request started from the state of another request at a cycle end continues like the other request, up to its "
+    "next cycle end"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const at::Tensor page_masses = make_page_table();
+    const at::Tensor page_norms = make_page_table();
+    set_page_masses(page_masses, page_norms, {});
+    test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
+    shard_setup setup(store.store, page_mass_modules(page_masses, page_norms), slab_bytes());
+    const block_store::lease lease = store.store.open_lease();
+    REQUIRE(
+        setup.add(0, new_request(successors(1, 8), setup.descriptors(), score_and_capacity_policy()), lease).has_value()
+    );
+    REQUIRE((setup.generate(plan({0}, {8})) == token_lists_type{{9}}));
+    for (std::size_t step = 0; step < 8; step++) {
+        REQUIRE((setup.decode(0) == successors(static_cast<std::int64_t>(10 + step), 1)));
+    }
+    const state_record second_cycle_end = setup.stored_state(0);
+    REQUIRE(second_cycle_end.token_count == 16);
+    REQUIRE(second_cycle_end.layout_states[0].page_digests.size() == 3);
+    REQUIRE(second_cycle_end.layout_states[0].eviction.has_value());
+
+    const std::uint64_t reads_before = store_reads(store.store);
+    const add_request_params resumed{
+        .tokens = {17},
+        .sampling = sampling_params{},
+        .max_generated_tokens = 100,
+        .eviction = score_and_capacity_policy(),
+        .last_page_digest = make_page_digests(root_digest, successors(1, 16), page_size).back(),
+        .state = second_cycle_end,
+    };
+    REQUIRE(setup.add(1, resumed, lease).has_value());
+    REQUIRE(store_reads(store.store) == reads_before);
+
+    std::vector<std::int64_t> continued;
+    std::vector<std::int64_t> restarted;
+    for (std::size_t step = 0; step < 10; step++) {
+        const std::vector<std::int64_t> continued_tokens = setup.decode(0);
+        const std::vector<std::int64_t> restarted_tokens = setup.decode(1);
+        continued.insert(continued.end(), continued_tokens.begin(), continued_tokens.end());
+        restarted.insert(restarted.end(), restarted_tokens.begin(), restarted_tokens.end());
+        if (step == 7) {
+            const state_record continued_state = setup.stored_state(0);
+            const state_record restarted_state = setup.stored_state(1);
+            REQUIRE(continued_state.token_count == 24);
+            REQUIRE(continued_state.layout_states[0].page_digests.size() == 3);
+            const eviction_state& eviction = *continued_state.layout_states[0].eviction;
+            REQUIRE(eviction.density_count > 0);
+            REQUIRE(std::ranges::all_of(eviction.mass_norms, [](float norm) { return norm > 0.0F; }));
+            REQUIRE((restarted_state == continued_state));
+        }
+    }
+    REQUIRE((continued == successors(18, 10)));
+    REQUIRE((restarted == continued));
+    setup.remove(0);
+    setup.remove(1);
+}
+
+TEST_CASE("two requests that end their cycles in one step evict together, and a third request of the step does not") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
+    shard_setup setup(store.store, model_layouts::kv, std::nullopt);
+    const block_store::lease lease = store.store.open_lease();
+    REQUIRE(setup.add(0, new_request(successors(1, 3), setup.descriptors(), capacity_policy()), lease).has_value());
+    REQUIRE(setup.add(1, new_request(successors(11, 3), setup.descriptors(), capacity_policy()), lease).has_value());
+    REQUIRE(setup.add(2, new_request({20}, setup.descriptors()), lease).has_value());
+    REQUIRE((setup.generate(plan({0, 1, 2}, {3, 3, 1})) == token_lists_type{{4}, {14}, {21}}));
+
+    for (std::size_t step = 0; step < 17; step++) {
+        const auto offset = static_cast<std::int64_t>(step);
+        REQUIRE(
+            (setup.generate(plan({0, 1, 2}, {1, 1, 1})) ==
+             token_lists_type{successors(5 + offset, 1), successors(15 + offset, 1), successors(22 + offset, 1)})
+        );
+        if (step % 4 == 0) {
+            const std::size_t tokens = 4 + step;
+            require_capacity_state(setup.stored_state(0), successors(1, tokens));
+            require_capacity_state(setup.stored_state(1), successors(11, tokens));
+        }
+    }
+    const std::vector<digest> third_digests = make_page_digests(root_digest, successors(20, 16), page_size);
+    const state_record third_expected{
+        .token_count = 16,
+        .rope_position = 16,
+        .layout_states = {page_layout_state(kv_layout, third_digests)},
+    };
+    REQUIRE((setup.stored_state(2) == third_expected));
+    REQUIRE(setup.statistics().referenced_blocks == 3 + 3 + 5);
+    setup.remove(0);
+    setup.remove(1);
+    setup.remove(2);
 }
 
 TEST_CASE("two shards on one GPU with one store run requests at the same time from two threads") {
@@ -616,7 +1027,7 @@ TEST_CASE("two shards on one GPU with one store run requests at the same time fr
         try {
             shard_setup& setup = *setups[thread];
             const std::int64_t first_token = 3 + 10 * static_cast<std::int64_t>(thread);
-            if (!setup.add(0, new_request({first_token}, setup.layout_count()), leases[thread]).has_value()) {
+            if (!setup.add(0, new_request({first_token}, setup.descriptors()), leases[thread]).has_value()) {
                 return;
             }
             for (std::size_t step = 0; step <= decoding_steps; step++) {
