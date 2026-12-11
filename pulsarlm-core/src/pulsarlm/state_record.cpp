@@ -60,8 +60,8 @@ std::vector<std::byte> encode_state_record(const state_record& record) {
     append(bytes, format_version);
     append(bytes, record.token_count);
     append(bytes, static_cast<std::uint64_t>(record.rope_position));
-    append(bytes, to_count(record.layouts.size()));
-    for (const state_layout& layout : record.layouts) {
+    append(bytes, to_count(record.layout_states.size()));
+    for (const layout_state& layout : record.layout_states) {
         assert(layout.rope_positions.empty() || layout.rope_positions.size() == layout.page_digests.size());
         append(bytes, layout.layout_id);
         append(bytes, to_count(layout.page_digests.size()));
@@ -99,12 +99,12 @@ std::expected<state_record, state_decode_error> decode_state_record(std::span<co
     if (!fits(rest, layout_count, layout_header_size)) {
         return failure(cause_type::truncated);
     }
-    record.layouts.reserve(layout_count);
+    record.layout_states.reserve(layout_count);
     for (std::uint32_t l = 0; l < layout_count; l++) {
         if (rest.size() < layout_header_size) {
             return failure(cause_type::truncated);
         }
-        state_layout& layout = record.layouts.emplace_back();
+        layout_state& layout = record.layout_states.emplace_back();
         layout.layout_id = read<std::uint32_t>(rest);
         const std::uint32_t digest_count = read<std::uint32_t>(rest);
         const std::uint32_t rope_position_count = read<std::uint32_t>(rest);

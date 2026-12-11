@@ -11,11 +11,11 @@
 namespace pulsarlm {
 
 /*!
- * @brief The blocks of one layout that a stored state names, in the order of the block list of the layout.
+ * @brief The state of one layout in a stored state: its blocks in the order of the block list of the layout.
  *
  * The key of block i is page_digests[i] with layout_id.
  */
-struct state_layout {
+struct layout_state {
     std::uint32_t layout_id;
     std::vector<digest> page_digests;
     /*!
@@ -23,7 +23,7 @@ struct state_layout {
      */
     std::vector<std::int32_t> rope_positions;
 
-    friend bool operator==(const state_layout& a, const state_layout& b) noexcept = default;
+    friend bool operator==(const layout_state& a, const layout_state& b) noexcept = default;
 };
 
 /*!
@@ -40,7 +40,7 @@ struct state_record {
      * @brief The RoPE position of the first token after the state.
      */
     std::int64_t rope_position;
-    std::vector<state_layout> layouts;
+    std::vector<layout_state> layout_states;
 
     friend bool operator==(const state_record& a, const state_record& b) noexcept = default;
 };

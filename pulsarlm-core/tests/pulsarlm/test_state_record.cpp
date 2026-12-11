@@ -52,13 +52,13 @@ state_record make_two_layout_record() {
     return state_record{
         .token_count = 48,
         .rope_position = 52,
-        .layouts = {
-            state_layout{
+        .layout_states = {
+            layout_state{
                 .layout_id = 3,
                 .page_digests = {digest{.hi = 1, .lo = 2}, digest{.hi = 3, .lo = 4}},
                 .rope_positions = {0, 16},
             },
-            state_layout{
+            layout_state{
                 .layout_id = 7,
                 .page_digests = {digest{.hi = 5, .lo = 6}},
                 .rope_positions = {},
@@ -73,8 +73,8 @@ TEST_CASE("a record with several layouts is unchanged after encoding and decodin
     const state_record record{
         .token_count = 0x1'0000'0005ull,
         .rope_position = -17,
-        .layouts = {
-            state_layout{
+        .layout_states = {
+            layout_state{
                 .layout_id = 0,
                 .page_digests =
                     {
@@ -84,12 +84,12 @@ TEST_CASE("a record with several layouts is unchanged after encoding and decodin
                     },
                 .rope_positions = {-32, 0, 2147483647},
             },
-            state_layout{
+            layout_state{
                 .layout_id = 0xFFFF'FFFFu,
                 .page_digests = {digest{.hi = 0xDEAD'BEEF'0000'0001ull, .lo = 0x1234'5678'9ABC'DEF0ull}},
                 .rope_positions = {},
             },
-            state_layout{
+            layout_state{
                 .layout_id = 9,
                 .page_digests = {},
                 .rope_positions = {},
@@ -102,7 +102,7 @@ TEST_CASE("a record with several layouts is unchanged after encoding and decodin
 }
 
 TEST_CASE("a record without layouts is unchanged after encoding and decoding") {
-    const state_record record{.token_count = 0, .rope_position = 0, .layouts = {}};
+    const state_record record{.token_count = 0, .rope_position = 0, .layout_states = {}};
     const auto decoded = decode_state_record(encode_state_record(record));
     REQUIRE(decoded.has_value());
     REQUIRE((*decoded == record));
@@ -112,8 +112,8 @@ TEST_CASE("the bytes of a small record are little-endian fields in the documente
     const state_record record{
         .token_count = 0x4142'4344'4546'4748ull,
         .rope_position = 0x5152'5354'5556'5758ll,
-        .layouts = {
-            state_layout{
+        .layout_states = {
+            layout_state{
                 .layout_id = 0x0102'0304u,
                 .page_digests = {digest{.hi = 0x1112'1314'1516'1718ull, .lo = 0x2122'2324'2526'2728ull}},
                 .rope_positions = {0x3132'3334},
