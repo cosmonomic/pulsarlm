@@ -77,6 +77,7 @@ struct state_decode_error {
  * in 8 bytes each, and each RoPE position in 4 bytes.
  *
  * @pre The RoPE positions of every layout are empty or as many as the page digests of the layout.
+ * @pre The record has fewer than 2^32 layouts, and every layout has fewer than 2^32 page digests.
  */
 std::vector<std::byte> encode_state_record(const state_record& record);
 
