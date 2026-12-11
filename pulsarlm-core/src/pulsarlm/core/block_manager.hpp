@@ -82,10 +82,25 @@ class block_manager {
     };
 
     /*!
-     * @brief Receives the new blocks of a call of grow_requests, and returns for each request of the call the digests
-     * of the pages that became complete, in the order of the pages.
+     * @brief What one call of work did to the blocks of one request.
      */
-    using work_type = std::move_only_function<task<std::vector<std::vector<digest>>>(const new_block_list&)>;
+    struct request_change {
+        /*!
+         * @brief The digests of the pages that became complete, in the order of the pages.
+         */
+        std::vector<digest> completed_page_digests;
+        /*!
+         * @brief The blocks of the request after an eviction, one list for each layout in the order of the
+         * descriptors. Empty for a request without an eviction during work.
+         */
+        std::vector<std::vector<std::int64_t>> kept_block_ptrs;
+    };
+
+    /*!
+     * @brief Receives the new blocks of a call of grow_requests, and returns the change of each request of the
+     * call.
+     */
+    using work_type = std::move_only_function<task<std::vector<request_change>>(const new_block_list&)>;
 
     /*!
      * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
@@ -139,17 +154,27 @@ class block_manager {
      * returns as complete. A pending page-end block gets the key of its page when work returns that page as
      * complete, and the manager releases the block otherwise.
      *
+     * For a request whose change has kept_block_ptrs, the call then removes from the list of every layout with one
+     * block per page each block that kept_block_ptrs of the layout does not contain. The manager releases each
+     * removed block in the block cache, and releases the key of each removed block in the lease of the request. The
+     * blocks of a recurrent state layout stay.
+     *
      * The allocation runs when the returned task starts.
      *
+     * @param leases The lease of each request in the store.
      * @param token_counts The largest number of tokens that each request can have when work completes.
      * @pre The returned tasks start in the order of the steps of the shard, and for one request the calls of work
      * complete in the order in which the tasks started.
-     * @pre When work completes, no queued GPU work still writes a block of a page that work returns as complete.
+     * @pre When work completes, no queued GPU work still writes a block of a page that work returns as complete,
+     * and no queued GPU work still reads a block that kept_block_ptrs leaves out.
+     * @pre The lists of kept_block_ptrs contain the blocks of the request in their order before work, without the
+     * removed blocks.
      * @return Nothing, or the error of the first failed allocation. After an error no request has grown, and work
      * did not run.
      */
     task<std::expected<void, allocation_error>> grow_requests(
         std::span<const request_id_type> request_ids,
+        std::span<const std::reference_wrapper<const block_store::lease>> leases,
         std::span<const std::uint64_t> token_counts,
         work_type work
     );

@@ -143,7 +143,7 @@ class shard_state {
     std::span<const block_descriptor> block_descriptors() const noexcept;
     task<add_result_type> add_request(
         shard::request_slot_id_type request_slot_id,
-        request_start start,
+        add_request_params start,
         const block_store::lease& lease,
         std::stop_token cancellation
     );
@@ -209,7 +209,7 @@ class shard_state {
     std::vector<std::optional<request_record>> records;  // [max_running_requests]
 
     request_record& record(shard::request_slot_id_type request_slot_id);
-    void write_row(shard::request_slot_id_type request_slot_id, const request_start& start);
+    void write_row(shard::request_slot_id_type request_slot_id, const add_request_params& start);
     void copy_resumed_state(shard::request_slot_id_type request_slot_id);
     step_buffer_type take_step_buffers(std::size_t size_bucket);
     void fill_step_change(
@@ -286,7 +286,7 @@ shard_state::request_record& shard_state::record(shard::request_slot_id_type req
     return *this->records[request_slot_id];
 }
 
-void shard_state::write_row(shard::request_slot_id_type request_slot_id, const request_start& start) {
+void shard_state::write_row(shard::request_slot_id_type request_slot_id, const add_request_params& start) {
     c10::cuda::CUDAStreamGuard guard(this->compute_stream);
     const std::size_t slot_blocks = static_cast<std::size_t>(this->layout_offsets.back());
     std::vector<std::int64_t> block_ptrs(slot_blocks, 0);
@@ -359,7 +359,7 @@ void shard_state::copy_resumed_state(shard::request_slot_id_type request_slot_id
 
 task<shard_state::add_result_type> shard_state::add_request(
     shard::request_slot_id_type request_slot_id,
-    request_start start,
+    add_request_params start,
     const block_store::lease& lease,
     std::stop_token cancellation
 ) {
@@ -740,7 +740,7 @@ std::span<const block_descriptor> shard::block_descriptors() const noexcept {
 task<std::expected<void, std::variant<block_manager::allocation_error, block_store::block_store_io_error>>>
 shard::add_request(
     request_slot_id_type request_slot_id,
-    request_start start,
+    add_request_params start,
     const block_store::lease& lease,
     std::stop_token cancellation
 ) {

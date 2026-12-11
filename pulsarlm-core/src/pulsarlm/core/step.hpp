@@ -81,7 +81,6 @@ struct step_change {
      */
     at::Tensor appended_block_offsets;  // int32 [appended blocks]
     at::Tensor appended_block_ptrs;  // int64 [appended blocks]
-    at::Tensor appended_block_rope_positions;  // int32 [appended blocks]
 
     /*!
      * @brief The blocks that the step puts in place of blocks of recurrent state layouts. Entry i writes
@@ -94,8 +93,12 @@ struct step_change {
 };
 
 /*!
- * @brief Queues the change of a step on the request table: the appended blocks of page layouts with their counts,
- * and the replaced blocks of recurrent state layouts.
+ * @brief Queues the change of a step on the request table: the appended blocks of page layouts with their counts
+ * and their RoPE positions, and the replaced blocks of recurrent state layouts.
+ *
+ * The first block that the step appends to a list has the RoPE position of the last block of the list plus
+ * table.page_size, or 0 for a list without blocks, and each further appended block of the list is table.page_size
+ * later.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it. After the call, the scratch row of table has
  * no blocks.

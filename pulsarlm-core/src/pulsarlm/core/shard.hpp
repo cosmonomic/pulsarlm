@@ -7,6 +7,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <variant>
@@ -20,8 +21,10 @@
 #include "pulsarlm/digest.hpp"
 #include "pulsarlm/engine_shape.hpp"
 #include "pulsarlm/event_loop.hpp"
+#include "pulsarlm/eviction_policy.hpp"
 #include "pulsarlm/model.hpp"
 #include "pulsarlm/sampling_params.hpp"
+#include "pulsarlm/state_record.hpp"
 
 namespace pulsarlm::core {
 
@@ -41,9 +44,10 @@ struct step_plan {
 };
 
 /*!
- * @brief What a shard needs to add a request, after the coordinator found the stored state of the request.
+ * @brief The parameters of shard::add_request that describe the request, after the coordinator found the stored
+ * state of the request.
  */
-struct request_start {
+struct add_request_params {
     /*!
      * @brief The tokens of the request after the stored state, which the request computes before it generates.
      */
@@ -53,28 +57,19 @@ struct request_start {
      * @brief The largest number of tokens that the request generates.
      */
     std::uint64_t max_generated_tokens;
-    /*!
-     * @brief The number of tokens that the stored state contains. 0 for a request without a stored state.
-     */
-    std::uint64_t token_count;
-    /*!
-     * @brief The RoPE position of the first token after the stored state.
-     */
-    std::int64_t rope_position;
+    eviction_policy eviction;
     /*!
      * @brief The digest of the last page of the stored state, or the root digest of the engine for a request without
      * a stored state.
      */
     digest last_page_digest;
     /*!
-     * @brief The keys of the blocks of the stored state, one list for each layout of this shard in the order of
-     * block_descriptors(), as block_manager::add_request takes them.
+     * @brief The stored state of the request for this shard: one layout_state for each layout of the shard in the
+     * order of block_descriptors(). The layout_state of a recurrent state layout has the page digest of the state
+     * at the end of the latest complete page, or no page digest. The eviction state of a kv layout has the query
+     * heads of this GPU. A request without a stored state has the token count 0 and no page digest.
      */
-    std::vector<std::vector<block_key>> block_keys;
-    /*!
-     * @brief The RoPE position of the first token of each block of block_keys. Empty for a recurrent state layout.
-     */
-    std::vector<std::vector<std::int32_t>> block_rope_positions;
+    state_record state;
 };
 
 struct step_result {
@@ -145,14 +140,19 @@ class shard {
      * @param cancellation The cancellation of the request, which every read and write of the store for the request
      * receives.
      * @pre No request has the request slot, and request_slot_id is less than shape.max_running_requests.
-     * @pre start.tokens is not empty, and start.token_count is a multiple of shape.page_size.
+     * @pre params.tokens is not empty, and params.state.token_count is a multiple of shape.page_size.
+     * @pre params.eviction is a policy that the engine accepts: cycle_tokens is a multiple of shape.page_size,
+     * n_working is at least cycle_tokens and at least the window of every sliding window layout, and
+     * max_context_capacity is not negative, is at most shape.max_context_window, and is 0 or at least n_sink plus
+     * n_working plus cycle_tokens. A policy that evicts needs shape.max_evicting_requests above 0.
+     * @pre params.state.token_count is a multiple of params.eviction.cycle_tokens when the policy evicts.
      * @pre lease stays alive until remove_request for the request slot completed.
      * @return Nothing, or the error of block_manager::add_request. After an error the request slot is free.
      */
     task<std::expected<void, std::variant<block_manager::allocation_error, block_store::block_store_io_error>>>
     add_request(
         request_slot_id_type request_slot_id,
-        request_start start,
+        add_request_params params,
         const block_store::lease& lease,
         std::stop_token cancellation
     );
@@ -166,19 +166,28 @@ class shard {
      * before it generates. The input token count of a decoding request is 1 or shape.draft_slots, and the request
      * can still generate a token.
      * @pre No request of the plan is in another step that has not completed.
+     * @pre No request of the plan has an input token after the next cycle end of the request. A decoding request
+     * has 1 input token when its number of computed tokens plus shape.draft_slots is at or after its next cycle
+     * end. At most shape.max_evicting_requests requests of the plan have their last input token directly before
+     * a cycle end. The cycle ends of a request are the multiples of cycle_tokens of its policy in its history, for
+     * a policy that evicts.
      * @return The generated tokens, or the error of the first failed allocation. After an error the step did not
      * run, and the shard is as before the call.
      */
     task<std::expected<step_result, block_manager::allocation_error>> step(step_plan plan);
 
     /*!
-     * @brief Writes the blocks of the request that have a key and are not in the store yet.
+     * @brief Writes the blocks of the request that have a key and are not in the store yet, and returns the state
+     * of the request for this shard that the coordinator can store.
+     *
+     * The state of a request whose policy evicts is the state at its last cycle end, after the eviction. The state
+     * of another request is the state at the end of its latest complete page.
      *
      * @pre No step with the request has not completed.
-     * @return The keys of the blocks of the complete pages of the request, one list for each layout in the order of
-     * block_descriptors(), as request_start::block_keys takes them, or the error of the store.
+     * @return The state in the form of add_request_params::state, or nothing when the request has no such state
+     * that is later than the state it started with, or the error of the store.
      */
-    task<std::expected<std::vector<std::vector<block_key>>, block_store::block_store_io_error>>
+    task<std::expected<std::optional<state_record>, block_store::block_store_io_error>>
     store_blocks(request_slot_id_type request_slot_id);
 
     /*!

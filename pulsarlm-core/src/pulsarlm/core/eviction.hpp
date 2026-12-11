@@ -9,6 +9,15 @@
 namespace pulsarlm::core {
 
 /*!
+ * @brief The quantile of the standard normal distribution at probability, which is the value of
+ * request_table::threshold_quantiles for an eviction threshold.
+ *
+ * @pre probability is at least 0 and at most 1.
+ * @return Minus infinity at 0, plus infinity at 1.
+ */
+double normal_quantile(double probability) noexcept;
+
+/*!
  * @brief Queues the eviction at the cycle end of each request that change.evicting_slot_ids names.
  *
  * For each such request, the call does the following in this order.

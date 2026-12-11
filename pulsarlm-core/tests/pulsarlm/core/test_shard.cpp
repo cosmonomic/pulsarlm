@@ -198,7 +198,7 @@ class shard_setup {
         return this->tested_shard.block_descriptors().size();
     }
 
-    add_result_type add(std::uint32_t slot, request_start start, const block_store::lease& lease) {
+    add_result_type add(std::uint32_t slot, add_request_params start, const block_store::lease& lease) {
         return wait_for(run_on(
             this->tested_shard.loop(),
             this->tested_shard.add_request(slot, std::move(start), lease, std::stop_token{})
@@ -231,8 +231,8 @@ class shard_setup {
     }
 };
 
-request_start new_request(std::vector<std::int64_t> tokens, std::size_t layout_count) {
-    return request_start{
+add_request_params new_request(std::vector<std::int64_t> tokens, std::size_t layout_count) {
+    return add_request_params{
         .tokens = std::move(tokens),
         .sampling = sampling_params{},
         .max_generated_tokens = 100,
@@ -297,7 +297,7 @@ generate_after_resume(shard_setup& source, shard_setup& resumed, const block_sto
     if (recurrent) {
         block_rope_positions.emplace_back();
     }
-    const request_start start{
+    const add_request_params start{
         .tokens = {9, 10},
         .sampling = sampling_params{},
         .max_generated_tokens = 100,
@@ -559,7 +559,7 @@ TEST_CASE("an add_request whose store read fails returns the error of the store 
     shard_setup setup(store, model_layouts::kv, std::nullopt);
     const block_store::lease lease = store.open_lease();
     const block_key stored_key{.page_digest = pulsarlm::testing::page_digest(1), .layout_id = kv_layout};
-    const request_start start{
+    const add_request_params start{
         .tokens = {5},
         .sampling = sampling_params{},
         .max_generated_tokens = 100,
