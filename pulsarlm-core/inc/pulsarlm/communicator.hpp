@@ -45,6 +45,9 @@ class communicator {
     // Whether an all-reduce of a contiguous fp32, fp16 or bf16 tensor of byte_count bytes, allocated by ATen, can be
     // captured in a CUDA graph: with one rank, or through p2p_group.
     bool captures_all_reduce(std::size_t byte_count) const noexcept;
+    // Whether an all-gather of a contiguous tensor of byte_count bytes on every rank, allocated by ATen, can be
+    // captured in a CUDA graph: with one rank, or through p2p_group.
+    bool captures_all_gather(std::size_t byte_count) const noexcept;
     // Every rank's x concatenated along dim 0 in rank order; x is contiguous and of one shape on every rank.
     at::Tensor all_gather(const at::Tensor& x) const;
 };

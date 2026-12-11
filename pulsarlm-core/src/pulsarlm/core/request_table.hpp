@@ -190,6 +190,20 @@ struct request_table {
      * shape.draft_slots. The shard never changes this value.
      */
     std::size_t draft_slots;
+    /*!
+     * @brief The number of tokens of a page, which is shape.page_size. The shard never changes this value.
+     */
+    std::size_t page_size;
+    /*!
+     * @brief The number of pages of shape.max_context_window, which is the largest number of blocks that one request
+     * has in a kv layout. The shard never changes this value.
+     */
+    std::size_t context_pages;
+    /*!
+     * @brief Whether at least two GPUs of the communicator have a kv layout with the same layout id. The value is
+     * the same on every GPU of the communicator. The shard never changes this value.
+     */
+    bool has_replica_layouts;
 };
 
 /*!

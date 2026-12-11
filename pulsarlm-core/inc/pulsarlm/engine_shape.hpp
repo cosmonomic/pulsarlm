@@ -28,7 +28,8 @@ struct engine_shape {
      */
     std::size_t max_prefill_tokens;
     /*!
-     * @brief The largest number of requests whose eviction cycle ends in one step.
+     * @brief The largest number of requests whose eviction cycle ends in one step. 0 for an engine that evicts no
+     * page.
      */
     std::size_t max_evicting_requests;
 };
