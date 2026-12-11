@@ -283,10 +283,23 @@ state_record empty_state(std::span<const block_descriptor> descriptors) {
     return state;
 }
 
+eviction_policy policy_without_eviction() {
+    return eviction_policy{
+        .n_sink = 0,
+        .n_working = page_size,
+        .cycle_tokens = page_size,
+        .mass_tokens = std::nullopt,
+        .max_context_capacity = 0,
+        .eviction_threshold = 0.0,
+        .eviction_warmup = 1,
+        .attention_mass_decay = 1.0 / 256,
+    };
+}
+
 add_request_params new_request(
     std::vector<std::int64_t> tokens,
     std::span<const block_descriptor> descriptors,
-    eviction_policy eviction = eviction_policy{}
+    eviction_policy eviction = policy_without_eviction()
 ) {
     return add_request_params{
         .tokens = std::move(tokens),
@@ -485,7 +498,7 @@ generate_after_resume(shard_setup& source, shard_setup& resumed, const block_sto
         .tokens = {9, 10},
         .sampling = sampling_params{},
         .max_generated_tokens = 100,
-        .eviction = eviction_policy{},
+        .eviction = policy_without_eviction(),
         .last_page_digest = page_digests.back(),
         .state = state,
     };
@@ -746,7 +759,7 @@ TEST_CASE("an add_request whose store read fails returns the error of the store 
         .tokens = {5},
         .sampling = sampling_params{},
         .max_generated_tokens = 100,
-        .eviction = eviction_policy{},
+        .eviction = policy_without_eviction(),
         .last_page_digest = pulsarlm::testing::page_digest(1),
         .state = state_record{
             .token_count = 4,

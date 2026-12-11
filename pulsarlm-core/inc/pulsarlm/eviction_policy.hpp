@@ -6,27 +6,50 @@
 
 namespace pulsarlm {
 
-// A request's eviction policy, its counts in tokens. A cycle ends once cycle_tokens tokens were forwarded since it
-// began. Its end evicts, in each KV layer, the full pages outside those holding the first n_sink tokens and the last
-// n_working tokens of the full pages whose page_score is below score_threshold at eviction_threshold, then the oldest
-// ones until the view holds at most max_context_capacity tokens, rounded up to whole pages, at the next cycle's end.
-// eviction_threshold is in [0, 1], and 0 evicts nothing by score. Cycles end at the history's multiples of cycle_tokens. Page masses accumulate from the
-// queries of the last mass_tokens tokens of each cycle, of all of them without mass_tokens, which is in [1,
-// cycle_tokens]. At a cycle's end, a layer samples each full page outside the sinks whose last token is at least
-// cycle_tokens and less than twice cycle_tokens before that end (add_sampled_page). eviction_warmup counts cycles: a layer evicts by score once it sampled the pages of that
-// many cycles' tokens twice over, as its density moments need that many samples before it samples scores, and its score
-// moments as many before it evicts. attention_mass_decay is the density EMA's rate per token. The defaults evict
-// nothing.
+/*!
+ * @brief How one request evicts pages, with its counts in tokens.
+ *
+ * The cycle ends of a request are the multiples of cycle_tokens in its history. At a cycle end, each KV head evicts
+ * the pages whose score is below the score at eviction_threshold among the scores that the head has sampled, and
+ * the request then evicts its oldest pages until it fits max_context_capacity at the next cycle end. No page of the
+ * first n_sink tokens and of the last n_working tokens before the cycle end leaves. The request has at most
+ * max_context_capacity tokens at any time.
+ *
+ * A policy evicts when eviction_threshold is above 0 or max_context_capacity is above 0. The engine accepts a policy
+ * when cycle_tokens is a positive multiple of the page size, mass_tokens is at least 1 and at most cycle_tokens,
+ * n_working is at least cycle_tokens and at least the window of every sliding window layer of the model,
+ * eviction_threshold is at least 0 and at most 1, attention_mass_decay is above 0 and at most 1, and
+ * max_context_capacity is 0, or at least n_sink plus n_working plus cycle_tokens and at most the context window of
+ * the engine.
+ */
 struct eviction_policy {
-    std::size_t n_sink = 1024;
-    std::size_t n_working = 8192;
-    std::size_t cycle_tokens = 512;
+    std::size_t n_sink;
+    std::size_t n_working;
+    std::size_t cycle_tokens;
+    /*!
+     * @brief The number of tokens at the end of each cycle whose attention adds to the mass of the pages, or
+     * cycle_tokens without a value.
+     */
     std::optional<std::size_t> mass_tokens;
-    // The view's cap, in tokens: 0 evicts nothing by capacity, a negative value uses the engine's max_context_window.
-    std::int64_t max_context_capacity = 0;
-    double eviction_threshold = 0.0;
-    std::size_t eviction_warmup = 1;
-    double attention_mass_decay = 1.0 / 256;
+    /*!
+     * @brief The largest number of tokens of the request, rounded up to whole pages, or 0 for a request that evicts
+     * no page by its age.
+     */
+    std::int64_t max_context_capacity;
+    /*!
+     * @brief The share of the sampled page scores below which a KV head evicts a page, or 0 for a request that
+     * evicts no page by its score.
+     */
+    double eviction_threshold;
+    /*!
+     * @brief The number of cycles whose pages a KV head samples before it samples scores, and again before it
+     * evicts by score.
+     */
+    std::size_t eviction_warmup;
+    /*!
+     * @brief The rate per token at which the mass of a page decays.
+     */
+    double attention_mass_decay;
 };
 
 }  // namespace pulsarlm
