@@ -20,8 +20,9 @@ namespace pulsarlm::core {
  * every token of its mass window before the step, and of no token of its cycle before the mass window.
  *
  * The call then adds the mass and the norm of the step. A prefill chunk adds the sum of its columns of
- * output.sequence_mass and of output.sequence_mass_norm. A request that reads its token of the table adds column j
- * times a x (1 - a)^(k - 1 - j), for each kept input token j.
+ * output.sequence_mass and of output.sequence_mass_norm. A prefill chunk with more input tokens than table.draft_slots
+ * has its mass and its norm in column 0 only, and adds that column. A request that reads its token of the table adds
+ * column j times a x (1 - a)^(k - 1 - j), for each kept input token j.
  *
  * The call changes nothing for the other requests and for the layouts of another kind than kv. The call reads
  * nothing on the host, so a CUDA graph can capture it.

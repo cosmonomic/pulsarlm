@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -44,6 +45,12 @@ request_table make_request_table(
     std::vector<std::int32_t> layout_offsets{0};
     std::vector<std::int64_t> layout_mass_widths;
     std::vector<std::int64_t> recurrent_layout_offsets;
+    std::vector<std::int64_t> layout_mass_offsets{0, 0};
+    std::vector<std::int64_t> layout_head_offsets{0};
+    std::int64_t mass_columns = 0;
+    std::int64_t kv_blocks = 0;
+    std::int64_t query_heads = 0;
+    std::int64_t kv_layouts = 0;
     for (const block_descriptor& descriptor : descriptors) {
         const std::size_t capacity = layout_block_capacity(descriptor, shape);
         if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor)) {
@@ -51,12 +58,20 @@ request_table make_request_table(
         }
         layout_offsets.push_back(layout_offsets.back() + static_cast<std::int32_t>(capacity));
         if (const auto* kv = std::get_if<kv_block_descriptor>(&descriptor)) {
-            layout_mass_widths.push_back(static_cast<std::int64_t>(shape.draft_slots * kv->query_heads));
+            const auto layout_query_heads = static_cast<std::int64_t>(kv->query_heads);
+            layout_mass_widths.push_back(static_cast<std::int64_t>(shape.draft_slots) * layout_query_heads);
             layout_mass_widths.push_back(static_cast<std::int64_t>(shape.draft_slots));
+            mass_columns += static_cast<std::int64_t>(capacity) * layout_query_heads;
+            kv_blocks += static_cast<std::int64_t>(capacity);
+            query_heads += layout_query_heads;
+            kv_layouts++;
         } else {
             layout_mass_widths.push_back(0);
             layout_mass_widths.push_back(0);
         }
+        layout_mass_offsets.push_back(mass_columns);
+        layout_mass_offsets.push_back(kv_blocks);
+        layout_head_offsets.push_back(query_heads);
     }
 
     const std::int64_t table_rows = static_cast<std::int64_t>(shape.max_running_requests) + 1;
@@ -73,14 +88,36 @@ request_table make_request_table(
         .top_k = at::zeros({table_rows}, options.dtype(at::kLong)),
         .top_p = at::zeros({table_rows}, options.dtype(at::kFloat)),
         .seeds = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .cycle_tokens = at::ones({table_rows}, options.dtype(at::kLong)),
+        .mass_tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .sink_pages = at::zeros({table_rows}, options.dtype(at::kInt)),
+        .working_pages = at::zeros({table_rows}, options.dtype(at::kInt)),
+        .capacity_pages = at::zeros({table_rows}, options.dtype(at::kInt)),
+        .threshold_quantiles = at::full(
+            {table_rows},
+            -std::numeric_limits<double>::infinity(),
+            options.dtype(at::kDouble)
+        ),
+        .min_samples = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .attention_mass_decays = at::zeros({table_rows}, options.dtype(at::kDouble)),
         .tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
         .draft_hidden = at::zeros({table_rows, hidden_columns}, options.dtype(hidden_dtype)),
         .history_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
         .rope_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
         .draw_counts = at::zeros({table_rows}, options.dtype(at::kLong)),
         .remaining_tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
+        .mass_sums = at::zeros({table_rows, mass_columns}, options.dtype(at::kFloat)),
+        .mass_norms = at::zeros({table_rows, kv_blocks}, options.dtype(at::kFloat)),
+        .density_counts = at::zeros({table_rows, kv_layouts}, options.dtype(at::kLong)),
+        .density_means = at::zeros({table_rows, query_heads}, options.dtype(at::kDouble)),
+        .density_m2s = at::zeros({table_rows, query_heads}, options.dtype(at::kDouble)),
+        .score_counts = at::zeros({table_rows, kv_layouts}, options.dtype(at::kLong)),
+        .score_means = at::zeros({table_rows, kv_layouts}, options.dtype(at::kDouble)),
+        .score_m2s = at::zeros({table_rows, kv_layouts}, options.dtype(at::kDouble)),
         .layout_offsets = at::tensor(layout_offsets, at::dtype(at::kInt)).to(device),
         .layout_mass_widths = at::tensor(layout_mass_widths, at::dtype(at::kLong)).view({layouts, 2}).to(device),
+        .layout_mass_offsets = at::tensor(layout_mass_offsets, at::dtype(at::kLong)).view({layouts + 1, 2}).to(device),
+        .layout_head_offsets = at::tensor(layout_head_offsets, at::dtype(at::kLong)).to(device),
         .recurrent_layout_offsets = at::tensor(recurrent_layout_offsets, at::dtype(at::kLong)).to(device),
         .draft_slots = shape.draft_slots,
     };

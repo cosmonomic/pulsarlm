@@ -1,5 +1,7 @@
 #include "pulsarlm/core/step.hpp"
 
+#include "pulsarlm/core/mass.hpp"
+
 #include "pulsarlm/ops/cuda/row_ranges.hpp"
 
 #include <ATen/ATen.h>
@@ -8,6 +10,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -136,6 +139,38 @@ at::Tensor prepend_zero_row(const at::Tensor& running_sum) {
     return at::cat({at::zeros(zero_row_shape, running_sum.options()), running_sum});
 }
 
+/*!
+ * @brief The mass weight of each input token of a step, as make_batch describes it.
+ *
+ * @param token_slots The slot of the request of each input token.
+ * @param token_indices The index of each input token among the input tokens of its request.
+ * @param token_input_counts The number of input tokens of the request of each input token.
+ * @param reads_table_tokens Whether the request of each input token reads its token of the table.
+ * @param inside_requests Whether each input token belongs to a request of the step, and is no padding.
+ */
+at::Tensor make_mass_weights(
+    const request_table& table,
+    const at::Tensor& token_slots,
+    const at::Tensor& token_indices,
+    const at::Tensor& token_input_counts,
+    const at::Tensor& reads_table_tokens,
+    const at::Tensor& inside_requests
+) {
+    const at::Tensor first_positions = table.history_positions.index_select(0, token_slots);
+    const at::Tensor cycle_tokens = table.cycle_tokens.index_select(0, token_slots);
+    const at::Tensor cycle_ends = (at::div(first_positions, cycle_tokens, "floor") + 1) * cycle_tokens;
+    const at::Tensor window_starts = cycle_ends - table.mass_tokens.index_select(0, token_slots);
+    const at::Tensor measured = inside_requests &
+        table.threshold_quantiles.index_select(0, token_slots).gt(-std::numeric_limits<double>::infinity()) &
+        (first_positions + token_indices).ge(window_starts);
+
+    const at::Tensor decays = table.attention_mass_decays.index_select(0, token_slots);
+    const at::Tensor later_tokens = (token_input_counts - 1 - token_indices).to(at::kDouble);
+    const at::Tensor prefill_weights = decays * at::pow(1.0 - decays, later_tokens);
+    const at::Tensor weights = at::where(reads_table_tokens, at::ones_like(prefill_weights), prefill_weights);
+    return at::where(measured, weights, at::zeros_like(weights)).to(at::kFloat);
+}
+
 }  // namespace
 
 batch make_batch(const request_table& table, const step_change& change, c10::cuda::CUDAStream stream) {
@@ -158,6 +193,15 @@ batch make_batch(const request_table& table, const step_change& change, c10::cud
         reads_table_tokens,
         at::where(token_indices.eq(0), table_tokens, at::zeros_like(table_tokens)),
         change.prefill_tokens
+    );
+
+    at::Tensor request_mass_weights = make_mass_weights(
+        table,
+        slots.index_select(0, token_requests),
+        token_indices,
+        change.input_token_counts.index_select(0, token_requests),
+        reads_table_tokens,
+        positions.lt(request_offsets.select(0, requests))
     );
 
     const at::Tensor counts = table.block_counts.index_select(0, slots).t();
@@ -196,7 +240,7 @@ batch make_batch(const request_table& table, const step_change& change, c10::cud
 
     return batch{
         .request_token_ids = std::move(request_token_ids),
-        .request_mass_weights = at::zeros({tokens}, at::device(stream.device()).dtype(at::kFloat)),
+        .request_mass_weights = std::move(request_mass_weights),
         .request_offsets = std::move(request_offsets),
         .request_history_positions = table.history_positions.index_select(0, slots),
         .request_rope_positions = table.rope_positions.index_select(0, slots),
@@ -404,6 +448,8 @@ step_output queue_step(
     const at::Tensor accepted_counts = at::where(change.drafts, verification.accepted_count, zero_counts);
     const at::Tensor kept_counts = at::where(change.reads_table_tokens, accepted_counts + 1, input_token_counts);
     const at::Tensor generated_counts = at::where(change.generates, accepted_counts + 1, zero_counts);
+
+    accumulate_mass(table, change, b, output, kept_counts, stream);
 
     at::Tensor generated_tokens = at::cat(
         {drafted.draft_tokens, at::zeros({requests, draft_slots - num_drafts}, drafted.draft_tokens.options())},

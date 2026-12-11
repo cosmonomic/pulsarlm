@@ -66,11 +66,13 @@ struct request_table {
     at::Tensor threshold_quantiles;  // fp64 [slots + 1]
     /*!
      * @brief The number of samples that the density moments of a kv layout have before the layout samples scores,
-     * and that its score moments have before the layout evicts by score. At least 2.
+     * and that its score moments have before the layout evicts by score. At least 2 for a slot that a request
+     * has.
      */
     at::Tensor min_samples;  // int64 [slots + 1]
     /*!
-     * @brief The rate per token at which the accumulated mass decays.
+     * @brief The rate per token at which the accumulated mass decays, above 0 and at most 1 for a slot that a
+     * request has.
      */
     at::Tensor attention_mass_decays;  // fp64 [slots + 1]
 
