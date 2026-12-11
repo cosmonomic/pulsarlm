@@ -127,7 +127,7 @@ kv_layout_group kv_layout_group::draft(
 
 std::int64_t kv_layout_group::add_reader(std::vector<block_descriptor>& descriptors) {
     assert(!this->draft_layouts);
-    const auto group = static_cast<std::size_t>(this->group_heads.n_heads / this->group_heads.n_kv_heads);
+    const auto group = static_cast<std::size_t>(this->group_heads.local_query_heads_per_kv_head);
     for (std::int64_t row = this->group_first_row; row < this->group_first_row + this->group_heads.local_kv_heads;
          row++) {
         std::get<kv_block_descriptor>(descriptors[static_cast<std::size_t>(row)]).query_heads += group;

@@ -61,7 +61,8 @@ class kv_layout_group {
     );
 
     /*!
-     * @brief Adds the query heads of one more reader to kv_block_descriptor::query_heads of every layout.
+     * @brief Adds attention_heads::local_query_heads_per_kv_head for one more reader to kv_block_descriptor::query_heads
+     * of every layout.
      *
      * @param descriptors The descriptors of the constructor.
      * @pre The layouts are not draft layouts.

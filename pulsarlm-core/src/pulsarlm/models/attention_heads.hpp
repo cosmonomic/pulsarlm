@@ -29,9 +29,9 @@ struct attention_heads {
      */
     std::int64_t first_kv_head;
     /*!
-     * @brief The position of the first local query head within the group of query heads of its KV head.
+     * @brief The number of query heads of this GPU that read one local KV head.
      */
-    std::int64_t mass_head_offset;
+    std::int64_t local_query_heads_per_kv_head;
 };
 
 }  // namespace pulsarlm::models

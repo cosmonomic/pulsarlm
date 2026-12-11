@@ -140,7 +140,7 @@ model_output llama::operator()(const batch& b, c10::cuda::CUDAStream stream) {
     const std::int64_t kv_rows = this->heads.local_kv_heads * c.head_dim;
     const std::int64_t sequence_blocks = b.sequence_block_ptrs.size(0);
     at::Tensor sequence_mass = at::empty(
-        {sequence_blocks * this->draft_slots * (c.n_heads / c.n_kv_heads)},
+        {sequence_blocks * this->draft_slots * this->heads.local_query_heads_per_kv_head},
         b.request_mass_weights.options()
     );
     at::Tensor sequence_mass_norm = at::empty({sequence_blocks * this->draft_slots}, b.request_mass_weights.options());

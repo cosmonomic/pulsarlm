@@ -27,7 +27,7 @@ attention_heads::attention_heads(std::int64_t n_heads, std::int64_t n_kv_heads, 
         this->local_kv_heads = 1;
         this->first_kv_head = rank / (size / n_kv_heads);
     }
-    this->mass_head_offset = rank * this->local_query_heads - this->first_kv_head * (n_heads / n_kv_heads);
+    this->local_query_heads_per_kv_head = this->local_query_heads / this->local_kv_heads;
 }
 
 }  // namespace pulsarlm::models

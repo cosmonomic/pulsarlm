@@ -36,13 +36,12 @@ at::Tensor qsa_attention::operator()(
     at::Tensor& sequence_mass_norm
 ) const {
     const attention_heads& heads = layouts.heads();
-    const std::int64_t group = heads.n_heads / heads.n_kv_heads;
     ops::cuda::mass_output mass{
         .request_mass_weights = b.request_mass_weights,
         .sequence_mass_offsets = b.sequence_mass_offsets.narrow(0, layouts.first_row(), heads.local_kv_heads),
         .draft_slots = this->draft_slots,
-        .mass_head_offset = this->reader * group + heads.mass_head_offset,
-        .mass_column_stride = layouts.readers() * group,
+        .mass_head_offset = this->reader * heads.local_query_heads_per_kv_head,
+        .mass_column_stride = layouts.readers() * heads.local_query_heads_per_kv_head,
         .sequence_mass = sequence_mass,
         .sequence_mass_norm = sequence_mass_norm,
     };
