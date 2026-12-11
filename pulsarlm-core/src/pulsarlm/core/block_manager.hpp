@@ -169,6 +169,8 @@ class block_manager {
      * and no queued GPU work still reads a block that kept_block_ptrs leaves out.
      * @pre The lists of kept_block_ptrs contain the blocks of the request in their order before work, without the
      * removed blocks.
+     * @pre For a request whose change has kept_block_ptrs, no other task of grow_requests and no task of
+     * store_blocks for the request is in progress from the start of the returned task until it completes.
      * @return Nothing, or the error of the first failed allocation. After an error no request has grown, and work
      * did not run.
      */

@@ -67,7 +67,8 @@ struct add_request_params {
      * @brief The stored state of the request for this shard: one layout_state for each layout of the shard in the
      * order of block_descriptors(). The layout_state of a recurrent state layout has the page digest of the state
      * at the end of the latest complete page, or no page digest. The eviction state of a kv layout has the query
-     * heads of this GPU. A request without a stored state has the token count 0 and no page digest.
+     * heads of this GPU. A request without a stored state has the token count 0, the RoPE position 0 and no page
+     * digest.
      */
     state_record state;
 };
@@ -165,7 +166,8 @@ class shard {
      * @pre The input token count of a prefill chunk is at most the number of tokens that its request still computes
      * before it generates. The input token count of a decoding request is 1 or shape.draft_slots, and the request
      * can still generate a token.
-     * @pre No request of the plan is in another step that has not completed.
+     * @pre No request of the plan is in another step that has not completed, and no task of store_blocks is in
+     * progress for a request of the plan whose last input token is directly before a cycle end.
      * @pre No request of the plan has an input token after the next cycle end of the request. A decoding request
      * has 1 input token when its number of computed tokens plus shape.draft_slots is at or after its next cycle
      * end. At most shape.max_evicting_requests requests of the plan have their last input token directly before
