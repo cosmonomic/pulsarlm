@@ -64,6 +64,7 @@ struct block_manager::implementation_type {
     );
     task<std::expected<void, allocation_error>> grow_requests(
         std::span<const request_id_type> request_ids,
+        std::span<const std::reference_wrapper<const block_store::lease>> leases,
         std::span<const std::uint64_t> token_counts,
         work_type work
     );
@@ -141,6 +142,16 @@ struct block_manager::implementation_type {
      * entry in the cache when no other block has the key.
      */
     void set_key(block_list_type& list, std::size_t index, const block_key& key);
+    /*!
+     * @brief Removes from each list of a layout with one block per page every entry whose block kept_block_ptrs of
+     * the layout does not contain, releases the block of each removed entry, and releases the keys of the removed
+     * entries in lease.
+     */
+    void remove_entries(
+        request_type& request,
+        const block_store::lease& lease,
+        std::span<const std::vector<std::int64_t>> kept_block_ptrs
+    );
     /*!
      * @brief Releases every block of the request and erases the request.
      */
@@ -220,6 +231,42 @@ void block_manager::implementation_type::set_key(block_list_type& list, std::siz
     list.block_keys[index] = key;
     list.stored[index] = false;
     this->cache.insert(key, static_cast<ptr_type>(list.block_ptrs[index]));
+}
+
+void block_manager::implementation_type::remove_entries(
+    request_type& request,
+    const block_store::lease& lease,
+    std::span<const std::vector<std::int64_t>> kept_block_ptrs
+) {
+    assert(kept_block_ptrs.size() == this->layout_ids.size());
+    std::vector<block_key> released_keys;
+    for (const std::size_t position : this->page_layout_positions) {
+        block_list_type& list = request.lists[position];
+        const std::vector<std::int64_t>& kept = kept_block_ptrs[position];
+        std::size_t kept_count = 0;
+        for (std::size_t index = 0; index < list.block_ptrs.size(); index++) {
+            if (kept_count < kept.size() && list.block_ptrs[index] == kept[kept_count]) {
+                list.block_ptrs[kept_count] = list.block_ptrs[index];
+                list.block_keys[kept_count] = list.block_keys[index];
+                list.pages[kept_count] = list.pages[index];
+                list.stored[kept_count] = list.stored[index];
+                kept_count++;
+                continue;
+            }
+            this->cache.release(static_cast<ptr_type>(list.block_ptrs[index]));
+            if (list.block_keys[index].has_value()) {
+                released_keys.push_back(*list.block_keys[index]);
+            }
+        }
+        assert(kept_count == kept.size());
+        list.block_ptrs.resize(kept_count);
+        list.block_keys.resize(kept_count);
+        list.pages.resize(kept_count);
+        list.stored.resize(kept_count);
+    }
+    if (!released_keys.empty()) {
+        this->store.release_blocks(lease, released_keys);
+    }
 }
 
 void block_manager::implementation_type::discard_request(request_id_type request_id) {
@@ -334,10 +381,12 @@ block_manager::implementation_type::add_request(
 
 task<std::expected<void, block_manager::allocation_error>> block_manager::implementation_type::grow_requests(
     std::span<const request_id_type> request_ids,
+    std::span<const std::reference_wrapper<const block_store::lease>> leases,
     std::span<const std::uint64_t> token_counts,
     work_type work
 ) {
     assert(request_ids.size() == token_counts.size());
+    assert(request_ids.size() == leases.size());
     new_block_list new_blocks{};
     std::vector<std::uint64_t> needed_pages;  // [requests]
     std::optional<allocation_error> failure;
@@ -404,13 +453,13 @@ task<std::expected<void, block_manager::allocation_error>> block_manager::implem
         request.open_growths.emplace_back(growth_id, std::move(pending_blocks[i]));
     }
 
-    const std::vector<std::vector<digest>> digests = co_await work(new_blocks);
+    const std::vector<request_change> changes = co_await work(new_blocks);
 
-    assert(digests.size() == request_ids.size());
+    assert(changes.size() == request_ids.size());
     for (std::size_t i = 0; i < request_ids.size(); i++) {
         request_type& request = this->find_request(request_ids[i]);
         assert(!request.open_growths.empty() && request.open_growths.front().first == growth_id);
-        const std::vector<digest>& page_digests = digests[i];
+        const std::vector<digest>& page_digests = changes[i].completed_page_digests;
         assert(request.complete_pages + page_digests.size() <= needed_pages[i]);
         for (std::size_t j = 0; j < page_digests.size(); j++) {
             const std::uint64_t page = request.complete_pages + j;
@@ -446,6 +495,9 @@ task<std::expected<void, block_manager::allocation_error>> block_manager::implem
                 this->set_key(list, this->draft_slots, block_key{page_digests.back(), this->layout_ids[position]});
             }
         }
+        if (!changes[i].kept_block_ptrs.empty()) {
+            this->remove_entries(request, leases[i].get(), changes[i].kept_block_ptrs);
+        }
         request.open_growths.pop_front();
     }
     co_return {};
@@ -459,7 +511,6 @@ task<std::expected<void, block_store::block_store_io_error>> block_manager::impl
     std::vector<block_key> keys;
     std::vector<std::size_t> block_bytes;
     std::vector<std::uintptr_t> sources;
-    std::vector<entry_position_type> written_entries;
     {
         const request_type& request = this->find_request(request_id);
         for (std::size_t position = 0; position < request.lists.size(); position++) {
@@ -471,7 +522,6 @@ task<std::expected<void, block_store::block_store_io_error>> block_manager::impl
                 keys.push_back(*list.block_keys[index]);
                 block_bytes.push_back(this->layout_block_bytes[position]);
                 sources.push_back(static_cast<std::uintptr_t>(list.block_ptrs[index]));
-                written_entries.emplace_back(position, index);
             }
         }
     }
@@ -496,10 +546,21 @@ task<std::expected<void, block_store::block_store_io_error>> block_manager::impl
         co_return std::unexpected(last_store_error(std::move(written.error()), keys));
     }
     request_type& request = this->find_request(request_id);
-    for (std::size_t i = 0; i < written_entries.size(); i++) {
-        const auto [position, index] = written_entries[i];
+    std::unordered_map<std::int64_t, entry_position_type> entries;
+    for (std::size_t position = 0; position < request.lists.size(); position++) {
+        const block_list_type& list = request.lists[position];
+        for (std::size_t index = 0; index < list.block_ptrs.size(); index++) {
+            entries.try_emplace(list.block_ptrs[index], position, index);
+        }
+    }
+    for (std::size_t i = 0; i < sources.size(); i++) {
+        const auto found = entries.find(static_cast<std::int64_t>(sources[i]));
+        if (found == entries.end()) {
+            continue;
+        }
+        const auto [position, index] = found->second;
         block_list_type& list = request.lists[position];
-        if (list.block_ptrs[index] == static_cast<std::int64_t>(sources[i]) && list.block_keys[index] == keys[i]) {
+        if (list.block_keys[index] == keys[i]) {
             list.stored[index] = true;
         }
     }
@@ -554,10 +615,11 @@ block_manager::add_request(
 
 task<std::expected<void, block_manager::allocation_error>> block_manager::grow_requests(
     std::span<const request_id_type> request_ids,
+    std::span<const std::reference_wrapper<const block_store::lease>> leases,
     std::span<const std::uint64_t> token_counts,
     work_type work
 ) {
-    return this->implementation->grow_requests(request_ids, token_counts, std::move(work));
+    return this->implementation->grow_requests(request_ids, leases, token_counts, std::move(work));
 }
 
 task<std::expected<void, block_store::block_store_io_error>>

@@ -41,11 +41,22 @@ void apply_step_change(request_table& table, const step_change& change, c10::cud
     const at::Tensor appended_slots = change.appended_block_slots.to(at::kLong);
     const at::Tensor appended_layouts = change.appended_block_layouts.to(at::kLong);
     const at::Tensor count_indices = appended_slots * layouts + appended_layouts;
-    const at::Tensor appended_columns = table.layout_offsets.index_select(0, appended_layouts) +
-        block_counts.index_select(0, count_indices) + change.appended_block_offsets;
-    const at::Tensor appended_cells = appended_slots * slot_blocks + appended_columns;
+    const at::Tensor counts_before = block_counts.index_select(0, count_indices);
+    const at::Tensor list_starts = appended_slots * slot_blocks +
+        table.layout_offsets.index_select(0, appended_layouts);
+    const at::Tensor appended_cells = list_starts + counts_before + change.appended_block_offsets;
+    const at::Tensor last_rope_positions = block_rope_positions.index_select(
+        0,
+        list_starts + (counts_before - 1).clamp_min(0)
+    );
+    const auto page_size = static_cast<std::int64_t>(table.page_size);
+    const at::Tensor appended_rope_positions = at::where(
+        counts_before.gt(0),
+        last_rope_positions + (change.appended_block_offsets + 1) * page_size,
+        change.appended_block_offsets * page_size
+    );
     block_ptrs.scatter_(0, appended_cells, change.appended_block_ptrs);
-    block_rope_positions.scatter_(0, appended_cells, change.appended_block_rope_positions);
+    block_rope_positions.scatter_(0, appended_cells, appended_rope_positions.to(at::kInt));
     block_counts.scatter_add_(0, count_indices, at::ones_like(change.appended_block_slots));
 
     const at::Tensor replaced_cells = change.replaced_block_slots.to(at::kLong) * slot_blocks +
@@ -84,7 +95,7 @@ step_change make_step_change(
     );
 
     const std::int64_t used_bytes = 8 * (prefill_token_count + appended_blocks + replaced_blocks) +
-        4 * (3 * requests + evicting_requests + 4 * appended_blocks + 2 * replaced_blocks) + 3 * requests;
+        4 * (3 * requests + evicting_requests + 3 * appended_blocks + 2 * replaced_blocks) + 3 * requests;
     const std::int64_t buffer_bytes = (used_bytes + 15) / 16 * 16;
     at::Tensor buffer = make_zero_buffer(buffer_bytes, device);
 
@@ -106,7 +117,6 @@ step_change make_step_change(
     at::Tensor appended_block_slots = take_part(appended_blocks, at::kInt);
     at::Tensor appended_block_layouts = take_part(appended_blocks, at::kInt);
     at::Tensor appended_block_offsets = take_part(appended_blocks, at::kInt);
-    at::Tensor appended_block_rope_positions = take_part(appended_blocks, at::kInt);
     at::Tensor replaced_block_slots = take_part(replaced_blocks, at::kInt);
     at::Tensor replaced_block_indices = take_part(replaced_blocks, at::kInt);
     at::Tensor reads_table_tokens = take_part(requests, at::kBool);
@@ -128,7 +138,6 @@ step_change make_step_change(
         .appended_block_layouts = std::move(appended_block_layouts),
         .appended_block_offsets = std::move(appended_block_offsets),
         .appended_block_ptrs = std::move(appended_block_ptrs),
-        .appended_block_rope_positions = std::move(appended_block_rope_positions),
         .replaced_block_slots = std::move(replaced_block_slots),
         .replaced_block_indices = std::move(replaced_block_indices),
         .replaced_block_ptrs = std::move(replaced_block_ptrs),
