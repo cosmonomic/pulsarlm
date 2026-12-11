@@ -22,10 +22,14 @@ inline constexpr std::int64_t vocabulary = 32;
 
 enum class model_layouts { kv, kv_and_recurrent_state };
 
-inline std::vector<block_descriptor> make_model_descriptors(model_layouts layouts) {
-    std::vector<block_descriptor> descriptors{kv_block_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 1}};
+inline constexpr std::size_t successor_block_bytes = 64;
+
+inline std::vector<block_descriptor> make_model_descriptors(model_layouts layouts, std::size_t block_bytes) {
+    std::vector<block_descriptor> descriptors{
+        kv_block_descriptor{.bytes = block_bytes, .layout_id = 0, .query_heads = 1}
+    };
     if (layouts == model_layouts::kv_and_recurrent_state) {
-        descriptors.push_back(recurrent_state_block_descriptor{.bytes = 64, .layout_id = 1});
+        descriptors.push_back(recurrent_state_block_descriptor{.bytes = block_bytes, .layout_id = 1});
     }
     return descriptors;
 }
@@ -43,7 +47,13 @@ class successor_model final : public pulsarlm::model {
     batch last_batch;
 
     explicit successor_model(model_layouts layouts)
-    : descriptors(make_model_descriptors(layouts)) {}
+    : successor_model(layouts, successor_block_bytes) {}
+
+    /*!
+     * @param block_bytes The bytes of a block of every layout of the model.
+     */
+    successor_model(model_layouts layouts, std::size_t block_bytes)
+    : descriptors(make_model_descriptors(layouts, block_bytes)) {}
 
     std::span<const block_descriptor> block_descriptors() const override {
         return this->descriptors;
