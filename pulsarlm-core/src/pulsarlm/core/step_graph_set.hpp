@@ -32,13 +32,17 @@ class step_graph_set {
      * @param table The table of this GPU. Every graph reads and writes the tensors of table.
      * @param drafter The draft sampler, or null when the engine has no draft model. Without a draft sampler the set
      * contains no graph of a step with drafts.
+     * @param comm The communicator of this GPU.
      * @param stop_tokens int64 [stop tokens] on the GPU of table.
      * @param descriptors The descriptors of the block layouts of this GPU.
      * @param stream The compute stream of the shard.
-     * @pre table, model, head, verifier and drafter outlive the set, and no tensor of table is replaced.
+     * @pre table, model, head, verifier, drafter and comm outlive the set, and no tensor of table is replaced.
+     * @pre Every GPU of comm constructs its set at the same time, and no GPU queues another collective of comm
+     * meanwhile.
      * @pre shape and descriptors are those that made table.
      * @pre stream is not the default stream of the GPU.
-     * @throws std::runtime_error When the capture of a graph fails.
+     * @throws std::runtime_error When the capture of a graph fails, or when a CUDA graph cannot capture the
+     * collectives of evict_pages on comm for shape.
      */
     step_graph_set(
         request_table& table,
@@ -46,6 +50,7 @@ class step_graph_set {
         pulsarlm::lm_head& head,
         rejection_sampler& verifier,
         draft_sampler* drafter,
+        const communicator& comm,
         const at::Tensor& stop_tokens,
         const engine_shape& shape,
         std::span<const block_descriptor> descriptors,

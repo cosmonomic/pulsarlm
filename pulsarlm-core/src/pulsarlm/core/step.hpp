@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <span>
 
+#include "pulsarlm/communicator.hpp"
 #include "pulsarlm/core/draft_sampler.hpp"
 #include "pulsarlm/core/rejection_sampler.hpp"
 #include "pulsarlm/core/request_table.hpp"
@@ -60,6 +61,12 @@ struct step_change {
      * writes, from the block that contains the first input token of the request on.
      */
     at::Tensor written_block_counts;  // int32 [max_running_requests]
+    /*!
+     * @brief The slots of the requests of the step whose eviction cycle ends with the step. The step keeps every
+     * input token of such a request, and the last of them is the last token before a cycle end of the request. The
+     * entries after the last such request are the scratch slot.
+     */
+    at::Tensor evicting_slot_ids;  // int32 [max_evicting_requests]
 
     /*!
      * @brief The blocks that the step appends to the block lists of page layouts. Entry i appends
@@ -161,7 +168,8 @@ step_output make_host_step_output(const engine_shape& shape);
 /*!
  * @brief Queues one step on stream: the change of the step on the table, the draft passes, the batch, the model,
  * the head, the verification of the draft tokens, the mass of the kept tokens in the accumulated mass, the keys and
- * values of the draft model for the kept tokens, and the new state of the requests of the step in the table.
+ * values of the draft model for the kept tokens, the new state of the requests of the step in the table, and the
+ * eviction of the requests that change.evicting_slot_ids names.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
@@ -179,6 +187,7 @@ step_output make_host_step_output(const engine_shape& shape);
  *
  * @param change The change of the step on the GPU of table.
  * @param drafter The draft sampler, or null when the engine has no draft model.
+ * @param comm The communicator of this GPU, for evict_pages.
  * @param stop_tokens int64 [stop tokens] on the GPU of table, the tokens after which a request accepts no more
  * tokens.
  * @param num_drafts The number of draft tokens that the step samples for each request that drafts.
@@ -187,6 +196,9 @@ step_output make_host_step_output(const engine_shape& shape);
  * one remaining token.
  * @pre num_drafts is at most the draft slots of table minus 1, and 0 when drafter is null.
  * @pre No request of the step has an input token after its next cycle end.
+ * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one
+ * input token, and change.evicting_slot_ids names its slot. change.evicting_slot_ids names no other slot.
+ * @pre The preconditions of evict_pages.
  */
 step_output queue_step(
     request_table& table,
@@ -195,6 +207,7 @@ step_output queue_step(
     pulsarlm::lm_head& head,
     rejection_sampler& verifier,
     draft_sampler* drafter,
+    const communicator& comm,
     const at::Tensor& stop_tokens,
     std::int64_t num_drafts,
     bool filters,

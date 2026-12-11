@@ -27,6 +27,10 @@ struct engine_shape {
      * prefill chunks of several requests.
      */
     std::size_t max_prefill_tokens;
+    /*!
+     * @brief The largest number of requests whose eviction cycle ends in one step.
+     */
+    std::size_t max_evicting_requests;
 };
 
 /*!

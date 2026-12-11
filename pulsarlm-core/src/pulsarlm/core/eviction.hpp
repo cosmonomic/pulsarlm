@@ -1,0 +1,65 @@
+#pragma once
+
+#include <c10/cuda/CUDAStream.h>
+
+#include "pulsarlm/communicator.hpp"
+#include "pulsarlm/core/request_table.hpp"
+#include "pulsarlm/core/step.hpp"
+
+namespace pulsarlm::core {
+
+/*!
+ * @brief Queues the eviction at the cycle end of each request that change.evicting_slot_ids names.
+ *
+ * For each such request, the call does the following in this order.
+ *
+ * Each kv layout samples the pages whose last token is at least table.cycle_tokens and less than twice
+ * table.cycle_tokens before the cycle end, after the first table.sink_pages pages, in the order of the pages. A page
+ * whose entry of table.mass_norms is 0 adds no sample. For every other page, the density of the page in each query
+ * head adds one sample to the density moments of the query head. The score of a page is the largest value over the
+ * query heads of the density of the page minus the mean of the densities of the query head, divided by their
+ * standard deviation. A query head with fewer than table.min_samples samples or with equal samples has no value, and
+ * a page has no score when no query head has a value. Once a layout has table.min_samples density samples, the score
+ * of each sampled page that has a score adds one sample to the score moments of the layout. The GPUs that have the
+ * same kv layout take the largest value over the query heads of all of them, so that they have the same scores.
+ *
+ * Each kv layout then evicts pages by score, among its pages after the first table.sink_pages pages and before its
+ * last table.working_pages pages. The layout evicts a page whose score is below the mean of the score moments plus
+ * table.threshold_quantiles times their standard deviation, and a page whose entry of table.mass_norms is 0. A page
+ * without a score stays. A layout whose score moments have fewer than table.min_samples samples evicts no page by
+ * score.
+ *
+ * A block of an index key layout, a draft kv layout or a hidden state layout then goes when no layout that its
+ * layout follows has a block for the same page.
+ *
+ * The pages of the request are the pages that at least one layout of at least one GPU has a block for. When
+ * table.capacity_pages is above 0, the oldest pages of the request, after its first table.sink_pages pages and
+ * before its last table.working_pages pages, go from every layout until the request has at most
+ * table.capacity_pages minus the pages of table.cycle_tokens tokens.
+ *
+ * The call then removes the blocks that went from table.block_ptrs, table.block_rope_positions, table.mass_sums and
+ * table.mass_norms, and the later blocks of each list move up. The pages of the request get consecutive RoPE
+ * positions in the order of the pages, in table.block_rope_positions of every layout, and table.rope_positions of
+ * the request becomes the RoPE position after the last page.
+ *
+ * A sliding window layout and a recurrent state layout lose no block. The call changes nothing for a request that
+ * change.evicting_slot_ids does not name. The call reads nothing on the host, so a CUDA graph can capture it.
+ *
+ * @param change The change of the step on the GPU of table.
+ * @param comm The communicator of this GPU. Every GPU of the communicator queues the call for the same requests in
+ * the same order.
+ * @pre table.history_positions of each named request is a multiple of table.cycle_tokens of the request, and the
+ * request has no draft token and no token of an incomplete page.
+ * @pre table.working_pages of each named request is at least the pages of table.cycle_tokens tokens, and covers the
+ * window of every sliding window layout.
+ * @pre comm.captures_all_reduce accepts the size of an fp32 tensor with one entry for each entry of
+ * change.evicting_slot_ids and each block that a kv layout of one request can have.
+ */
+void evict_pages(
+    request_table& table,
+    const step_change& change,
+    const communicator& comm,
+    c10::cuda::CUDAStream stream
+);
+
+}  // namespace pulsarlm::core

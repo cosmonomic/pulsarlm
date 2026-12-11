@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <span>
 
+#include "pulsarlm/communicator.hpp"
 #include "pulsarlm/engine_shape.hpp"
 #include "pulsarlm/model.hpp"
 
@@ -168,6 +169,23 @@ struct request_table {
      */
     at::Tensor recurrent_layout_offsets;  // int64 [recurrent state layouts]
     /*!
+     * @brief The kind of each layout, which is the index of the alternative of its descriptor in block_descriptor.
+     * The shard never changes this tensor.
+     */
+    at::Tensor layout_kinds;  // uint8 [layouts]
+    /*!
+     * @brief Entry [d, e] states whether a block of layout d stays as long as layout e has a block for the same
+     * page, because layout d follows layout e, or follows a layout that follows layout e. The shard never changes
+     * this tensor.
+     */
+    at::Tensor followed_layouts;  // bool [layouts, layouts]
+    /*!
+     * @brief Entry [k, g] is the position among the kv layouts of rank g of the communicator of the layout that has
+     * the layout id of kv layout k of this GPU, or -1 when rank g has no such layout. The shard never changes this
+     * tensor.
+     */
+    at::Tensor replica_layout_indices;  // int64 [kv layouts, ranks]
+    /*!
      * @brief The largest number of input tokens of a request in a step that the step can generate from, which is
      * shape.draft_slots. The shard never changes this value.
      */
@@ -195,7 +213,10 @@ std::size_t layout_block_capacity(const block_descriptor& descriptor, const engi
  * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
  * @param draft_hidden_dim The number of entries of a draft hidden state, or 0 when the engine has no draft model.
  * @param hidden_dtype The dtype of the hidden states of the model.
+ * @param comm The communicator of this GPU. The call gathers the ids of the kv layouts of every GPU of comm once.
  * @pre check_block_descriptors(descriptors) is true.
+ * @pre Every GPU of comm calls make_request_table at the same time with as many kv layouts, and no GPU queues
+ * another collective of comm meanwhile.
  * @pre shape.draft_slots and shape.max_running_requests are at least 1.
  */
 request_table make_request_table(
@@ -203,6 +224,7 @@ request_table make_request_table(
     std::span<const block_descriptor> descriptors,
     std::size_t draft_hidden_dim,
     at::ScalarType hidden_dtype,
+    const communicator& comm,
     at::Device device
 );
 
