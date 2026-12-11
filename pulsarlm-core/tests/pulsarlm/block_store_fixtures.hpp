@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -511,6 +512,92 @@ class refusing_once_block_store final : public forwarding_block_store {
             stream,
             std::move(cancellation)
         );
+    }
+};
+
+/*!
+ * @brief A forwarding store that appends the id of the calling thread to calling_threads at every call.
+ */
+class thread_recording_block_store final : public forwarding_block_store {
+    std::vector<std::thread::id>& calling_threads;
+
+  protected:
+    void close_lease(lease::id_type lease_id) noexcept override {
+        this->calling_threads.push_back(std::this_thread::get_id());
+        forwarding_block_store::close_lease(lease_id);
+    }
+
+  public:
+    thread_recording_block_store(block_store& target, std::vector<std::thread::id>& calling_threads)
+    : forwarding_block_store(target),
+      calling_threads(calling_threads) {}
+
+    lease open_lease() override {
+        this->calling_threads.push_back(std::this_thread::get_id());
+        return forwarding_block_store::open_lease();
+    }
+
+    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) override {
+        this->calling_threads.push_back(std::this_thread::get_id());
+        return forwarding_block_store::find_state(finder, page_digests, std::move(cancellation));
+    }
+
+    task<std::expected<void, block_store_io_error>> read_blocks(
+        const lease& reader,
+        std::span<const block_key> keys,
+        std::span<const std::uintptr_t> destinations,
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
+    ) override {
+        this->calling_threads.push_back(std::this_thread::get_id());
+        return forwarding_block_store::read_blocks(reader, keys, destinations, stream, std::move(cancellation));
+    }
+
+    task<std::expected<void, block_store_io_error>> write_blocks(
+        const lease& writer,
+        std::span<const block_key> keys,
+        std::span<const std::size_t> block_bytes,
+        std::span<const std::uintptr_t> sources,
+        std::optional<c10::cuda::CUDAStream> stream,
+        std::stop_token cancellation
+    ) override {
+        this->calling_threads.push_back(std::this_thread::get_id());
+        return forwarding_block_store::write_blocks(
+            writer,
+            keys,
+            block_bytes,
+            sources,
+            stream,
+            std::move(cancellation)
+        );
+    }
+
+    task<std::expected<void, block_store_io_error>> write_state(
+        const lease& writer,
+        const digest& last_page_digest,
+        std::vector<std::byte>&& record,
+        std::span<const block_key> block_keys,
+        std::stop_token cancellation
+    ) override {
+        this->calling_threads.push_back(std::this_thread::get_id());
+        return forwarding_block_store::write_state(
+            writer,
+            last_page_digest,
+            std::move(record),
+            block_keys,
+            std::move(cancellation)
+        );
+    }
+
+    void release_blocks(const lease& owner, std::span<const block_key> keys) noexcept override {
+        this->calling_threads.push_back(std::this_thread::get_id());
+        forwarding_block_store::release_blocks(owner, keys);
+    }
+
+    statistics_type statistics() const override {
+        this->calling_threads.push_back(std::this_thread::get_id());
+        return forwarding_block_store::statistics();
     }
 };
 
