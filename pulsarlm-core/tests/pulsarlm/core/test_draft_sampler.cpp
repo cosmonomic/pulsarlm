@@ -49,6 +49,14 @@ class recording_draft_model final : public pulsarlm::draft_model {
         return this->model.block_descriptors();
     }
 
+    std::size_t draft_hidden_dim() const override {
+        return this->model.draft_hidden_dim();
+    }
+
+    at::ScalarType draft_hidden_dtype() const override {
+        return this->model.draft_hidden_dtype();
+    }
+
     model_output operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) override {
         this->passes.emplace_back(pass, hidden);
         return this->model(pass, hidden, stream);

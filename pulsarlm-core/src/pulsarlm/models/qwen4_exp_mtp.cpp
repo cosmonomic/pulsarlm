@@ -158,6 +158,14 @@ std::span<const block_descriptor> qwen4_exp_mtp::block_descriptors() const {
     return std::span<const block_descriptor>(this->descriptors).subspan(this->model_layouts);
 }
 
+std::size_t qwen4_exp_mtp::draft_hidden_dim() const {
+    return static_cast<std::size_t>(this->config.hc_count * this->config.hidden_size);
+}
+
+at::ScalarType qwen4_exp_mtp::draft_hidden_dtype() const {
+    return this->fc_hidden.scalar_type();
+}
+
 model_output qwen4_exp_mtp::operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) {
     c10::cuda::CUDAStreamGuard guard(stream);
     const qwen4_exp_config& c = this->config;

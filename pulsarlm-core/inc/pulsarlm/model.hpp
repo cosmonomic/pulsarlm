@@ -93,7 +93,7 @@ struct draft_kv_block_descriptor {
 
 /*!
  * @brief A layout of blocks that contain the model_output::draft_hidden of the model at the last position of one page,
- * which the draft model reads.
+ * which the draft model reads. The row starts at byte 0 of the block.
  *
  * The model reports this layout only when make_model builds it with a draft model and draft_slots is above 1. A block of
  * this layout stays as long as a block of one of followed_layout_ids for the same page stays.
@@ -300,6 +300,14 @@ class draft_model {
      * order of the batch.
      */
     virtual std::span<const block_descriptor> block_descriptors() const = 0;
+    /*!
+     * @brief The number of entries of one row of the model_output::draft_hidden that this draft model reads.
+     */
+    virtual std::size_t draft_hidden_dim() const = 0;
+    /*!
+     * @brief The dtype of the model_output::draft_hidden that this draft model reads.
+     */
+    virtual at::ScalarType draft_hidden_dtype() const = 0;
     /*!
      * @brief Queues one draft pass on stream, and returns before the work runs.
      *

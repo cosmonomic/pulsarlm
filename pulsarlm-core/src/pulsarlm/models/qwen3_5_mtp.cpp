@@ -155,6 +155,14 @@ std::span<const block_descriptor> qwen3_5_mtp_model<config_type>::block_descript
     return std::span<const block_descriptor>(this->descriptors).subspan(this->model_layouts);
 }
 
+template <typename config_type> std::size_t qwen3_5_mtp_model<config_type>::draft_hidden_dim() const {
+    return static_cast<std::size_t>(this->config.hidden_size);
+}
+
+template <typename config_type> at::ScalarType qwen3_5_mtp_model<config_type>::draft_hidden_dtype() const {
+    return this->fc.scalar_type();
+}
+
 template <typename config_type>
 model_output
 qwen3_5_mtp_model<config_type>::operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) {

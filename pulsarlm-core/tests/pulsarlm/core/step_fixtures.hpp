@@ -100,6 +100,14 @@ class successor_draft_model final : public pulsarlm::draft_model {
         return this->descriptors;
     }
 
+    std::size_t draft_hidden_dim() const override {
+        return static_cast<std::size_t>(vocabulary);
+    }
+
+    at::ScalarType draft_hidden_dtype() const override {
+        return at::kFloat;
+    }
+
     model_output operator()(const batch& pass, const at::Tensor&, c10::cuda::CUDAStream stream) override {
         c10::cuda::CUDAStreamGuard guard(stream);
         this->passes.push_back(pass);

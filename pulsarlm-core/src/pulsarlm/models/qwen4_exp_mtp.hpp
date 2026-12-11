@@ -51,6 +51,8 @@ class qwen4_exp_mtp final : public draft_model {
     );
 
     std::span<const block_descriptor> block_descriptors() const override;
+    std::size_t draft_hidden_dim() const override;
+    at::ScalarType draft_hidden_dtype() const override;
     /*!
      * @return The output of the mixer of the layer as hidden, and the streams before that mixer as draft_hidden.
      */

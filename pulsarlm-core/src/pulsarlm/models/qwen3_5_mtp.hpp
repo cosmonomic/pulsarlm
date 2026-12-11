@@ -53,6 +53,8 @@ template <typename config_type> class qwen3_5_mtp_model final : public draft_mod
     );
 
     std::span<const block_descriptor> block_descriptors() const override;
+    std::size_t draft_hidden_dim() const override;
+    at::ScalarType draft_hidden_dtype() const override;
     model_output operator()(const batch& pass, const at::Tensor& hidden, c10::cuda::CUDAStream stream) override;
 
   private:
