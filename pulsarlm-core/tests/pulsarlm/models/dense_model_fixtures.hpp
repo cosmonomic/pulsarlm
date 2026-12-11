@@ -239,7 +239,14 @@ inline std::vector<std::pair<std::int64_t, std::int64_t>> check_descriptors(
         const auto* kv = std::get_if<kv_block_descriptor>(&descriptor);
         REQUIRE(kv != nullptr);
         CHECK(kv->bytes == kv_block_offsets(dtype)[2]);
-        CHECK(kv->query_heads == static_cast<std::size_t>(group));
+        const auto [first_column, last_column] = mass_columns(
+            config.n_heads,
+            config.n_kv_heads,
+            rank,
+            size,
+            kv->layout_id % n_kv_heads
+        );
+        CHECK(kv->query_heads == static_cast<std::size_t>(last_column - first_column));
         ids.push_back(kv->layout_id);
         layer_heads.emplace_back(kv->layout_id / n_kv_heads, kv->layout_id % n_kv_heads);
     }
@@ -321,10 +328,11 @@ inline void check_mass(
                 page_size,
                 draft_slots
             );
-            actual_mass.push_back(step.batch.request_mass(step.sequence_mass, layout, request, draft_slots, group)
-                                      .slice(1, 0, columns)
-                                      .slice(2, first_column, last_column)
-                                      .flatten());
+            actual_mass.push_back(
+                step.batch.request_mass(step.sequence_mass, layout, request, draft_slots, last_column - first_column)
+                    .slice(1, 0, columns)
+                    .flatten()
+            );
             expected_mass.push_back(mass.slice(1, 0, columns).flatten());
             actual_norm.push_back(step.batch.request_mass_norm(step.sequence_mass_norm, layout, request, draft_slots)
                                       .slice(1, 0, columns)

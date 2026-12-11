@@ -100,8 +100,8 @@ local_kv_heads(std::int64_t n_kv_heads, std::int64_t rank, std::int64_t size) {
 }
 
 /*!
- * @brief The columns [first, last) of a mass segment of kv_head that the query heads of rank fill. A segment column
- * of a KV head is the index of a query head within the group of query heads that read the KV head.
+ * @brief The query heads [first, last) of rank among the group of query heads that read kv_head, as indices within
+ * that group. Mass entry c of one reader in a block of kv_head on rank belongs to query head first + c of the group.
  */
 inline std::pair<std::int64_t, std::int64_t> mass_columns(
     std::int64_t n_heads,

@@ -543,10 +543,10 @@ std::vector<expected_layout> check_descriptors(
             const std::size_t bytes = tensor_bytes(page_size * head_dim, dtype);
             const std::size_t block_bytes = values_only(config, layer) ? block_offsets({bytes})[1]
                                                                        : block_offsets({bytes, bytes})[2];
-            const auto query_heads = static_cast<std::size_t>(
-                config.n_heads / n_kv * static_cast<std::int64_t>(readers(config, layer).size())
-            );
+            const auto layer_readers = static_cast<std::int64_t>(readers(config, layer).size());
             for (std::int64_t head = first_kv_head; head < last_kv_head; head++) {
+                const auto [first_column, last_column] = mass_columns(config.n_heads, n_kv, rank, size, head);
+                const auto query_heads = static_cast<std::size_t>((last_column - first_column) * layer_readers);
                 REQUIRE(index < result.descriptors.size());
                 const auto* kv = std::get_if<kv_block_descriptor>(&result.descriptors[index]);
                 REQUIRE(kv != nullptr);
@@ -594,8 +594,8 @@ void check_hidden_and_logits(
 }
 
 /*!
- * @brief Checks the mass and the norm of every kv layout. Reader k of a layout fills the columns [k × group, (k + 1)
- * × group) of each block, of which this rank fills those of its query heads.
+ * @brief Checks the mass and the norm of every kv layout. Reader k of a layout fills the columns [k × n, (k + 1) × n)
+ * of each block, where n is the number of query heads of this rank that read one local KV head.
  */
 void check_mass(
     const gemma4_config& config,
@@ -616,8 +616,9 @@ void check_mass(
         const std::int64_t n_kv = layer_kv_heads(config, expected.layer);
         const std::int64_t group = config.n_heads / n_kv;
         const std::vector<std::int64_t> layers = readers(config, expected.layer);
-        const auto query_heads = group * static_cast<std::int64_t>(layers.size());
         const auto [first_column, last_column] = mass_columns(config.n_heads, n_kv, rank, size, expected.first_kv_head);
+        const std::int64_t local_query_heads_per_kv_head = last_column - first_column;
+        const auto query_heads = local_query_heads_per_kv_head * static_cast<std::int64_t>(layers.size());
         std::vector<at::Tensor> actual_mass;
         std::vector<at::Tensor> expected_mass;
         std::vector<at::Tensor> actual_norm;
@@ -641,8 +642,8 @@ void check_mass(
                     page_size,
                     draft_slots
                 );
-                const auto first = static_cast<std::int64_t>(reader) * group;
-                actual_mass.push_back(mass.slice(2, first + first_column, first + last_column).flatten());
+                const auto first = static_cast<std::int64_t>(reader) * local_query_heads_per_kv_head;
+                actual_mass.push_back(mass.slice(2, first, first + local_query_heads_per_kv_head).flatten());
                 expected_mass.push_back(reader_mass.slice(1, 0, columns).flatten());
                 if (reader == 0) {
                     actual_norm.push_back(step.batch
