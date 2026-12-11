@@ -36,6 +36,43 @@ struct request_table {
     at::Tensor top_k;  // int64 [slots + 1]
     at::Tensor top_p;  // fp32 [slots + 1]
     at::Tensor seeds;  // int64 [slots + 1]
+    /*!
+     * @brief The number of tokens of one eviction cycle of the request. The cycle ends of a request are the multiples
+     * of cycle_tokens in its history.
+     */
+    at::Tensor cycle_tokens;  // int64 [slots + 1]
+    /*!
+     * @brief The number of tokens at the end of each cycle whose attention adds to the accumulated mass.
+     */
+    at::Tensor mass_tokens;  // int64 [slots + 1]
+    /*!
+     * @brief The number of pages at the start of the history that the request never evicts.
+     */
+    at::Tensor sink_pages;  // int32 [slots + 1]
+    /*!
+     * @brief The number of pages before a cycle end that the eviction at that cycle end does not evict.
+     */
+    at::Tensor working_pages;  // int32 [slots + 1]
+    /*!
+     * @brief The largest number of pages that the request has at a cycle end before the eviction, or 0 for a request
+     * without a capacity.
+     */
+    at::Tensor capacity_pages;  // int32 [slots + 1]
+    /*!
+     * @brief The quantile of the standard normal distribution at the eviction threshold of the request. A kv layout
+     * evicts a page whose score is below the mean of the scores of the layout plus this value times their standard
+     * deviation. Minus infinity for a request that evicts no page by its score, which also measures no mass.
+     */
+    at::Tensor threshold_quantiles;  // fp64 [slots + 1]
+    /*!
+     * @brief The number of samples that the density moments of a kv layout have before the layout samples scores,
+     * and that its score moments have before the layout evicts by score. At least 2.
+     */
+    at::Tensor min_samples;  // int64 [slots + 1]
+    /*!
+     * @brief The rate per token at which the accumulated mass decays.
+     */
+    at::Tensor attention_mass_decays;  // fp64 [slots + 1]
 
     /*!
      * @brief The next input token of the request.
@@ -63,6 +100,42 @@ struct request_table {
      * @brief The number of tokens that the request can still generate.
      */
     at::Tensor remaining_tokens;  // int64 [slots + 1]
+    /*!
+     * @brief The accumulated mass of every block of each kv layout, one entry for each query head of the layout. The
+     * entries of block i of layout d of a slot start at layout_mass_offsets[d, 0] + i x query_heads of d in the row
+     * of the slot, and the blocks are in the order of block_ptrs. The entries of a block that the request does not
+     * have are 0.
+     */
+    at::Tensor mass_sums;  // fp32 [slots + 1, slot mass columns]
+    /*!
+     * @brief The accumulated norm of the mass of every block of each kv layout. The entry of block i of layout d of
+     * a slot is at layout_mass_offsets[d, 1] + i in the row of the slot. The density of a block in a query head is
+     * its entry of mass_sums divided by its entry of mass_norms.
+     */
+    at::Tensor mass_norms;  // fp32 [slots + 1, slot kv blocks]
+    /*!
+     * @brief The number of pages whose densities each kv layout of the request has sampled.
+     */
+    at::Tensor density_counts;  // int64 [slots + 1, kv layouts]
+    /*!
+     * @brief The mean of the sampled densities of each query head of each kv layout. The entries of layout d start
+     * at layout_head_offsets[d] in the row of the slot.
+     */
+    at::Tensor density_means;  // fp64 [slots + 1, slot query heads]
+    /*!
+     * @brief The sum of the squared differences between the sampled densities of each query head and their mean, at
+     * the place of the query head in density_means.
+     */
+    at::Tensor density_m2s;  // fp64 [slots + 1, slot query heads]
+    /*!
+     * @brief The number of page scores that each kv layout of the request has sampled.
+     */
+    at::Tensor score_counts;  // int64 [slots + 1, kv layouts]
+    at::Tensor score_means;  // fp64 [slots + 1, kv layouts]
+    /*!
+     * @brief The sum of the squared differences between the sampled scores of each kv layout and their mean.
+     */
+    at::Tensor score_m2s;  // fp64 [slots + 1, kv layouts]
 
     /*!
      * @brief The offset of the blocks of each layout in a row of block_ptrs, in the order of the descriptors. The
@@ -75,6 +148,18 @@ struct request_table {
      * draft_slots, for a kv layout, and 0 for a layout of another kind. The shard never changes this tensor.
      */
     at::Tensor layout_mass_widths;  // int64 [layouts, 2]
+    /*!
+     * @brief Row d contains the offset of the entries of layout d in a row of mass_sums and in a row of mass_norms.
+     * A layout of another kind than kv has no entries at that place. The last row contains the sizes of the two
+     * rows. The shard never changes this tensor.
+     */
+    at::Tensor layout_mass_offsets;  // int64 [layouts + 1, 2]
+    /*!
+     * @brief The offset of the query heads of each layout in a row of density_means. A layout of another kind than
+     * kv has no query heads at that place. The last entry is the size of the row. The shard never changes this
+     * tensor.
+     */
+    at::Tensor layout_head_offsets;  // int64 [layouts + 1]
     /*!
      * @brief The offset in a row of block_ptrs of the blocks of each recurrent state layout, in the order of the
      * descriptors. The shard never changes this tensor.
@@ -100,7 +185,10 @@ struct request_table {
 std::size_t layout_block_capacity(const block_descriptor& descriptor, const engine_shape& shape);
 
 /*!
- * @brief Makes the table of a GPU with every entry 0. slots is shape.max_running_requests.
+ * @brief Makes the table of a GPU. slots is shape.max_running_requests.
+ *
+ * Every entry is 0, except that threshold_quantiles is minus infinity and cycle_tokens is 1, so that a slot whose
+ * eviction policy the host has not written measures no mass.
  *
  * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
  * @param draft_hidden_dim The number of entries of a draft hidden state, or 0 when the engine has no draft model.

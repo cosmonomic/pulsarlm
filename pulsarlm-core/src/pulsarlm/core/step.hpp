@@ -123,7 +123,13 @@ step_changes make_step_changes(
  *
  * The tensors of the batch are in the order of the requests of the step. request_token_ids has the size of the size
  * bucket of changes. sequence_block_ptrs and sequence_rope_positions have as many entries as the rows of the slots
- * of table have blocks together. The mass weights are 0.
+ * of table have blocks together.
+ *
+ * The mass weight of an input token is 0 when the request evicts no page by its score, and when the history position
+ * of the token is before the start of the mass window of the cycle of the request, which is table.mass_tokens before
+ * the next cycle end. Otherwise input token i of a prefill chunk of n input tokens has the weight a x (1 - a)^(n - 1
+ * - i), with a the entry of table.attention_mass_decays of the request, and an input token of a request that reads
+ * its token of the table has the weight 1.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
@@ -154,8 +160,8 @@ step_output make_host_step_output(const engine_shape& shape);
 
 /*!
  * @brief Queues one step on stream: the changes of the step on the table, the draft passes, the batch, the model,
- * the head, the verification of the draft tokens, the keys and values of the draft model for the kept tokens, and
- * the new state of the requests of the step in the table.
+ * the head, the verification of the draft tokens, the mass of the kept tokens in the accumulated mass, the keys and
+ * values of the draft model for the kept tokens, and the new state of the requests of the step in the table.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
@@ -180,6 +186,7 @@ step_output make_host_step_output(const engine_shape& shape);
  * @pre The step has at least one request, and every request of the step has at least one input token and at least
  * one remaining token.
  * @pre num_drafts is at most the draft slots of table minus 1, and 0 when drafter is null.
+ * @pre No request of the step has an input token after its next cycle end.
  */
 step_output queue_step(
     request_table& table,
