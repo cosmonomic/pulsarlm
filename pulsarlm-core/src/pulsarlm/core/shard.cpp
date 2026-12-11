@@ -57,16 +57,18 @@ request_table make_shard_request_table(
     const engine_shape& shape,
     std::span<const block_descriptor> descriptors,
     const model_modules& modules,
+    const communicator& comm,
     at::Device device
 ) {
     if (modules.draft_model == nullptr) {
-        return make_request_table(shape, descriptors, 0, at::kFloat, device);
+        return make_request_table(shape, descriptors, 0, at::kFloat, comm, device);
     }
     return make_request_table(
         shape,
         descriptors,
         modules.draft_model->draft_hidden_dim(),
         modules.draft_model->draft_hidden_dtype(),
+        comm,
         device
     );
 }
@@ -191,6 +193,7 @@ class shard_state {
     c10::cuda::CUDAStream copy_stream;
     model_modules modules;
     std::vector<block_descriptor> descriptors;
+    communicator table_comm;
     request_table table;
     std::vector<std::int32_t> layout_offsets;
     rejection_sampler verifier;
@@ -246,7 +249,8 @@ shard_state::shard_state(
   copy_stream(copy_stream),
   modules(std::move(modules)),
   descriptors(make_checked_descriptors(this->modules)),
-  table(make_shard_request_table(shape, this->descriptors, this->modules, device)),
+  table_comm(),
+  table(make_shard_request_table(shape, this->descriptors, this->modules, this->table_comm, device)),
   layout_offsets(host_layout_offsets(this->table)),
   verifier(communicator(comm), this->modules.lm_head->vocab_rows()),
   drafter(make_shard_drafter(this->modules, comm, shape)),
@@ -258,6 +262,7 @@ shard_state::shard_state(
       *this->modules.lm_head,
       this->verifier,
       this->drafter.has_value() ? &*this->drafter : nullptr,
+      this->table_comm,
       this->stop_tokens,
       shape,
       this->descriptors,
@@ -445,6 +450,7 @@ void shard_state::fill_step_change(
         }
         token_offset += count;
     }
+    std::fill_n(change.evicting_slot_ids.data_ptr<std::int32_t>(), change.evicting_slot_ids.numel(), scratch_slot);
 
     const std::size_t appended_capacity = static_cast<std::size_t>(change.appended_block_slots.size(0));
     assert(new_blocks.appended_block_ptrs.size() <= appended_capacity);

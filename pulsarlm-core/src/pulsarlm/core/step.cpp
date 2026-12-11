@@ -1,5 +1,6 @@
 #include "pulsarlm/core/step.hpp"
 
+#include "pulsarlm/core/eviction.hpp"
 #include "pulsarlm/core/mass.hpp"
 
 #include "pulsarlm/ops/cuda/row_ranges.hpp"
@@ -73,6 +74,7 @@ step_change make_step_change(
     const std::size_t bucket_pages = (size_bucket + shape.page_size - 1) / shape.page_size;
 
     const std::int64_t requests = static_cast<std::int64_t>(shape.max_running_requests);
+    const std::int64_t evicting_requests = static_cast<std::int64_t>(shape.max_evicting_requests);
     const std::int64_t prefill_token_count = static_cast<std::int64_t>(size_bucket);
     const std::int64_t appended_blocks = static_cast<std::int64_t>(
         paged_layouts * (bucket_pages + shape.max_running_requests)
@@ -82,7 +84,7 @@ step_change make_step_change(
     );
 
     const std::int64_t used_bytes = 8 * (prefill_token_count + appended_blocks + replaced_blocks) +
-        4 * (3 * requests + 4 * appended_blocks + 2 * replaced_blocks) + 3 * requests;
+        4 * (3 * requests + evicting_requests + 4 * appended_blocks + 2 * replaced_blocks) + 3 * requests;
     const std::int64_t buffer_bytes = (used_bytes + 15) / 16 * 16;
     at::Tensor buffer = make_zero_buffer(buffer_bytes, device);
 
@@ -100,6 +102,7 @@ step_change make_step_change(
     at::Tensor request_slot_ids = take_part(requests, at::kInt);
     at::Tensor input_token_counts = take_part(requests, at::kInt);
     at::Tensor written_block_counts = take_part(requests, at::kInt);
+    at::Tensor evicting_slot_ids = take_part(evicting_requests, at::kInt);
     at::Tensor appended_block_slots = take_part(appended_blocks, at::kInt);
     at::Tensor appended_block_layouts = take_part(appended_blocks, at::kInt);
     at::Tensor appended_block_offsets = take_part(appended_blocks, at::kInt);
@@ -120,6 +123,7 @@ step_change make_step_change(
         .generates = std::move(generates),
         .prefill_tokens = std::move(prefill_tokens),
         .written_block_counts = std::move(written_block_counts),
+        .evicting_slot_ids = std::move(evicting_slot_ids),
         .appended_block_slots = std::move(appended_block_slots),
         .appended_block_layouts = std::move(appended_block_layouts),
         .appended_block_offsets = std::move(appended_block_offsets),
@@ -395,6 +399,7 @@ step_output queue_step(
     pulsarlm::lm_head& head,
     rejection_sampler& verifier,
     draft_sampler* drafter,
+    const communicator& comm,
     const at::Tensor& stop_tokens,
     std::int64_t num_drafts,
     bool filters,
@@ -473,6 +478,7 @@ step_output queue_step(
         kept_counts,
         generated_counts
     );
+    evict_pages(table, change, comm, stream);
 
     return step_output{
         .generated_tokens = std::move(generated_tokens),

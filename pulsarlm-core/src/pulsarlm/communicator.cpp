@@ -30,6 +30,7 @@ class communicator::group {
     virtual void all_reduce(std::size_t rank, at::Tensor& x) = 0;
     virtual at::Tensor all_gather(std::size_t rank, const at::Tensor& x) = 0;
     virtual bool captures_all_reduce(std::size_t byte_count) const noexcept = 0;
+    virtual bool captures_all_gather(std::size_t byte_count) const noexcept = 0;
 };
 
 namespace {
@@ -152,6 +153,10 @@ class nccl_group final : public communicator::group {
     bool captures_all_reduce(std::size_t byte_count) const noexcept override {
         return p2p && p2p->fits_size(byte_count);
     }
+
+    bool captures_all_gather(std::size_t byte_count) const noexcept override {
+        return p2p && byte_count % 16 == 0 && p2p->fits_size(byte_count * this->size());
+    }
 };
 
 // Each rank copies its tensor into a buffer of its own and records an event; after the first barrier, every rank
@@ -238,6 +243,10 @@ class one_device_group final : public communicator::group {
     bool captures_all_reduce(std::size_t byte_count) const noexcept override {
         return p2p && p2p->fits_size(byte_count);
     }
+
+    bool captures_all_gather(std::size_t byte_count) const noexcept override {
+        return p2p && byte_count % 16 == 0 && p2p->fits_size(byte_count * this->size());
+    }
 };
 
 }  // namespace
@@ -280,6 +289,10 @@ void communicator::all_reduce(at::Tensor& x) const {
 
 bool communicator::captures_all_reduce(std::size_t byte_count) const noexcept {
     return !members || members->captures_all_reduce(byte_count);
+}
+
+bool communicator::captures_all_gather(std::size_t byte_count) const noexcept {
+    return !members || members->captures_all_gather(byte_count);
 }
 
 at::Tensor communicator::all_gather(const at::Tensor& x) const {

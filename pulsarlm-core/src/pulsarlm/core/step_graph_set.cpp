@@ -49,12 +49,36 @@ step_graph_set::step_graph_set(
     pulsarlm::lm_head& head,
     rejection_sampler& verifier,
     draft_sampler* drafter,
+    const communicator& comm,
     const at::Tensor& stop_tokens,
     const engine_shape& shape,
     std::span<const block_descriptor> descriptors,
     c10::cuda::CUDAStream stream
 )
 : implementation(std::make_unique<implementation_type>(stream, stop_tokens)) {
+    if (shape.max_evicting_requests > 0 && comm.size() > 1) {
+        const std::size_t page_entries = shape.max_evicting_requests * table.context_pages;
+        const std::size_t padded_page_entries = shape.max_evicting_requests * ((table.context_pages + 3) / 4 * 4);
+        if (!comm.captures_all_reduce(padded_page_entries * sizeof(float))) {
+            throw std::runtime_error(
+                std::format(
+                    "a CUDA graph cannot capture the all-reduce of the pages of {} evicting requests and {} pages",
+                    shape.max_evicting_requests,
+                    table.context_pages
+                )
+            );
+        }
+        if (table.has_replica_layouts && !comm.captures_all_gather(2 * page_entries * sizeof(double))) {
+            throw std::runtime_error(
+                std::format(
+                    "a CUDA graph cannot capture the all-gather of the scores of one kv layout of {} evicting "
+                    "requests and {} pages",
+                    shape.max_evicting_requests,
+                    table.context_pages
+                )
+            );
+        }
+    }
     c10::cuda::CUDAStreamGuard guard(stream);
     const at::cuda::MempoolId_t pool = at::cuda::graph_pool_handle();
 
@@ -86,6 +110,7 @@ step_graph_set::step_graph_set(
                         head,
                         verifier,
                         drafter,
+                        comm,
                         this->implementation->stop_tokens,
                         num_drafts,
                         filters,

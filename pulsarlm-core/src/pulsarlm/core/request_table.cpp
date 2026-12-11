@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -31,11 +32,130 @@ std::size_t layout_block_capacity(const block_descriptor& descriptor, const engi
     );
 }
 
+namespace {
+
+std::uint32_t descriptor_layout_id(const block_descriptor& descriptor) {
+    return std::visit([](const auto& kind) { return kind.layout_id; }, descriptor);
+}
+
+std::span<const std::uint32_t> descriptor_followed_layout_ids(const block_descriptor& descriptor) {
+    return std::visit(
+        [](const auto& kind) -> std::span<const std::uint32_t> {
+            if constexpr (requires { kind.followed_layout_ids; }) {
+                return kind.followed_layout_ids;
+            } else {
+                return {};
+            }
+        },
+        descriptor
+    );
+}
+
+at::Tensor make_layout_kinds(std::span<const block_descriptor> descriptors, at::Device device) {
+    std::vector<std::uint8_t> kinds;
+    for (const block_descriptor& descriptor : descriptors) {
+        kinds.push_back(static_cast<std::uint8_t>(descriptor.index()));
+    }
+    return at::tensor(kinds, at::dtype(at::kByte)).to(device);
+}
+
+at::Tensor make_followed_layouts(std::span<const block_descriptor> descriptors, at::Device device) {
+    const std::size_t layouts = descriptors.size();
+    std::map<std::uint32_t, std::size_t> positions;
+    for (std::size_t d = 0; d < layouts; d++) {
+        positions.emplace(descriptor_layout_id(descriptors[d]), d);
+    }
+    std::vector<std::uint8_t> followed(layouts * layouts, 0);
+    for (std::size_t d = 0; d < layouts; d++) {
+        for (const std::uint32_t id : descriptor_followed_layout_ids(descriptors[d])) {
+            followed[d * layouts + positions.at(id)] = 1;
+        }
+    }
+    bool grown = true;
+    while (grown) {
+        grown = false;
+        for (std::size_t d = 0; d < layouts; d++) {
+            for (std::size_t e = 0; e < layouts; e++) {
+                for (std::size_t f = 0; f < layouts; f++) {
+                    if (followed[d * layouts + e] != 0 && followed[e * layouts + f] != 0 &&
+                        followed[d * layouts + f] == 0) {
+                        followed[d * layouts + f] = 1;
+                        grown = true;
+                    }
+                }
+            }
+        }
+    }
+    const auto size = static_cast<std::int64_t>(layouts);
+    return at::tensor(followed, at::dtype(at::kByte)).to(at::kBool).view({size, size}).to(device);
+}
+
+/*!
+ * @return The layout ids of the kv layouts of every rank of comm, those of rank g at [g x kv layouts, (g + 1) x kv
+ * layouts), in the order of the descriptors. Empty when no rank has a kv layout.
+ */
+std::vector<std::int64_t>
+gather_kv_layout_ids(std::span<const block_descriptor> descriptors, const communicator& comm, at::Device device) {
+    std::vector<std::int64_t> kv_layout_ids;
+    for (const block_descriptor& descriptor : descriptors) {
+        if (std::holds_alternative<kv_block_descriptor>(descriptor)) {
+            kv_layout_ids.push_back(descriptor_layout_id(descriptor));
+        }
+    }
+    if (comm.size() == 1 || kv_layout_ids.empty()) {
+        return kv_layout_ids;
+    }
+    const at::Tensor gathered = comm.all_gather(at::tensor(kv_layout_ids, at::dtype(at::kLong)).to(device)).cpu();
+    return std::vector<std::int64_t>(
+        gathered.data_ptr<std::int64_t>(),
+        gathered.data_ptr<std::int64_t>() + gathered.numel()
+    );
+}
+
+at::Tensor make_replica_layout_indices(
+    std::span<const std::int64_t> gathered_ids,
+    std::int64_t kv_layouts,
+    const communicator& comm,
+    at::Device device
+) {
+    const auto ranks = static_cast<std::int64_t>(comm.size());
+    const auto rank = static_cast<std::int64_t>(comm.rank());
+    std::vector<std::int64_t> indices(static_cast<std::size_t>(kv_layouts * ranks), -1);
+    for (std::int64_t k = 0; k < kv_layouts; k++) {
+        for (std::int64_t g = 0; g < ranks; g++) {
+            for (std::int64_t j = 0; j < kv_layouts; j++) {
+                if (gathered_ids[g * kv_layouts + j] == gathered_ids[rank * kv_layouts + k]) {
+                    indices[static_cast<std::size_t>(k * ranks + g)] = j;
+                }
+            }
+        }
+    }
+    return at::tensor(indices, at::dtype(at::kLong)).view({kv_layouts, ranks}).to(device);
+}
+
+bool find_replica_layouts(std::span<const std::int64_t> gathered_ids, std::int64_t kv_layouts, std::int64_t ranks) {
+    for (std::int64_t g = 0; g < ranks; g++) {
+        for (std::int64_t other = g + 1; other < ranks; other++) {
+            for (std::int64_t k = 0; k < kv_layouts; k++) {
+                for (std::int64_t j = 0; j < kv_layouts; j++) {
+                    if (gathered_ids[g * kv_layouts + k] == gathered_ids[other * kv_layouts + j]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 request_table make_request_table(
     const engine_shape& shape,
     std::span<const block_descriptor> descriptors,
     std::size_t draft_hidden_dim,
     at::ScalarType hidden_dtype,
+    const communicator& comm,
     at::Device device
 ) {
     assert(shape.draft_slots >= 1);
@@ -74,6 +194,7 @@ request_table make_request_table(
         layout_head_offsets.push_back(query_heads);
     }
 
+    const std::vector<std::int64_t> gathered_ids = gather_kv_layout_ids(descriptors, comm, device);
     const std::int64_t table_rows = static_cast<std::int64_t>(shape.max_running_requests) + 1;
     const std::int64_t slot_blocks = layout_offsets.back();
     const std::int64_t layouts = static_cast<std::int64_t>(descriptors.size());
@@ -119,7 +240,13 @@ request_table make_request_table(
         .layout_mass_offsets = at::tensor(layout_mass_offsets, at::dtype(at::kLong)).view({layouts + 1, 2}).to(device),
         .layout_head_offsets = at::tensor(layout_head_offsets, at::dtype(at::kLong)).to(device),
         .recurrent_layout_offsets = at::tensor(recurrent_layout_offsets, at::dtype(at::kLong)).to(device),
+        .layout_kinds = make_layout_kinds(descriptors, device),
+        .followed_layouts = make_followed_layouts(descriptors, device),
+        .replica_layout_indices = make_replica_layout_indices(gathered_ids, kv_layouts, comm, device),
         .draft_slots = shape.draft_slots,
+        .page_size = shape.page_size,
+        .context_pages = (shape.max_context_window + shape.page_size - 1) / shape.page_size,
+        .has_replica_layouts = find_replica_layouts(gathered_ids, kv_layouts, static_cast<std::int64_t>(comm.size())),
     };
 }
 
