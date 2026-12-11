@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -46,18 +47,34 @@ make_page_digests(const digest& parent, std::span<const std::int64_t> tokens, st
     return digests;
 }
 
-digest make_root_digest(
-    std::string_view model_name,
-    std::string_view model_hash,
-    std::size_t page_size,
-    at::ScalarType dtype
-) {
+digest make_engine_digest(std::string_view model_hash, std::size_t page_size, at::ScalarType dtype) {
     std::vector<std::byte> seed;
     append_string(seed, digest_function());
-    append_string(seed, model_name);
     append_string(seed, model_hash);
     append_u64(seed, page_size);
     append_string(seed, c10::toString(dtype));
+    return make_digest(seed);
+}
+
+digest make_root_digest(const digest& engine_digest, const eviction_policy& policy) {
+    assert(policy.max_context_capacity >= 0);
+    const bool evicts = policy.eviction_threshold > 0.0 || policy.max_context_capacity > 0;
+    if (!evicts) {
+        return engine_digest;
+    }
+    constexpr std::uint64_t eviction_rule_version = 1;
+    std::vector<std::byte> seed;
+    append_u64(seed, engine_digest.hi);
+    append_u64(seed, engine_digest.lo);
+    append_u64(seed, eviction_rule_version);
+    append_u64(seed, policy.n_sink);
+    append_u64(seed, policy.n_working);
+    append_u64(seed, policy.cycle_tokens);
+    append_u64(seed, policy.mass_tokens.value_or(policy.cycle_tokens));
+    append_u64(seed, static_cast<std::uint64_t>(policy.max_context_capacity));
+    append_u64(seed, std::bit_cast<std::uint64_t>(policy.eviction_threshold));
+    append_u64(seed, policy.eviction_warmup);
+    append_u64(seed, std::bit_cast<std::uint64_t>(policy.attention_mass_decay));
     return make_digest(seed);
 }
 
