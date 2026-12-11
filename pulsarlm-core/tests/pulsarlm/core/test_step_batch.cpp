@@ -9,8 +9,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace pulsarlm::core::testing {
@@ -185,6 +187,10 @@ batch make_reference_batch(const request_table& table, const step_change& change
     const std::vector<std::int64_t> rope_positions = host_copy<std::int64_t>(table.rope_positions);
     const std::vector<std::int32_t> offsets = host_copy<std::int32_t>(table.layout_offsets);
     const std::vector<std::int64_t> mass_widths = host_copy<std::int64_t>(table.layout_mass_widths);
+    const std::vector<std::int64_t> cycle_tokens = host_copy<std::int64_t>(table.cycle_tokens);
+    const std::vector<std::int64_t> mass_tokens = host_copy<std::int64_t>(table.mass_tokens);
+    const std::vector<double> threshold_quantiles = host_copy<double>(table.threshold_quantiles);
+    const std::vector<double> attention_mass_decays = host_copy<double>(table.attention_mass_decays);
 
     const std::vector<std::int32_t> slots = host_copy<std::int32_t>(change.request_slot_ids);
     const std::vector<std::int32_t> input_token_counts = host_copy<std::int32_t>(change.input_token_counts);
@@ -205,6 +211,7 @@ batch make_reference_batch(const request_table& table, const step_change& change
     }
 
     std::vector<std::int64_t> request_token_ids;
+    std::vector<float> request_mass_weights;
     for (std::int64_t p = 0; p < tokens; p++) {
         std::int64_t r = 0;
         for (std::int64_t k = 1; k <= requests; k++) {
@@ -218,6 +225,21 @@ batch make_reference_batch(const request_table& table, const step_change& change
             request_token_ids.push_back(i == 0 ? table_tokens[slots[r]] : 0);
         } else {
             request_token_ids.push_back(prefill_tokens[p]);
+        }
+
+        const std::int64_t slot = slots[r];
+        const std::int64_t n = input_token_counts[r];
+        const std::int64_t h = history_positions[slot];
+        const std::int64_t c = cycle_tokens[slot];
+        const std::int64_t window_start = (h / c + 1) * c - mass_tokens[slot];
+        const double a = attention_mass_decays[slot];
+        if (p >= request_offsets[requests] || threshold_quantiles[slot] == -std::numeric_limits<double>::infinity() ||
+            h + i < window_start) {
+            request_mass_weights.push_back(0.0F);
+        } else if (reads_table_tokens[r]) {
+            request_mass_weights.push_back(1.0F);
+        } else {
+            request_mass_weights.push_back(static_cast<float>(a * std::pow(1.0 - a, static_cast<double>(n - 1 - i))));
         }
     }
 
@@ -264,7 +286,7 @@ batch make_reference_batch(const request_table& table, const step_change& change
 
     return batch{
         .request_token_ids = at::tensor(request_token_ids),
-        .request_mass_weights = at::zeros({tokens}, at::kFloat),
+        .request_mass_weights = at::tensor(request_mass_weights),
         .request_offsets = at::tensor(request_offsets),
         .request_history_positions = at::tensor(request_history_positions),
         .request_rope_positions = at::tensor(request_rope_positions),
@@ -274,6 +296,20 @@ batch make_reference_batch(const request_table& table, const step_change& change
         .sequence_offsets = at::tensor(sequence_offsets).view({layouts, requests + 1}),
         .sequence_mass_offsets = at::tensor(sequence_mass_offsets).view({layouts + 1, 2}),
     };
+}
+
+/*!
+ * @brief Whether actual equals expected up to a relative difference of 1e-6, which makes an expected weight 0 exact.
+ */
+bool close_weight(float actual, float expected) {
+    return std::abs(actual - expected) <= 1e-6F * std::abs(expected);
+}
+
+void require_close_weights(const std::vector<float>& actual, const std::vector<float>& expected) {
+    REQUIRE(actual.size() == expected.size());
+    for (std::size_t t = 0; t < expected.size(); t++) {
+        REQUIRE(close_weight(actual[t], expected[t]));
+    }
 }
 
 void require_equal_batches(const batch& actual, const batch& expected) {
@@ -296,7 +332,10 @@ void require_equal_batches(const batch& actual, const batch& expected) {
          first_entries<std::int64_t>(expected.request_token_ids, input_tokens))
     );
     REQUIRE((actual.request_token_ids.sizes() == expected.request_token_ids.sizes()));
-    REQUIRE((host_copy<float>(actual.request_mass_weights) == host_copy<float>(expected.request_mass_weights)));
+    require_close_weights(
+        host_copy<float>(actual.request_mass_weights),
+        host_copy<float>(expected.request_mass_weights)
+    );
     REQUIRE((actual.sequence_offsets.sizes() == expected.sequence_offsets.sizes()));
     REQUIRE((host_copy<std::int32_t>(actual.sequence_offsets) == sequence_offsets));
     REQUIRE(
@@ -357,6 +396,60 @@ step_change make_step_change_of_three_requests() {
     write_requests(change, {2, 0, 1}, {5, 1, 2}, {0, 1, 1}, {0, 0, 1}, {2, 1, 1});
     assign(change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 0, 0, 0});
     return change;
+}
+
+/*!
+ * @brief Sets the eviction policy of slot to a request that evicts by its score, with cycles of cycle_tokens tokens,
+ * a mass window of mass_tokens tokens and the decay a.
+ */
+void set_mass_policy(
+    const request_table& table,
+    std::int64_t slot,
+    std::int64_t cycle_tokens,
+    std::int64_t mass_tokens,
+    double a
+) {
+    table.cycle_tokens[slot].fill_(cycle_tokens);
+    table.mass_tokens[slot].fill_(mass_tokens);
+    table.threshold_quantiles[slot].fill_(0.0);
+    table.attention_mass_decays[slot].fill_(a);
+}
+
+/*!
+ * @brief A step whose only request is a prefill chunk of 5 input tokens in slot 2, at the history position 30.
+ */
+step_change make_prefill_chunk_of_slot_2() {
+    step_change change = make_padding_change();
+    write_requests(change, {2, scratch_slot, scratch_slot}, {5, 0, 0}, {0, 0, 0}, {0, 0, 0}, {2, 0, 0});
+    assign(change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 0, 0, 0});
+    return change;
+}
+
+/*!
+ * @brief A step whose only request reads its token of the table in slot 1, at the history position 20, with
+ * input_tokens input tokens.
+ */
+step_change make_table_token_request_of_slot_1(std::int32_t input_tokens) {
+    step_change change = make_padding_change();
+    write_requests(
+        change,
+        {1, scratch_slot, scratch_slot},
+        {input_tokens, 0, 0},
+        {1, 0, 0},
+        {input_tokens > 1 ? std::uint8_t{1} : std::uint8_t{0}, 0, 0},
+        {1, 0, 0}
+    );
+    return change;
+}
+
+std::vector<float> mass_weights(const request_table& table, const step_change& change) {
+    const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
+    require_equal_batches(step_batch, make_reference_batch(table, change));
+    return host_copy<float>(step_batch.request_mass_weights);
+}
+
+float prefill_weight(double a, std::int64_t n, std::int64_t i) {
+    return static_cast<float>(a * std::pow(1.0 - a, static_cast<double>(n - 1 - i)));
 }
 
 std::vector<std::int32_t> sequence_offsets_row(const batch& step_batch, std::int64_t layout) {
@@ -561,6 +654,120 @@ TEST_CASE("the batch after an applied change of a step contains the appended blo
          std::vector<std::int64_t>{step_block_ptr(1, 0, 0), step_block_ptr(1, 0, 1), 7777})
     );
     require_equal_batches(step_batch, make_reference_batch(table, change));
+}
+
+TEST_CASE("every input token of a prefill chunk inside the mass window has its decayed weight") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const request_table table = make_step_table();
+    set_mass_policy(table, 2, 40, 16, 0.25);
+
+    const std::vector<float> weights = mass_weights(table, make_prefill_chunk_of_slot_2());
+
+    for (std::int64_t i = 0; i < 5; i++) {
+        REQUIRE(close_weight(weights[i], prefill_weight(0.25, 5, i)));
+    }
+    REQUIRE((std::vector<float>(weights.begin() + 5, weights.end()) == std::vector<float>(3, 0.0F)));
+}
+
+TEST_CASE("a prefill chunk that contains the window start has weight 0 before it and decays from its last token") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const request_table table = make_step_table();
+    set_mass_policy(table, 2, 35, 3, 0.25);
+
+    const std::vector<float> weights = mass_weights(table, make_prefill_chunk_of_slot_2());
+
+    REQUIRE(weights[0] == 0.0F);
+    REQUIRE(weights[1] == 0.0F);
+    for (std::int64_t i = 2; i < 5; i++) {
+        REQUIRE(close_weight(weights[i], prefill_weight(0.25, 5, i)));
+    }
+}
+
+TEST_CASE("a prefill chunk before the window start has weight 0") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const request_table table = make_step_table();
+    set_mass_policy(table, 2, 40, 5, 0.25);
+
+    const std::vector<float> weights = mass_weights(table, make_prefill_chunk_of_slot_2());
+
+    REQUIRE((weights == std::vector<float>(8, 0.0F)));
+}
+
+TEST_CASE("a request that reads its token of the table has weight 1 inside the mass window and 0 before it") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const request_table table = make_step_table();
+
+    SECTION("without drafts, inside the mass window") {
+        set_mass_policy(table, 1, 24, 8, 0.25);
+        const std::vector<float> weights = mass_weights(table, make_table_token_request_of_slot_1(1));
+        REQUIRE(weights[0] == 1.0F);
+        REQUIRE(weights[1] == 0.0F);
+    }
+    SECTION("without drafts, before the mass window") {
+        set_mass_policy(table, 1, 24, 3, 0.25);
+        const std::vector<float> weights = mass_weights(table, make_table_token_request_of_slot_1(1));
+        REQUIRE((weights == std::vector<float>(8, 0.0F)));
+    }
+    SECTION("with drafts, inside the mass window") {
+        set_mass_policy(table, 1, 24, 8, 0.25);
+        const std::vector<float> weights = mass_weights(table, make_table_token_request_of_slot_1(2));
+        REQUIRE(weights[0] == 1.0F);
+        REQUIRE(weights[1] == 1.0F);
+        REQUIRE(weights[2] == 0.0F);
+    }
+    SECTION("with drafts, across the window start") {
+        set_mass_policy(table, 1, 24, 3, 0.25);
+        const std::vector<float> weights = mass_weights(table, make_table_token_request_of_slot_1(2));
+        REQUIRE(weights[0] == 0.0F);
+        REQUIRE(weights[1] == 1.0F);
+    }
+    SECTION("with drafts, before the mass window") {
+        set_mass_policy(table, 1, 24, 2, 0.25);
+        const std::vector<float> weights = mass_weights(table, make_table_token_request_of_slot_1(2));
+        REQUIRE((weights == std::vector<float>(8, 0.0F)));
+    }
+}
+
+TEST_CASE("a mass window of a whole cycle gives every input token of the cycle its weight") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const request_table table = make_step_table();
+    table.history_positions[2].fill_(32);
+    set_mass_policy(table, 2, 8, 8, 0.5);
+
+    const std::vector<float> weights = mass_weights(table, make_prefill_chunk_of_slot_2());
+
+    for (std::int64_t i = 0; i < 5; i++) {
+        REQUIRE(close_weight(weights[i], prefill_weight(0.5, 5, i)));
+    }
+}
+
+TEST_CASE("the requests of one step have the weights of their own policies") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const request_table table = make_step_table();
+    set_mass_policy(table, 2, 40, 16, 0.25);
+    set_mass_policy(table, 1, 24, 3, 0.125);
+    set_mass_policy(table, 0, 16, 8, 0.5);
+    const step_change change = make_step_change_of_three_requests();
+
+    const std::vector<float> weights = mass_weights(table, change);
+
+    REQUIRE(close_weight(weights[0], prefill_weight(0.25, 5, 0)));
+    REQUIRE(close_weight(weights[4], prefill_weight(0.25, 5, 4)));
+    REQUIRE(weights[5] == 1.0F);
+    REQUIRE(weights[6] == 0.0F);
+    REQUIRE(weights[7] == 1.0F);
 }
 
 }  // namespace pulsarlm::core::testing

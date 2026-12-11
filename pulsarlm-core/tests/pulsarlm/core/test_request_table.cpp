@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace pulsarlm::core::testing {
@@ -25,6 +26,11 @@ engine_shape make_shape() {
 }
 
 const kv_block_descriptor kv_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 2};
+
+template <typename element_type> std::vector<element_type> host_copy(const at::Tensor& tensor) {
+    const at::Tensor host = tensor.cpu().contiguous();
+    return std::vector<element_type>(host.data_ptr<element_type>(), host.data_ptr<element_type>() + host.numel());
+}
 
 std::vector<block_descriptor> make_descriptors() {
     return std::vector<block_descriptor>{
@@ -50,6 +56,28 @@ std::vector<at::Tensor> fields_that_start_as_zero(const request_table& table) {
         table.rope_positions,
         table.draw_counts,
         table.remaining_tokens,
+        table.mass_tokens,
+        table.sink_pages,
+        table.working_pages,
+        table.capacity_pages,
+        table.min_samples,
+        table.attention_mass_decays,
+        table.mass_sums,
+        table.mass_norms,
+        table.density_counts,
+        table.density_means,
+        table.density_m2s,
+        table.score_counts,
+        table.score_means,
+        table.score_m2s,
+    };
+}
+
+std::vector<block_descriptor> make_two_kv_descriptors() {
+    return std::vector<block_descriptor>{
+        kv_descriptor,
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+        kv_block_descriptor{.bytes = 64, .layout_id = 2, .query_heads = 3},
     };
 }
 
@@ -196,8 +224,12 @@ TEST_CASE("every tensor of the table is on the device of the shard") {
     for (const at::Tensor& field : fields_that_start_as_zero(table)) {
         REQUIRE(field.device() == device);
     }
+    REQUIRE(table.cycle_tokens.device() == device);
+    REQUIRE(table.threshold_quantiles.device() == device);
     REQUIRE(table.layout_offsets.device() == device);
     REQUIRE(table.layout_mass_widths.device() == device);
+    REQUIRE(table.layout_mass_offsets.device() == device);
+    REQUIRE(table.layout_head_offsets.device() == device);
     REQUIRE(table.recurrent_layout_offsets.device() == device);
 }
 
@@ -213,6 +245,88 @@ TEST_CASE("the mass widths of a kv layout are its query heads times the draft sl
         widths.push_back({host_widths[d][0].item<std::int64_t>(), host_widths[d][1].item<std::int64_t>()});
     }
     REQUIRE((widths == std::vector<std::vector<std::int64_t>>{{6, 3}, {0, 0}, {0, 0}, {0, 0}}));
+}
+
+TEST_CASE("the eviction fields have the shapes of the kv layouts and their dtypes") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_two_kv_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+
+    REQUIRE((table.cycle_tokens.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.mass_tokens.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.sink_pages.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.working_pages.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.capacity_pages.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.threshold_quantiles.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.min_samples.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.attention_mass_decays.sizes() == at::IntArrayRef{5}));
+    REQUIRE((table.mass_sums.sizes() == at::IntArrayRef{5, 35}));
+    REQUIRE((table.mass_norms.sizes() == at::IntArrayRef{5, 14}));
+    REQUIRE((table.density_counts.sizes() == at::IntArrayRef{5, 2}));
+    REQUIRE((table.density_means.sizes() == at::IntArrayRef{5, 5}));
+    REQUIRE((table.density_m2s.sizes() == at::IntArrayRef{5, 5}));
+    REQUIRE((table.score_counts.sizes() == at::IntArrayRef{5, 2}));
+    REQUIRE((table.score_means.sizes() == at::IntArrayRef{5, 2}));
+    REQUIRE((table.score_m2s.sizes() == at::IntArrayRef{5, 2}));
+    REQUIRE((table.layout_mass_offsets.sizes() == at::IntArrayRef{4, 2}));
+    REQUIRE((table.layout_head_offsets.sizes() == at::IntArrayRef{4}));
+
+    REQUIRE(table.cycle_tokens.scalar_type() == at::kLong);
+    REQUIRE(table.mass_tokens.scalar_type() == at::kLong);
+    REQUIRE(table.sink_pages.scalar_type() == at::kInt);
+    REQUIRE(table.working_pages.scalar_type() == at::kInt);
+    REQUIRE(table.capacity_pages.scalar_type() == at::kInt);
+    REQUIRE(table.threshold_quantiles.scalar_type() == at::kDouble);
+    REQUIRE(table.min_samples.scalar_type() == at::kLong);
+    REQUIRE(table.attention_mass_decays.scalar_type() == at::kDouble);
+    REQUIRE(table.mass_sums.scalar_type() == at::kFloat);
+    REQUIRE(table.mass_norms.scalar_type() == at::kFloat);
+    REQUIRE(table.density_counts.scalar_type() == at::kLong);
+    REQUIRE(table.density_means.scalar_type() == at::kDouble);
+    REQUIRE(table.density_m2s.scalar_type() == at::kDouble);
+    REQUIRE(table.score_counts.scalar_type() == at::kLong);
+    REQUIRE(table.score_means.scalar_type() == at::kDouble);
+    REQUIRE(table.score_m2s.scalar_type() == at::kDouble);
+    REQUIRE(table.layout_mass_offsets.scalar_type() == at::kLong);
+    REQUIRE(table.layout_head_offsets.scalar_type() == at::kLong);
+}
+
+TEST_CASE("a new table has no threshold, cycles of one token and 0 in every other eviction field") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_two_kv_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+
+    REQUIRE(at::all(table.threshold_quantiles == -std::numeric_limits<double>::infinity()).item<bool>());
+    REQUIRE(at::all(table.cycle_tokens == 1).item<bool>());
+    for (const at::Tensor& field : fields_that_start_as_zero(table)) {
+        REQUIRE_FALSE(at::any(field != 0).item<bool>());
+    }
+}
+
+TEST_CASE("the mass offsets of a layout are the mass entries and the norm entries of the kv layouts before it") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_two_kv_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+
+    REQUIRE(
+        (host_copy<std::int64_t>(table.layout_mass_offsets) == std::vector<std::int64_t>{0, 0, 14, 7, 14, 7, 35, 14})
+    );
+}
+
+TEST_CASE("the head offsets of a layout are the query heads of the kv layouts before it") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_two_kv_descriptors();
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, device);
+
+    REQUIRE((host_copy<std::int64_t>(table.layout_head_offsets) == std::vector<std::int64_t>{0, 2, 2, 5}));
 }
 
 TEST_CASE("a table of an engine without a draft model has no draft hidden states") {

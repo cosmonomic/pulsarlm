@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -132,10 +133,14 @@ class step_setup {
     }
 
     step_output run(std::int64_t num_drafts) {
+        return this->run_model(this->model, num_drafts);
+    }
+
+    step_output run_model(pulsarlm::model& stepped_model, std::int64_t num_drafts) {
         return queue_step(
             this->table,
             this->change,
-            this->model,
+            stepped_model,
             this->head,
             this->verifier,
             this->drafter.has_value() ? &*this->drafter : nullptr,
@@ -211,6 +216,44 @@ void draft_once_in_slot_1(
     setup.table.history_positions[1].fill_(history_position);
     setup.set_recurrent_blocks(1, recurrent_block_ptrs);
     setup.run(one_draft);
+}
+
+/*!
+ * @brief Sets the eviction policy of slot to a request that evicts by its score, with cycles of cycle_tokens tokens,
+ * a mass window of mass_tokens tokens and the decay a, and sets the accumulated mass and norm of the first block of
+ * layout 0 of the slot.
+ */
+void set_mass_policy(
+    step_setup& setup,
+    std::int64_t slot,
+    std::int64_t cycle_tokens,
+    std::int64_t mass_tokens,
+    double a,
+    float mass_sum,
+    float mass_norm
+) {
+    setup.table.cycle_tokens[slot].fill_(cycle_tokens);
+    setup.table.mass_tokens[slot].fill_(mass_tokens);
+    setup.table.threshold_quantiles[slot].fill_(0.0);
+    setup.table.attention_mass_decays[slot].fill_(a);
+    setup.table.mass_sums[slot][0].fill_(mass_sum);
+    setup.table.mass_norms[slot][0].fill_(mass_norm);
+}
+
+/*!
+ * @brief A model that gives every block the mass 0.5 and the norm 1.5 in column 0, and NaN in column 1, which no
+ * request of the tests reads.
+ */
+constant_mass_model make_column_0_mass_model() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    return constant_mass_model(
+        at::tensor(std::vector<float>{0.5F, nan}).to(device),
+        at::tensor(std::vector<float>{1.5F, nan}).to(device)
+    );
+}
+
+bool close_to(float actual, double expected) {
+    return std::abs(static_cast<double>(actual) - expected) <= 1e-5 * std::abs(expected);
 }
 
 std::vector<at::Tensor> per_slot_fields(const request_table& table) {
@@ -581,6 +624,58 @@ TEST_CASE("the draft slots of a request outside the step stay in place") {
 
     REQUIRE((setup.recurrent_blocks(0) == std::vector<std::int64_t>{700, 701, 702, 703}));
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{801, 800, 802, 803}));
+}
+
+TEST_CASE("a step on a table without eviction policies leaves the accumulated mass 0") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup;
+    setup_prefill_chunk_of_slot_0(setup, true);
+
+    setup.run(no_drafts);
+
+    REQUIRE_FALSE(at::any(setup.table.mass_sums != 0).item<bool>());
+    REQUIRE_FALSE(at::any(setup.table.mass_norms != 0).item<bool>());
+}
+
+TEST_CASE("a prefill chunk inside its mass window adds the mass of column 0 to the decayed accumulated mass") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup;
+    constant_mass_model mass_model = make_column_0_mass_model();
+    setup_prefill_chunk_of_slot_0(setup, true);
+    set_mass_policy(setup, 0, 16, 8, 0.25, 2.0F, 4.0F);
+
+    setup.run_model(mass_model, no_drafts);
+
+    const std::vector<float> sums = host_copy<float>(setup.table.mass_sums[0]);
+    const std::vector<float> norms = host_copy<float>(setup.table.mass_norms[0]);
+    REQUIRE(close_to(sums[0], 2.0 * std::pow(0.75, 3) + 0.5));
+    REQUIRE(close_to(norms[0], 4.0 * std::pow(0.75, 3) + 1.5));
+    REQUIRE((std::vector<float>(sums.begin() + 1, sums.end()) == std::vector<float>(sums.size() - 1, 0.0F)));
+    REQUIRE((std::vector<float>(norms.begin() + 1, norms.end()) == std::vector<float>(norms.size() - 1, 0.0F)));
+}
+
+TEST_CASE("a request with a rejected draft adds the mass of its kept token to the decayed accumulated mass") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup(model_layouts::kv, disagreeing_draft_step);
+    constant_mass_model mass_model = make_column_0_mass_model();
+    setup_drafting_slot_1(setup);
+    set_mass_policy(setup, 1, 24, 8, 0.25, 2.0F, 4.0F);
+
+    const step_output output = setup.run_model(mass_model, one_draft);
+
+    REQUIRE(entry(output.generated_counts, 0) == 1);
+    const std::vector<float> sums = host_copy<float>(setup.table.mass_sums[1]);
+    const std::vector<float> norms = host_copy<float>(setup.table.mass_norms[1]);
+    REQUIRE(close_to(sums[0], 2.0 * 0.75 + 0.25 * 0.5));
+    REQUIRE(close_to(norms[0], 4.0 * 0.75 + 0.25 * 1.5));
+    REQUIRE((std::vector<float>(sums.begin() + 1, sums.end()) == std::vector<float>(sums.size() - 1, 0.0F)));
+    REQUIRE((std::vector<float>(norms.begin() + 1, norms.end()) == std::vector<float>(norms.size() - 1, 0.0F)));
 }
 
 }  // namespace pulsarlm::core::testing

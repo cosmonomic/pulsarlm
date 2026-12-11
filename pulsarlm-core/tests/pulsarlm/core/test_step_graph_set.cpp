@@ -12,6 +12,7 @@
 
 #include <array>
 #include <barrier>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -83,6 +84,7 @@ class graph_setup {
     c10::cuda::CUDAStream stream;
     c10::cuda::CUDAStreamGuard stream_guard;
     successor_model model;
+    pulsarlm::model& stepped_model;
     successor_head head;
     rejection_sampler verifier = make_single_gpu_verifier();
     std::optional<successor_draft_model> draft_model;
@@ -96,15 +98,14 @@ class graph_setup {
     std::optional<step_graph_set> graphs;
 
     graph_setup(model_layouts layouts, std::optional<std::int64_t> draft_step)
-    : stream(c10::cuda::getStreamFromPool(false, device.index())),
-      stream_guard(this->stream),
-      model(layouts),
-      draft_model(make_draft_model(draft_step)),
-      drafter(make_drafter(this->draft_model, this->head)),
-      descriptors(make_descriptors(this->model, this->draft_model)),
-      eager_table(make_table(this->descriptors, this->draft_model.has_value())),
-      replayed_table(make_table(this->descriptors, this->draft_model.has_value())),
-      stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))) {}
+    : graph_setup(layouts, nullptr, draft_step) {}
+
+    /*!
+     * @brief A setup whose steps run stepped_model, which has the block descriptors of a successor_model of one kv
+     * layout.
+     */
+    graph_setup(pulsarlm::model& stepped_model, std::optional<std::int64_t> draft_step)
+    : graph_setup(model_layouts::kv, &stepped_model, draft_step) {}
 
     std::vector<request_table*> tables() {
         return std::vector<request_table*>{&this->eager_table, &this->replayed_table};
@@ -158,7 +159,7 @@ class graph_setup {
     void build_graphs() {
         this->graphs.emplace(
             this->replayed_table,
-            this->model,
+            this->stepped_model,
             this->head,
             this->verifier,
             this->drafter.has_value() ? &*this->drafter : nullptr,
@@ -180,7 +181,7 @@ class graph_setup {
         return queue_step(
             this->eager_table,
             change,
-            this->model,
+            this->stepped_model,
             this->head,
             this->verifier,
             this->drafter.has_value() ? &*this->drafter : nullptr,
@@ -200,6 +201,19 @@ class graph_setup {
     void synchronize() const {
         REQUIRE(cudaStreamSynchronize(this->stream.stream()) == cudaSuccess);
     }
+
+  private:
+    graph_setup(model_layouts layouts, pulsarlm::model* stepped_model, std::optional<std::int64_t> draft_step)
+    : stream(c10::cuda::getStreamFromPool(false, device.index())),
+      stream_guard(this->stream),
+      model(layouts),
+      stepped_model(stepped_model != nullptr ? *stepped_model : this->model),
+      draft_model(make_draft_model(draft_step)),
+      drafter(make_drafter(this->draft_model, this->head)),
+      descriptors(make_descriptors(this->model, this->draft_model)),
+      eager_table(make_table(this->descriptors, this->draft_model.has_value())),
+      replayed_table(make_table(this->descriptors, this->draft_model.has_value())),
+      stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))) {}
 };
 
 std::vector<at::Tensor> step_written_fields(const request_table& table) {
@@ -213,6 +227,8 @@ std::vector<at::Tensor> step_written_fields(const request_table& table) {
         table.block_ptrs,
         table.block_counts,
         table.block_rope_positions,
+        table.mass_sums,
+        table.mass_norms,
     };
 }
 
@@ -360,6 +376,36 @@ TEST_CASE("a replayed step with a prefill chunk and a request that drafts equals
     }
 
     require_equal_steps(setup, change, with_drafts, without_filters, {1, 2, 0});
+}
+
+TEST_CASE("a replayed step that accumulates mass equals the eager step") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    constant_mass_model mass_model(
+        at::tensor(std::vector<float>{0.5F, 0.25F}).to(device),
+        at::tensor(std::vector<float>{1.5F, 0.75F}).to(device)
+    );
+    graph_setup setup(mass_model, agreeing_draft_step);
+    const step_change change = setup.make_host_change(size_bucket);
+    setup.write_requests(change, {2, 0}, {2, 2}, {false, true}, {false, true}, {true, true});
+    assign(change.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
+    for (request_table* table : setup.tables()) {
+        table->tokens[0].fill_(9);
+        for (const std::int64_t slot : {0, 2}) {
+            table->cycle_tokens[slot].fill_(16);
+            table->mass_tokens[slot].fill_(16);
+            table->threshold_quantiles[slot].fill_(0.0);
+            table->attention_mass_decays[slot].fill_(0.25);
+            table->mass_sums[slot][0].fill_(2.0);
+            table->mass_norms[slot][0].fill_(4.0);
+        }
+    }
+
+    require_equal_steps(setup, change, with_drafts, without_filters, {1, 2, 0});
+    const std::vector<float> sums = host_copy<float>(setup.replayed_table.mass_sums.select(1, 0));
+    REQUIRE(std::abs(sums[0] - (2.0F * 0.5625F + 0.25F * 0.75F * 0.5F + 0.25F * 0.25F)) <= 1e-6F);
+    REQUIRE(std::abs(sums[2] - (2.0F * 0.5625F + 0.5F + 0.25F)) <= 1e-6F);
 }
 
 TEST_CASE("two steps queued without a wait between them equal two eager steps") {

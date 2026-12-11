@@ -77,6 +77,43 @@ class successor_model final : public pulsarlm::model {
 };
 
 /*!
+ * @brief A successor_model of one kv layout whose mass in column j of every block is mass_columns[j] and whose norm
+ * in column j of every block is norm_columns[j].
+ *
+ * The kv layout has one query head and is the first layout, so that column j of the block at index i of its segment
+ * is entry i x draft_slots + j of both sequence_mass and sequence_mass_norm.
+ */
+class constant_mass_model final : public pulsarlm::model {
+  public:
+    /*!
+     * @param mass_columns float32 [draft_slots] on the GPU of the step.
+     * @param norm_columns float32 [draft_slots] on the GPU of the step.
+     */
+    constant_mass_model(const at::Tensor& mass_columns, const at::Tensor& norm_columns)
+    : successor(model_layouts::kv),
+      mass_columns(mass_columns),
+      norm_columns(norm_columns) {}
+
+    std::span<const block_descriptor> block_descriptors() const override {
+        return this->successor.block_descriptors();
+    }
+
+    model_output operator()(const batch& b, c10::cuda::CUDAStream stream) override {
+        c10::cuda::CUDAStreamGuard guard(stream);
+        model_output output = this->successor(b, stream);
+        const std::int64_t blocks = b.sequence_block_ptrs.size(0);
+        output.sequence_mass = this->mass_columns.repeat({blocks});
+        output.sequence_mass_norm = this->norm_columns.repeat({blocks});
+        return output;
+    }
+
+  private:
+    successor_model successor;
+    at::Tensor mass_columns;  // fp32 [draft_slots]
+    at::Tensor norm_columns;  // fp32 [draft_slots]
+};
+
+/*!
  * @brief A head whose largest logit of a row of successor_model is at the token after the input token, modulo
  * vocabulary.
  */
