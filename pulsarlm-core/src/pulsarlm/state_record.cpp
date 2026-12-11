@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace pulsarlm {
@@ -16,15 +19,24 @@ namespace pulsarlm {
 namespace {
 
 constexpr std::array<std::byte, 4> mark{std::byte{'P'}, std::byte{'L'}, std::byte{'S'}, std::byte{'R'}};
-constexpr std::uint32_t format_version = 1;
+constexpr std::uint32_t format_version = 2;
 constexpr std::size_t digest_size = 2 * sizeof(std::uint64_t);
 constexpr std::size_t record_header_size = sizeof(std::uint64_t) + sizeof(std::int64_t) + sizeof(std::uint32_t);
 constexpr std::size_t layout_header_size = 3 * sizeof(std::uint32_t);
+constexpr std::size_t eviction_header_size = 4 * sizeof(std::uint64_t);
 
 template <std::unsigned_integral value_type> void append(std::vector<std::byte>& bytes, value_type value) {
     for (std::size_t i = 0; i < sizeof(value_type); i++) {
         bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(value >> (8 * i))));
     }
+}
+
+void append(std::vector<std::byte>& bytes, float value) {
+    append(bytes, std::bit_cast<std::uint32_t>(value));
+}
+
+void append(std::vector<std::byte>& bytes, double value) {
+    append(bytes, std::bit_cast<std::uint64_t>(value));
 }
 
 std::uint32_t to_count(std::size_t size) {
@@ -53,6 +65,94 @@ std::unexpected<state_decode_error> failure(state_decode_error::cause_type cause
     return std::unexpected(state_decode_error{.cause = cause});
 }
 
+void append(std::vector<std::byte>& bytes, const eviction_state& eviction, std::size_t digest_count) {
+    const std::size_t query_head_count = eviction.density_means.size();
+    assert(eviction.mass_norms.size() == digest_count);
+    assert(eviction.density_m2s.size() == query_head_count);
+    assert(eviction.mass_sums.size() == digest_count * query_head_count);
+    append(bytes, to_count(query_head_count));
+    append(bytes, eviction.density_count);
+    append(bytes, eviction.score_count);
+    append(bytes, eviction.score_mean);
+    append(bytes, eviction.score_m2);
+    for (float mass_norm : eviction.mass_norms) {
+        append(bytes, mass_norm);
+    }
+    for (float mass_sum : eviction.mass_sums) {
+        append(bytes, mass_sum);
+    }
+    for (double density_mean : eviction.density_means) {
+        append(bytes, density_mean);
+    }
+    for (double density_m2 : eviction.density_m2s) {
+        append(bytes, density_m2);
+    }
+}
+
+std::expected<std::vector<float>, state_decode_error>
+read_floats(std::span<const std::byte>& bytes, std::size_t count) {
+    if (!fits(bytes, count, sizeof(std::uint32_t))) {
+        return failure(state_decode_error::cause_type::truncated);
+    }
+    std::vector<float> values;
+    values.reserve(count);
+    for (std::size_t i = 0; i < count; i++) {
+        values.push_back(std::bit_cast<float>(read<std::uint32_t>(bytes)));
+    }
+    return values;
+}
+
+std::expected<std::vector<double>, state_decode_error>
+read_doubles(std::span<const std::byte>& bytes, std::size_t count) {
+    if (!fits(bytes, count, sizeof(std::uint64_t))) {
+        return failure(state_decode_error::cause_type::truncated);
+    }
+    std::vector<double> values;
+    values.reserve(count);
+    for (std::size_t i = 0; i < count; i++) {
+        values.push_back(std::bit_cast<double>(read<std::uint64_t>(bytes)));
+    }
+    return values;
+}
+
+std::expected<eviction_state, state_decode_error>
+read_eviction_state(std::span<const std::byte>& bytes, std::size_t digest_count) {
+    using cause_type = state_decode_error::cause_type;
+    if (bytes.size() < sizeof(std::uint32_t)) {
+        return failure(cause_type::truncated);
+    }
+    const std::size_t query_head_count = read<std::uint32_t>(bytes);
+    if (bytes.size() < eviction_header_size) {
+        return failure(cause_type::truncated);
+    }
+    eviction_state eviction;
+    eviction.density_count = read<std::uint64_t>(bytes);
+    eviction.score_count = read<std::uint64_t>(bytes);
+    eviction.score_mean = std::bit_cast<double>(read<std::uint64_t>(bytes));
+    eviction.score_m2 = std::bit_cast<double>(read<std::uint64_t>(bytes));
+    auto mass_norms = read_floats(bytes, digest_count);
+    if (!mass_norms) {
+        return std::unexpected(mass_norms.error());
+    }
+    eviction.mass_norms = std::move(*mass_norms);
+    auto mass_sums = read_floats(bytes, digest_count * query_head_count);
+    if (!mass_sums) {
+        return std::unexpected(mass_sums.error());
+    }
+    eviction.mass_sums = std::move(*mass_sums);
+    auto density_means = read_doubles(bytes, query_head_count);
+    if (!density_means) {
+        return std::unexpected(density_means.error());
+    }
+    eviction.density_means = std::move(*density_means);
+    auto density_m2s = read_doubles(bytes, query_head_count);
+    if (!density_m2s) {
+        return std::unexpected(density_m2s.error());
+    }
+    eviction.density_m2s = std::move(*density_m2s);
+    return eviction;
+}
+
 }  // namespace
 
 std::vector<std::byte> encode_state_record(const state_record& record) {
@@ -72,6 +172,10 @@ std::vector<std::byte> encode_state_record(const state_record& record) {
         }
         for (std::int32_t rope_position : layout.rope_positions) {
             append(bytes, static_cast<std::uint32_t>(rope_position));
+        }
+        append(bytes, static_cast<std::uint8_t>(layout.eviction.has_value() ? 1 : 0));
+        if (layout.eviction.has_value()) {
+            append(bytes, *layout.eviction, layout.page_digests.size());
         }
     }
     return bytes;
@@ -126,6 +230,20 @@ std::expected<state_record, state_decode_error> decode_state_record(std::span<co
         layout.rope_positions.reserve(rope_position_count);
         for (std::uint32_t p = 0; p < rope_position_count; p++) {
             layout.rope_positions.push_back(static_cast<std::int32_t>(read<std::uint32_t>(rest)));
+        }
+        if (rest.empty()) {
+            return failure(cause_type::truncated);
+        }
+        const std::uint8_t eviction_mark = read<std::uint8_t>(rest);
+        if (eviction_mark > 1) {
+            return failure(cause_type::malformed);
+        }
+        if (eviction_mark == 1) {
+            auto eviction = read_eviction_state(rest, digest_count);
+            if (!eviction) {
+                return std::unexpected(eviction.error());
+            }
+            layout.eviction = std::move(*eviction);
         }
     }
     if (!rest.empty()) {
