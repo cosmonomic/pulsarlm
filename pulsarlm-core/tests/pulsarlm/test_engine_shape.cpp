@@ -14,6 +14,7 @@ TEST_CASE("the largest bucket is the input tokens of every request but one decod
         .max_running_requests = 64,
         .max_context_window = 4096,
         .max_prefill_tokens = 512,
+        .max_evicting_requests = 2,
     };
     const std::vector<std::size_t> buckets = make_input_size_buckets(shape);
     REQUIRE(buckets.back() == 638);
@@ -29,6 +30,7 @@ TEST_CASE("a single request without drafts and with one prefill token has the on
         .max_running_requests = 1,
         .max_context_window = 4096,
         .max_prefill_tokens = 1,
+        .max_evicting_requests = 2,
     };
     const std::vector<std::size_t> buckets = make_input_size_buckets(shape);
     REQUIRE((buckets == std::vector<std::size_t>{1}));
@@ -41,6 +43,7 @@ TEST_CASE("the draft slots give the largest bucket when they exceed the prefill 
         .max_running_requests = 1,
         .max_context_window = 4096,
         .max_prefill_tokens = 2,
+        .max_evicting_requests = 2,
     };
     const std::vector<std::size_t> buckets = make_input_size_buckets(shape);
     REQUIRE((buckets == std::vector<std::size_t>{1, 2, 3, 4, 5}));
@@ -53,6 +56,7 @@ TEST_CASE("a largest bucket of 4 follows 1, 2 and 3 directly") {
         .max_running_requests = 1,
         .max_context_window = 4096,
         .max_prefill_tokens = 4,
+        .max_evicting_requests = 2,
     };
     const std::vector<std::size_t> buckets = make_input_size_buckets(shape);
     REQUIRE((buckets == std::vector<std::size_t>{1, 2, 3, 4}));
@@ -65,6 +69,7 @@ TEST_CASE("a largest bucket between 6 and 8 follows 6") {
         .max_running_requests = 4,
         .max_context_window = 4096,
         .max_prefill_tokens = 4,
+        .max_evicting_requests = 2,
     };
     const std::vector<std::size_t> buckets = make_input_size_buckets(shape);
     REQUIRE((buckets == std::vector<std::size_t>{1, 2, 3, 4, 6, 7}));
@@ -77,6 +82,7 @@ TEST_CASE("the buckets do not depend on the page size or the context window") {
         .max_running_requests = 64,
         .max_context_window = 4096,
         .max_prefill_tokens = 512,
+        .max_evicting_requests = 2,
     };
     const engine_shape other_shape{
         .page_size = 64,
@@ -84,6 +90,7 @@ TEST_CASE("the buckets do not depend on the page size or the context window") {
         .max_running_requests = 64,
         .max_context_window = 131072,
         .max_prefill_tokens = 512,
+        .max_evicting_requests = 2,
     };
     const std::vector<std::size_t> buckets = make_input_size_buckets(shape);
     const std::vector<std::size_t> other_buckets = make_input_size_buckets(other_shape);
@@ -97,6 +104,7 @@ TEST_CASE("the buckets ascend strictly") {
         .max_running_requests = 64,
         .max_context_window = 4096,
         .max_prefill_tokens = 512,
+        .max_evicting_requests = 2,
     };
     const std::vector<std::size_t> buckets = make_input_size_buckets(shape);
     for (std::size_t i = 1; i < buckets.size(); i++) {

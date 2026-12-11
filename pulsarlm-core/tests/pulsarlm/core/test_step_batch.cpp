@@ -26,6 +26,7 @@ engine_shape make_shape() {
         .max_running_requests = 3,
         .max_context_window = 16,
         .max_prefill_tokens = 8,
+        .max_evicting_requests = 2,
     };
 }
 
@@ -61,7 +62,7 @@ template <typename element_type> void assign(const at::Tensor& part, const std::
 
 request_table make_table() {
     const std::vector<block_descriptor> descriptors = make_descriptors();
-    return make_request_table(make_shape(), descriptors, 5, at::kFloat, device);
+    return make_request_table(make_shape(), descriptors, 5, at::kFloat, communicator(), device);
 }
 
 void write_blocks(

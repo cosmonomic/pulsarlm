@@ -56,6 +56,7 @@ engine_shape shard_shape() {
         .max_running_requests = 3,
         .max_context_window = 32,
         .max_prefill_tokens = 8,
+        .max_evicting_requests = 2,
     };
 }
 

@@ -15,9 +15,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,6 +27,9 @@
 namespace pulsarlm::core::testing {
 
 namespace {
+
+// The ranks of one device spin on each other, and a kernel that loads lazily meanwhile can wait for them forever.
+[[maybe_unused]] const bool eager_module_loading = setenv("CUDA_MODULE_LOADING", "EAGER", 1) == 0;
 
 constexpr std::int32_t scratch_slot = 3;
 constexpr std::int64_t used_slots = 3;
@@ -67,8 +72,14 @@ make_descriptors(const successor_model& model, const std::optional<successor_dra
 }
 
 request_table make_table(const std::vector<block_descriptor>& descriptors, bool has_draft_model) {
-    request_table
-        table = make_request_table(step_shape(), descriptors, has_draft_model ? vocabulary : 0, at::kFloat, device);
+    request_table table = make_request_table(
+        step_shape(),
+        descriptors,
+        has_draft_model ? vocabulary : 0,
+        at::kFloat,
+        communicator(),
+        device
+    );
     table.top_k.narrow(0, 0, used_slots).fill_(std::numeric_limits<std::int64_t>::max());
     table.top_p.narrow(0, 0, used_slots).fill_(2.0);
     table.remaining_tokens.narrow(0, 0, used_slots).fill_(100);
@@ -114,6 +125,7 @@ class graph_setup {
     step_change make_host_change(std::size_t bucket) const {
         step_change change = make_step_change(step_shape(), this->descriptors, bucket, host_device);
         change.request_slot_ids.fill_(scratch_slot);
+        change.evicting_slot_ids.fill_(scratch_slot);
         change.appended_block_slots.fill_(scratch_slot);
         change.replaced_block_slots.fill_(scratch_slot);
         return change;
@@ -163,6 +175,7 @@ class graph_setup {
             this->head,
             this->verifier,
             this->drafter.has_value() ? &*this->drafter : nullptr,
+            communicator(),
             this->stop_tokens,
             step_shape(),
             this->descriptors,
@@ -185,6 +198,7 @@ class graph_setup {
             this->head,
             this->verifier,
             this->drafter.has_value() ? &*this->drafter : nullptr,
+            communicator(),
             this->stop_tokens,
             drafts ? static_cast<std::int64_t>(step_shape().draft_slots) - 1 : 0,
             filters,
@@ -229,6 +243,12 @@ std::vector<at::Tensor> step_written_fields(const request_table& table) {
         table.block_rope_positions,
         table.mass_sums,
         table.mass_norms,
+        table.density_counts,
+        table.density_means,
+        table.density_m2s,
+        table.score_counts,
+        table.score_means,
+        table.score_m2s,
     };
 }
 
@@ -408,6 +428,42 @@ TEST_CASE("a replayed step that accumulates mass equals the eager step") {
     REQUIRE(std::abs(sums[2] - (2.0F * 0.5625F + 0.5F + 0.25F)) <= 1e-6F);
 }
 
+TEST_CASE("a replayed step that evicts the pages of a request at its cycle end equals the eager step") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    constant_mass_model mass_model(
+        at::tensor(std::vector<float>{0.5F, 0.25F}).to(device),
+        at::tensor(std::vector<float>{1.5F, 0.75F}).to(device)
+    );
+    graph_setup setup(mass_model, std::nullopt);
+    const step_change change = setup.make_host_change(size_bucket);
+    setup_decoding_slot_1(setup, change);
+    change.evicting_slot_ids[0].fill_(1);
+    for (request_table* table : setup.tables()) {
+        assign(table->block_ptrs[1].narrow(0, 0, 3), std::vector<std::int64_t>{100, 101, 102});
+        assign(table->block_rope_positions[1].narrow(0, 0, 3), std::vector<std::int32_t>{0, 4, 8});
+        assign(table->mass_sums[1].narrow(0, 0, 3), std::vector<float>{2.0F, 1.0F, 0.5F});
+        assign(table->mass_norms[1].narrow(0, 0, 3), std::vector<float>{4.0F, 3.0F, 1.0F});
+        table->block_counts[1][0].fill_(3);
+        table->history_positions[1].fill_(11);
+        table->rope_positions[1].fill_(11);
+        table->cycle_tokens[1].fill_(4);
+        table->mass_tokens[1].fill_(4);
+        table->working_pages[1].fill_(1);
+        table->capacity_pages[1].fill_(2);
+        table->threshold_quantiles[1].fill_(0.0);
+        table->min_samples[1].fill_(2);
+        table->attention_mass_decays[1].fill_(0.25);
+    }
+
+    require_equal_steps(setup, change, without_drafts, without_filters, {1, 0, 0});
+    REQUIRE(setup.replayed_table.block_counts[1][0].item<std::int32_t>() == 1);
+    REQUIRE(setup.replayed_table.block_ptrs[1][0].item<std::int64_t>() == 102);
+    REQUIRE(setup.replayed_table.rope_positions[1].item<std::int64_t>() == 4);
+    REQUIRE(setup.replayed_table.density_counts[1][0].item<std::int64_t>() == 1);
+}
+
 TEST_CASE("two steps queued without a wait between them equal two eager steps") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
@@ -577,6 +633,88 @@ TEST_CASE("two threads that capture their graphs at the same time both replay a 
         REQUIRE(failures[thread] == "");
         REQUIRE((counts[thread] == std::vector<std::int32_t>{2, 0, 0}));
         REQUIRE(tables_are_equal[thread]);
+    }
+}
+
+namespace {
+
+/*!
+ * @return The message of the std::runtime_error that the constructor of step_graph_set throws on each of two ranks
+ * of one GPU with tables of shape, or an empty string for a rank whose constructor does not throw it.
+ */
+std::vector<std::string> construction_errors(const engine_shape& shape) {
+    const std::vector<communicator> communicators = communicator::make_on_one_device(device, 2);
+    std::vector<std::string> errors(2);
+    run_on_ranks(2, [&](std::size_t rank) {
+        successor_model model(model_layouts::kv);
+        successor_head head;
+        rejection_sampler verifier = make_single_gpu_verifier();
+        const std::span<const block_descriptor> descriptors = model.block_descriptors();
+        request_table table = make_request_table(shape, descriptors, 0, at::kFloat, communicators[rank], device);
+        const at::Tensor stop_tokens = at::empty({0}, at::device(device).dtype(at::kLong));
+        try {
+            step_graph_set graphs(
+                table,
+                model,
+                head,
+                verifier,
+                nullptr,
+                communicators[rank],
+                stop_tokens,
+                shape,
+                descriptors,
+                c10::cuda::getCurrentCUDAStream()
+            );
+        } catch (const std::runtime_error& error) {
+            errors[rank] = error.what();
+        }
+    });
+    return errors;
+}
+
+}  // namespace
+
+TEST_CASE("the set of two ranks captures the eviction of one request with a number of pages that is no multiple of 4") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    engine_shape shape = step_shape();
+    shape.max_evicting_requests = 1;
+    shape.max_context_window = 5 * shape.page_size;
+
+    const std::vector<std::string> errors = construction_errors(shape);
+
+    REQUIRE((errors == std::vector<std::string>(2)));
+}
+
+TEST_CASE("the set throws when a CUDA graph cannot capture the all-reduce of the pages of the evicting requests") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    engine_shape shape = step_shape();
+    shape.max_running_requests = 64;
+    shape.max_evicting_requests = 64;
+    shape.max_context_window = 32769 * shape.page_size;
+
+    const std::vector<std::string> errors = construction_errors(shape);
+
+    for (const std::string& error : errors) {
+        REQUIRE(error.find("all-reduce") != std::string::npos);
+    }
+}
+
+TEST_CASE("the set throws when a CUDA graph cannot capture the all-gather of the scores of one kv layout") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    engine_shape shape = step_shape();
+    shape.max_evicting_requests = 1;
+    shape.max_context_window = 300000 * shape.page_size;
+
+    const std::vector<std::string> errors = construction_errors(shape);
+
+    for (const std::string& error : errors) {
+        REQUIRE(error.find("all-gather") != std::string::npos);
     }
 }
 

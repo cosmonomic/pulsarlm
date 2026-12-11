@@ -3,6 +3,7 @@
 #include "pulsarlm/communicator.hpp"
 #include "pulsarlm/core/draft_sampler.hpp"
 #include "pulsarlm/core/rejection_sampler.hpp"
+#include "pulsarlm/core/request_table.hpp"
 #include "pulsarlm/engine_shape.hpp"
 #include "pulsarlm/model.hpp"
 
@@ -12,7 +13,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -186,6 +189,7 @@ inline engine_shape step_shape() {
         .max_running_requests = 3,
         .max_context_window = 16,
         .max_prefill_tokens = 8,
+        .max_evicting_requests = 2,
     };
 }
 
@@ -203,6 +207,152 @@ template <typename element_type> void assign(const at::Tensor& part, const std::
 template <typename element_type> std::vector<element_type> host_copy(const at::Tensor& tensor) {
     const at::Tensor host = tensor.cpu().contiguous();
     return std::vector<element_type>(host.data_ptr<element_type>(), host.data_ptr<element_type>() + host.numel());
+}
+
+/*!
+ * @return A table on target whose tensors contain the values of the tensors of table.
+ */
+inline request_table copy_table(const request_table& table, at::Device target) {
+    const auto copy = [target](const at::Tensor& field) { return field.to(target, false, true); };
+    return request_table{
+        .block_ptrs = copy(table.block_ptrs),
+        .block_rope_positions = copy(table.block_rope_positions),
+        .block_counts = copy(table.block_counts),
+        .temperatures = copy(table.temperatures),
+        .top_k = copy(table.top_k),
+        .top_p = copy(table.top_p),
+        .seeds = copy(table.seeds),
+        .cycle_tokens = copy(table.cycle_tokens),
+        .mass_tokens = copy(table.mass_tokens),
+        .sink_pages = copy(table.sink_pages),
+        .working_pages = copy(table.working_pages),
+        .capacity_pages = copy(table.capacity_pages),
+        .threshold_quantiles = copy(table.threshold_quantiles),
+        .min_samples = copy(table.min_samples),
+        .attention_mass_decays = copy(table.attention_mass_decays),
+        .tokens = copy(table.tokens),
+        .draft_hidden = copy(table.draft_hidden),
+        .history_positions = copy(table.history_positions),
+        .rope_positions = copy(table.rope_positions),
+        .draw_counts = copy(table.draw_counts),
+        .remaining_tokens = copy(table.remaining_tokens),
+        .mass_sums = copy(table.mass_sums),
+        .mass_norms = copy(table.mass_norms),
+        .density_counts = copy(table.density_counts),
+        .density_means = copy(table.density_means),
+        .density_m2s = copy(table.density_m2s),
+        .score_counts = copy(table.score_counts),
+        .score_means = copy(table.score_means),
+        .score_m2s = copy(table.score_m2s),
+        .layout_offsets = copy(table.layout_offsets),
+        .layout_mass_widths = copy(table.layout_mass_widths),
+        .layout_mass_offsets = copy(table.layout_mass_offsets),
+        .layout_head_offsets = copy(table.layout_head_offsets),
+        .recurrent_layout_offsets = copy(table.recurrent_layout_offsets),
+        .layout_kinds = copy(table.layout_kinds),
+        .followed_layouts = copy(table.followed_layouts),
+        .replica_layout_indices = copy(table.replica_layout_indices),
+        .draft_slots = table.draft_slots,
+        .page_size = table.page_size,
+        .context_pages = table.context_pages,
+        .has_replica_layouts = table.has_replica_layouts,
+    };
+}
+
+/*!
+ * @return Every tensor of table, in the order of the fields.
+ */
+inline std::vector<at::Tensor> table_fields(const request_table& table) {
+    return std::vector<at::Tensor>{
+        table.block_ptrs,
+        table.block_rope_positions,
+        table.block_counts,
+        table.temperatures,
+        table.top_k,
+        table.top_p,
+        table.seeds,
+        table.cycle_tokens,
+        table.mass_tokens,
+        table.sink_pages,
+        table.working_pages,
+        table.capacity_pages,
+        table.threshold_quantiles,
+        table.min_samples,
+        table.attention_mass_decays,
+        table.tokens,
+        table.draft_hidden,
+        table.history_positions,
+        table.rope_positions,
+        table.draw_counts,
+        table.remaining_tokens,
+        table.mass_sums,
+        table.mass_norms,
+        table.density_counts,
+        table.density_means,
+        table.density_m2s,
+        table.score_counts,
+        table.score_means,
+        table.score_m2s,
+        table.layout_offsets,
+        table.layout_mass_widths,
+        table.layout_mass_offsets,
+        table.layout_head_offsets,
+        table.recurrent_layout_offsets,
+        table.layout_kinds,
+        table.followed_layouts,
+        table.replica_layout_indices,
+    };
+}
+
+/*!
+ * @return Whether every value of first that is no tensor equals the same value of second, and every tensor of first
+ * has the bytes of the same tensor of second.
+ */
+inline bool bitwise_equal_tables(const request_table& first, const request_table& second) {
+    if (first.draft_slots != second.draft_slots || first.page_size != second.page_size ||
+        first.context_pages != second.context_pages || first.has_replica_layouts != second.has_replica_layouts) {
+        return false;
+    }
+    const std::vector<at::Tensor> first_fields = table_fields(first);
+    const std::vector<at::Tensor> second_fields = table_fields(second);
+    for (std::size_t field = 0; field < first_fields.size(); field++) {
+        const at::Tensor first_bytes = first_fields[field].cpu().contiguous().flatten().view(at::kByte);
+        const at::Tensor second_bytes = second_fields[field].cpu().contiguous().flatten().view(at::kByte);
+        if (!at::equal(first_bytes, second_bytes)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*!
+ * @brief Runs body(rank) for every rank on a thread of its own, with a stream of its own as the current stream of the
+ * thread, and rethrows the exception of the first rank that threw once every thread has completed. body runs no
+ * REQUIRE, because REQUIRE is unsafe outside the thread of the test.
+ */
+template <typename body_type> void run_on_ranks(std::size_t ranks, body_type body) {
+    std::vector<std::exception_ptr> exceptions(ranks);
+    std::vector<std::thread> threads;
+    for (std::size_t rank = 0; rank < ranks; rank++) {
+        threads.emplace_back([&body, &exceptions, rank] {
+            try {
+                c10::cuda::CUDAStream stream = c10::cuda::getStreamFromPool();
+                c10::cuda::CUDAStreamGuard guard(stream);
+                body(rank);
+                stream.synchronize();
+            } catch (...) {
+                exceptions[rank] = std::current_exception();
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    for (const std::exception_ptr& exception : exceptions) {
+        if (exception) {
+            std::rethrow_exception(exception);
+        }
+    }
 }
 
 }  // namespace pulsarlm::core::testing

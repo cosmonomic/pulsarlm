@@ -1,6 +1,7 @@
 #include "pulsarlm/core/step.hpp"
 
 #include "pulsarlm/core/cuda_fixtures.hpp"
+#include "pulsarlm/core/eviction.hpp"
 #include "pulsarlm/core/step_fixtures.hpp"
 
 #include <ATen/ATen.h>
@@ -83,11 +84,13 @@ class step_setup {
           this->descriptors,
           this->draft_model.has_value() ? vocabulary : 0,
           at::kFloat,
+          communicator(),
           device
       )),
       change(make_step_change(step_shape(), this->descriptors, size_bucket, device)),
       stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))) {
         this->change.request_slot_ids.fill_(scratch_slot);
+        this->change.evicting_slot_ids.fill_(scratch_slot);
         this->change.appended_block_slots.fill_(scratch_slot);
         this->change.replaced_block_slots.fill_(scratch_slot);
         this->table.top_k.narrow(0, 0, used_slots).fill_(std::numeric_limits<std::int64_t>::max());
@@ -144,6 +147,7 @@ class step_setup {
             this->head,
             this->verifier,
             this->drafter.has_value() ? &*this->drafter : nullptr,
+            communicator(),
             this->stop_tokens,
             num_drafts,
             false,
@@ -292,6 +296,54 @@ std::vector<at::Tensor> rows_outside_step(const request_table& table) {
         rows.push_back(field.index_select(0, slots).cpu());
     }
     return rows;
+}
+
+/*!
+ * @return Whether the rows of the slots of first and second have the same bytes in every field, and every other
+ * tensor too. The scratch row is left out, because its contents have no meaning.
+ */
+bool equal_slot_rows(const request_table& first, const request_table& second) {
+    const std::vector<at::Tensor> first_fields = table_fields(first);
+    const std::vector<at::Tensor> second_fields = table_fields(second);
+    for (std::size_t field = 0; field < first_fields.size(); field++) {
+        at::Tensor first_field = first_fields[field].cpu();
+        at::Tensor second_field = second_fields[field].cpu();
+        if (first_field.dim() >= 1 && first_field.size(0) == first.block_counts.size(0)) {
+            first_field = first_field.narrow(0, 0, used_slots);
+            second_field = second_field.narrow(0, 0, used_slots);
+        }
+        if (!at::equal(
+                first_field.contiguous().flatten().view(at::kByte),
+                second_field.contiguous().flatten().view(at::kByte)
+            )) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*!
+ * @brief A prefill chunk of 4 tokens of slot 0 after pages 0 and 1, which ends a cycle of 4 tokens of a request with
+ * the capacity of 2 pages and without a threshold. The step appends the block 102 of page 2.
+ */
+void setup_prefill_chunk_at_cycle_end(step_setup& setup) {
+    setup.write_requests({0}, {4}, {false}, {false}, {true});
+    assign(setup.change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 0, 0, 0, 0});
+    assign(setup.table.block_ptrs[0].narrow(0, 0, 2), std::vector<std::int64_t>{100, 101});
+    assign(setup.table.block_rope_positions[0].narrow(0, 0, 2), std::vector<std::int32_t>{0, 4});
+    setup.table.block_counts[0][0].fill_(2);
+    setup.change.appended_block_slots[0].fill_(0);
+    setup.change.appended_block_layouts[0].fill_(0);
+    setup.change.appended_block_offsets[0].fill_(0);
+    setup.change.appended_block_ptrs[0].fill_(102);
+    setup.change.appended_block_rope_positions[0].fill_(8);
+    setup.table.history_positions[0].fill_(8);
+    setup.table.rope_positions[0].fill_(8);
+    setup.table.cycle_tokens[0].fill_(4);
+    setup.table.mass_tokens[0].fill_(4);
+    setup.table.working_pages[0].fill_(1);
+    setup.table.capacity_pages[0].fill_(2);
+    setup.table.min_samples[0].fill_(2);
 }
 
 }  // namespace
@@ -676,6 +728,53 @@ TEST_CASE("a request with a rejected draft adds the mass of its kept token to th
     REQUIRE(close_to(norms[0], 4.0 * 0.75 + 0.25 * 1.5));
     REQUIRE((std::vector<float>(sums.begin() + 1, sums.end()) == std::vector<float>(sums.size() - 1, 0.0F)));
     REQUIRE((std::vector<float>(norms.begin() + 1, norms.end()) == std::vector<float>(norms.size() - 1, 0.0F)));
+}
+
+}  // namespace pulsarlm::core::testing
+
+namespace pulsarlm::core::testing {
+
+TEST_CASE("a step evicts the pages of a request whose cycle ends with the step, after the step writes its row") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup;
+    setup_prefill_chunk_at_cycle_end(setup);
+    setup.change.evicting_slot_ids[0].fill_(0);
+    step_setup eager_setup;
+    setup_prefill_chunk_at_cycle_end(eager_setup);
+
+    setup.run(no_drafts);
+    eager_setup.run(no_drafts);
+    eager_setup.change.evicting_slot_ids[0].fill_(0);
+    evict_pages(eager_setup.table, eager_setup.change, communicator(), c10::cuda::getCurrentCUDAStream());
+
+    REQUIRE(entry(setup.table.history_positions, 0) == 12);
+    REQUIRE(entry(setup.table.rope_positions, 0) == 4);
+    REQUIRE(setup.table.block_counts[0][0].item<std::int32_t>() == 1);
+    REQUIRE(setup.table.block_ptrs[0][0].item<std::int64_t>() == 102);
+    REQUIRE(setup.table.block_rope_positions[0][0].item<std::int32_t>() == 0);
+    REQUIRE(equal_slot_rows(setup.table, eager_setup.table));
+}
+
+TEST_CASE("a step of an engine without evicting requests runs like a step with them") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    engine_shape shape = step_shape();
+    shape.max_evicting_requests = 0;
+    step_setup setup;
+    setup.change = make_step_change(shape, setup.descriptors, size_bucket, device);
+    setup.change.request_slot_ids.fill_(scratch_slot);
+    setup.change.appended_block_slots.fill_(scratch_slot);
+    setup.change.replaced_block_slots.fill_(scratch_slot);
+    setup_decoding_slot_1(setup);
+
+    const step_output output = setup.run(no_drafts);
+
+    REQUIRE(setup.change.evicting_slot_ids.numel() == 0);
+    REQUIRE(first_generated_token(output, 0) == 10);
+    REQUIRE(entry(setup.table.history_positions, 1) == 21);
 }
 
 }  // namespace pulsarlm::core::testing

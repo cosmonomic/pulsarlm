@@ -38,6 +38,7 @@ engine_shape make_shape(std::size_t max_context_window) {
         .max_running_requests = static_cast<std::size_t>(used_slots),
         .max_context_window = max_context_window,
         .max_prefill_tokens = 8,
+        .max_evicting_requests = 2,
     };
 }
 
@@ -148,7 +149,7 @@ class mass_setup {
     )
     : requests(step_requests),
       layout_query_heads(make_layout_query_heads(descriptors)),
-      table(make_request_table(shape, descriptors, 0, at::kFloat, device)),
+      table(make_request_table(shape, descriptors, 0, at::kFloat, communicator(), device)),
       change(make_step_change(shape, descriptors, size_bucket, device)) {
         std::mt19937 generator(seed);
         for (std::int32_t slot = 0; slot < used_slots; slot++) {

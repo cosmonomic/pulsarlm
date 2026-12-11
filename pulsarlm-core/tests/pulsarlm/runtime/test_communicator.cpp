@@ -110,3 +110,20 @@ TEST_CASE("NCCL ranks on distinct devices reduce and gather in rank order", "[ru
     std::vector<communicator> ranks = communicator::make(devices);
     check_results(run_collectives(ranks, devices), devices.size());
 }
+
+TEST_CASE("a communicator captures an all-gather that p2p_group gathers", "[runtime][cuda]") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    REQUIRE(communicator().captures_all_gather(24));
+    REQUIRE(communicator().captures_all_gather(std::size_t{1} << 30));
+    const std::size_t size = GENERATE(std::size_t{2}, std::size_t{3});
+    const std::vector<communicator> ranks = communicator::make_on_one_device(at::Device(at::kCUDA, 0), size);
+    const std::size_t p2p_max_bytes = std::size_t{8} << 20;
+    for (const communicator& rank : ranks) {
+        REQUIRE(rank.captures_all_gather(16));
+        REQUIRE(rank.captures_all_gather(p2p_max_bytes / size / 16 * 16));
+        REQUIRE_FALSE(rank.captures_all_gather(p2p_max_bytes / size / 16 * 16 + 16));
+        REQUIRE_FALSE(rank.captures_all_gather(24));
+    }
+}

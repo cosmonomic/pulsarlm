@@ -22,6 +22,7 @@ engine_shape make_shape() {
         .max_running_requests = 4,
         .max_context_window = 100,
         .max_prefill_tokens = 8,
+        .max_evicting_requests = 2,
     };
 }
 
@@ -44,6 +45,7 @@ std::vector<at::Tensor> parts_in_buffer_order(const step_change& change) {
         change.request_slot_ids,
         change.input_token_counts,
         change.written_block_counts,
+        change.evicting_slot_ids,
         change.appended_block_slots,
         change.appended_block_layouts,
         change.appended_block_offsets,
@@ -73,6 +75,7 @@ TEST_CASE("the parts of the change of a step have the sizes of their size bucket
     REQUIRE((change.request_slot_ids.sizes() == at::IntArrayRef{4}));
     REQUIRE((change.input_token_counts.sizes() == at::IntArrayRef{4}));
     REQUIRE((change.written_block_counts.sizes() == at::IntArrayRef{4}));
+    REQUIRE((change.evicting_slot_ids.sizes() == at::IntArrayRef{2}));
     REQUIRE((change.reads_table_tokens.sizes() == at::IntArrayRef{4}));
     REQUIRE((change.drafts.sizes() == at::IntArrayRef{4}));
     REQUIRE((change.generates.sizes() == at::IntArrayRef{4}));
@@ -100,6 +103,7 @@ TEST_CASE("the parts of the change of a step have their dtypes") {
     REQUIRE(change.request_slot_ids.scalar_type() == at::kInt);
     REQUIRE(change.input_token_counts.scalar_type() == at::kInt);
     REQUIRE(change.written_block_counts.scalar_type() == at::kInt);
+    REQUIRE(change.evicting_slot_ids.scalar_type() == at::kInt);
     REQUIRE(change.appended_block_slots.scalar_type() == at::kInt);
     REQUIRE(change.appended_block_layouts.scalar_type() == at::kInt);
     REQUIRE(change.appended_block_offsets.scalar_type() == at::kInt);
@@ -123,9 +127,10 @@ TEST_CASE("the buffer contains the parts one after another") {
         offsets.push_back(byte_offset(part, change.buffer));
     }
     REQUIRE(
-        (offsets == std::vector<std::int64_t>{0, 192, 336, 400, 416, 432, 448, 520, 592, 664, 736, 768, 800, 804, 808})
+        (offsets ==
+         std::vector<std::int64_t>{0, 192, 336, 400, 416, 432, 448, 456, 528, 600, 672, 744, 776, 808, 812, 816})
     );
-    REQUIRE(change.buffer.numel() == 816);
+    REQUIRE(change.buffer.numel() == 832);
 }
 
 TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has padding at its end") {
@@ -135,8 +140,8 @@ TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has
     const std::vector<block_descriptor> descriptors = make_descriptors();
     const step_change change = make_step_change(make_shape(), descriptors, 1, device);
 
-    REQUIRE(byte_offset(change.generates, change.buffer) + change.generates.numel() == 556);
-    REQUIRE(change.buffer.numel() == 560);
+    REQUIRE(byte_offset(change.generates, change.buffer) + change.generates.numel() == 564);
+    REQUIRE(change.buffer.numel() == 576);
     REQUIRE(change.buffer.numel() % 16 == 0);
 }
 
@@ -189,12 +194,14 @@ TEST_CASE("a copy of the host buffer to the GPU buffer copies every part") {
     host.prefill_tokens.fill_(5);
     host.appended_block_ptrs.fill_(9);
     host.request_slot_ids.fill_(3);
+    host.evicting_slot_ids.fill_(4);
     host.drafts.fill_(true);
     gpu.buffer.copy_(host.buffer);
 
     REQUIRE(at::all(gpu.prefill_tokens == 5).item<bool>());
     REQUIRE(at::all(gpu.appended_block_ptrs == 9).item<bool>());
     REQUIRE(at::all(gpu.request_slot_ids == 3).item<bool>());
+    REQUIRE(at::all(gpu.evicting_slot_ids == 4).item<bool>());
     REQUIRE(at::all(gpu.drafts).item<bool>());
     REQUIRE_FALSE(at::any(gpu.generates).item<bool>());
     REQUIRE(at::all(gpu.input_token_counts == 0).item<bool>());
