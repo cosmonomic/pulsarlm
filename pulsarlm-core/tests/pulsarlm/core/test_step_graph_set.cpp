@@ -10,11 +10,15 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cuda_runtime_api.h>
 
+#include <array>
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace pulsarlm::core::testing {
@@ -479,6 +483,54 @@ TEST_CASE("the capture of the graphs leaves the table unchanged") {
     const std::vector<at::Tensor> rows_after = slot_rows(setup.replayed_table);
     for (std::size_t field = 0; field < rows_before.size(); field++) {
         REQUIRE(at::equal(rows_after[field], rows_before[field]));
+    }
+}
+
+TEST_CASE("two threads that capture their graphs at the same time both replay a step that equals the eager step") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    constexpr std::size_t captures = 5;
+    std::array<std::string, 2> failures;
+    std::array<std::vector<std::int32_t>, 2> counts;
+    std::array<bool, 2> tables_are_equal{false, false};
+    std::barrier start(2);
+    const auto capture_and_replay = [&](std::size_t thread) {
+        try {
+            graph_setup setup(model_layouts::kv, agreeing_draft_step);
+            const step_changes changes = setup.make_host_changes(size_bucket);
+            setup_drafting_slot_1(setup, changes);
+            start.arrive_and_wait();
+            for (std::size_t capture = 0; capture < captures; capture++) {
+                setup.build_graphs();
+            }
+            const step_output eager_output = setup.run_eager(changes, with_drafts, without_filters);
+            const step_output replayed_output = setup.run_replayed(changes, with_drafts, without_filters);
+            if (cudaStreamSynchronize(setup.stream.stream()) != cudaSuccess) {
+                failures[thread] = "the stream reported an error";
+                return;
+            }
+            counts[thread] = host_copy<std::int32_t>(replayed_output.generated_counts);
+            const std::vector<at::Tensor> eager_rows = slot_rows(setup.eager_table);
+            const std::vector<at::Tensor> replayed_rows = slot_rows(setup.replayed_table);
+            bool equal = host_copy<std::int32_t>(eager_output.generated_counts) == counts[thread];
+            for (std::size_t field = 0; field < eager_rows.size(); field++) {
+                equal = equal && at::equal(eager_rows[field], replayed_rows[field]);
+            }
+            tables_are_equal[thread] = equal;
+        } catch (const std::exception& error) {
+            failures[thread] = error.what();
+        }
+    };
+    std::thread first(capture_and_replay, 0);
+    std::thread second(capture_and_replay, 1);
+    first.join();
+    second.join();
+
+    for (std::size_t thread = 0; thread < 2; thread++) {
+        REQUIRE(failures[thread] == "");
+        REQUIRE((counts[thread] == std::vector<std::int32_t>{2, 0, 0}));
+        REQUIRE(tables_are_equal[thread]);
     }
 }
 
