@@ -78,7 +78,7 @@ step_graph_set::step_graph_set(
                                                                    .try_emplace({*bucket, num_drafts > 0, filters})
                                                                    .first->second;
                 try {
-                    captured.first.capture_begin(pool);
+                    captured.first.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
                     captured.second = queue_step(
                         table,
                         changes,
