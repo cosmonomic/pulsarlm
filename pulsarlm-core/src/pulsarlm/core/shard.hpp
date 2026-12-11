@@ -59,7 +59,7 @@ struct add_request_params {
     std::uint64_t max_generated_tokens;
     eviction_policy eviction;
     /*!
-     * @brief The digest of the last page of the stored state, or the root digest of the engine for a request without
+     * @brief The digest of the last page of the stored state, or the root digest of the request for a request without
      * a stored state.
      */
     digest last_page_digest;
