@@ -56,19 +56,19 @@ class step_graph_set {
     ~step_graph_set();
 
     /*!
-     * @brief Queues one step on the stream of the set: the copy of changes to the GPU, the graph of the size bucket
-     * of changes, and the copy of the output of the step to output. The call returns before the work runs.
+     * @brief Queues one step on the stream of the set: the copy of change to the GPU, the graph of the size bucket
+     * of change, and the copy of the output of the step to output. The call returns before the work runs.
      *
-     * @param changes The changes of the step in pinned host memory, of one of the size buckets of the shape.
+     * @param change The change of the step in pinned host memory, of one of the size buckets of the shape.
      * @param drafts Whether the step samples shape.draft_slots - 1 drafts for each request that drafts.
      * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
      * @param output Tensors of make_host_step_output, which contain the output of the step once the queued work
      * completes.
      * @pre The preconditions of queue_step.
      * @pre drafts is false when the set has no draft sampler.
-     * @pre changes and output stay unchanged until the queued work completes.
+     * @pre change and output stay unchanged until the queued work completes.
      */
-    void queue(const step_changes& changes, bool drafts, bool filters, step_output& output);
+    void queue(const step_change& change, bool drafts, bool filters, step_output& output);
 
   private:
     struct implementation_type;

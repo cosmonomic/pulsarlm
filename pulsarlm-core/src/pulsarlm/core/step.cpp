@@ -25,7 +25,7 @@ at::Tensor make_zero_buffer(std::int64_t bytes, at::Device device) {
 
 }  // namespace
 
-void apply_step_changes(request_table& table, const step_changes& changes, c10::cuda::CUDAStream stream) {
+void apply_step_change(request_table& table, const step_change& change, c10::cuda::CUDAStream stream) {
     c10::cuda::CUDAStreamGuard guard(stream);
     const std::int64_t scratch_row = table.block_counts.size(0) - 1;
     const std::int64_t layouts = table.block_counts.size(1);
@@ -34,24 +34,24 @@ void apply_step_changes(request_table& table, const step_changes& changes, c10::
     at::Tensor block_rope_positions = table.block_rope_positions.view({-1});
     at::Tensor block_counts = table.block_counts.view({-1});
 
-    const at::Tensor appended_slots = changes.appended_block_slots.to(at::kLong);
-    const at::Tensor appended_layouts = changes.appended_block_layouts.to(at::kLong);
+    const at::Tensor appended_slots = change.appended_block_slots.to(at::kLong);
+    const at::Tensor appended_layouts = change.appended_block_layouts.to(at::kLong);
     const at::Tensor count_indices = appended_slots * layouts + appended_layouts;
     const at::Tensor appended_columns = table.layout_offsets.index_select(0, appended_layouts) +
-        block_counts.index_select(0, count_indices) + changes.appended_block_offsets;
+        block_counts.index_select(0, count_indices) + change.appended_block_offsets;
     const at::Tensor appended_cells = appended_slots * slot_blocks + appended_columns;
-    block_ptrs.scatter_(0, appended_cells, changes.appended_block_ptrs);
-    block_rope_positions.scatter_(0, appended_cells, changes.appended_block_rope_positions);
-    block_counts.scatter_add_(0, count_indices, at::ones_like(changes.appended_block_slots));
+    block_ptrs.scatter_(0, appended_cells, change.appended_block_ptrs);
+    block_rope_positions.scatter_(0, appended_cells, change.appended_block_rope_positions);
+    block_counts.scatter_add_(0, count_indices, at::ones_like(change.appended_block_slots));
 
-    const at::Tensor replaced_cells = changes.replaced_block_slots.to(at::kLong) * slot_blocks +
-        changes.replaced_block_indices;
-    block_ptrs.scatter_(0, replaced_cells, changes.replaced_block_ptrs);
+    const at::Tensor replaced_cells = change.replaced_block_slots.to(at::kLong) * slot_blocks +
+        change.replaced_block_indices;
+    block_ptrs.scatter_(0, replaced_cells, change.replaced_block_ptrs);
 
     table.block_counts[scratch_row].zero_();
 }
 
-step_changes make_step_changes(
+step_change make_step_change(
     const engine_shape& shape,
     std::span<const block_descriptor> descriptors,
     std::size_t size_bucket,
@@ -108,7 +108,7 @@ step_changes make_step_changes(
     at::Tensor generates = take_part(requests, at::kBool);
     assert(end == used_bytes);
 
-    return step_changes{
+    return step_change{
         .buffer = std::move(buffer),
         .request_slot_ids = std::move(request_slot_ids),
         .input_token_counts = std::move(input_token_counts),
@@ -138,26 +138,26 @@ at::Tensor prepend_zero_row(const at::Tensor& running_sum) {
 
 }  // namespace
 
-batch make_batch(const request_table& table, const step_changes& changes, c10::cuda::CUDAStream stream) {
+batch make_batch(const request_table& table, const step_change& change, c10::cuda::CUDAStream stream) {
     c10::cuda::CUDAStreamGuard guard(stream);
     const std::int64_t requests = table.block_counts.size(0) - 1;
     const std::int64_t layouts = table.block_counts.size(1);
     const std::int64_t slot_blocks = table.block_ptrs.size(1);
-    const std::int64_t tokens = changes.prefill_tokens.size(0);
-    const at::Tensor& slots = changes.request_slot_ids;
+    const std::int64_t tokens = change.prefill_tokens.size(0);
+    const at::Tensor& slots = change.request_slot_ids;
 
-    at::Tensor request_offsets = prepend_zero_row(at::cumsum(changes.input_token_counts, 0, at::kInt));
+    at::Tensor request_offsets = prepend_zero_row(at::cumsum(change.input_token_counts, 0, at::kInt));
 
     const at::Tensor positions = at::arange(tokens, request_offsets.options());
     const at::Tensor token_requests = at::searchsorted(request_offsets.narrow(0, 1, requests), positions, false, true)
                                           .clamp_max(requests - 1);
     const at::Tensor token_indices = positions - request_offsets.index_select(0, token_requests);
     const at::Tensor table_tokens = table.tokens.index_select(0, slots).index_select(0, token_requests);
-    const at::Tensor reads_table_tokens = changes.reads_table_tokens.index_select(0, token_requests);
+    const at::Tensor reads_table_tokens = change.reads_table_tokens.index_select(0, token_requests);
     at::Tensor request_token_ids = at::where(
         reads_table_tokens,
         at::where(token_indices.eq(0), table_tokens, at::zeros_like(table_tokens)),
-        changes.prefill_tokens
+        change.prefill_tokens
     );
 
     const at::Tensor counts = table.block_counts.index_select(0, slots).t();
@@ -186,7 +186,7 @@ batch make_batch(const request_table& table, const step_changes& changes, c10::c
     );
 
     at::Tensor request_block_offsets = sequence_offsets.narrow(1, 1, requests) -
-        changes.written_block_counts.unsqueeze(0);
+        change.written_block_counts.unsqueeze(0);
 
     const at::Tensor layout_blocks = (sequence_offsets.select(1, requests) - sequence_offsets.select(1, 0))
                                          .to(at::kLong);
@@ -346,7 +346,7 @@ void write_requests_to_table(
 
 step_output queue_step(
     request_table& table,
-    const step_changes& changes,
+    const step_change& change,
     pulsarlm::model& model,
     pulsarlm::lm_head& head,
     rejection_sampler& verifier,
@@ -358,15 +358,15 @@ step_output queue_step(
 ) {
     c10::cuda::CUDAStreamGuard guard(stream);
     const auto draft_slots = static_cast<std::int64_t>(table.draft_slots);
-    const std::int64_t tokens = changes.prefill_tokens.size(0);
-    const std::int64_t requests = changes.request_slot_ids.size(0);
-    const at::Tensor& slots = changes.request_slot_ids;
-    const at::Tensor& input_token_counts = changes.input_token_counts;
+    const std::int64_t tokens = change.prefill_tokens.size(0);
+    const std::int64_t requests = change.request_slot_ids.size(0);
+    const at::Tensor& slots = change.request_slot_ids;
+    const at::Tensor& input_token_counts = change.input_token_counts;
     assert(num_drafts >= 0 && num_drafts <= draft_slots - 1);
     assert(num_drafts == 0 || drafter != nullptr);
 
-    apply_step_changes(table, changes, stream);
-    batch b = make_batch(table, changes, stream);
+    apply_step_change(table, change, stream);
+    batch b = make_batch(table, change, stream);
 
     const sampling_inputs sampling = gather_sampling_inputs(table, slots, filters);
     const at::Tensor first_tokens = table.tokens.index_select(0, slots);
@@ -374,10 +374,10 @@ step_output queue_step(
     const at::Tensor max_accepted = table.remaining_tokens.index_select(0, slots).clamp_max(draft_slots).to(at::kInt);
 
     const draft_output drafted = num_drafts > 0
-        ? drafter->draft(b, first_tokens, hidden_before, changes.drafts, sampling, num_drafts, stream)
+        ? drafter->draft(b, first_tokens, hidden_before, change.drafts, sampling, num_drafts, stream)
         : make_empty_drafts(requests, head, stream.device());
     if (num_drafts > 0) {
-        b.request_token_ids = insert_draft_tokens(b, drafted.draft_tokens, changes.drafts);
+        b.request_token_ids = insert_draft_tokens(b, drafted.draft_tokens, change.drafts);
     }
 
     const model_output output = model(b, stream);
@@ -392,7 +392,7 @@ step_output queue_step(
             .logit_offsets = logit_offsets,
             .draft_tokens = drafted.draft_tokens,
             .draft_logits = drafted.draft_logits,
-            .draft_counts = at::where(changes.drafts, num_drafts, 0).to(at::kInt),
+            .draft_counts = at::where(change.drafts, num_drafts, 0).to(at::kInt),
             .stop_tokens = stop_tokens,
             .max_accepted = max_accepted,
         },
@@ -401,9 +401,9 @@ step_output queue_step(
     );
 
     const at::Tensor zero_counts = at::zeros_like(input_token_counts);
-    const at::Tensor accepted_counts = at::where(changes.drafts, verification.accepted_count, zero_counts);
-    const at::Tensor kept_counts = at::where(changes.reads_table_tokens, accepted_counts + 1, input_token_counts);
-    const at::Tensor generated_counts = at::where(changes.generates, accepted_counts + 1, zero_counts);
+    const at::Tensor accepted_counts = at::where(change.drafts, verification.accepted_count, zero_counts);
+    const at::Tensor kept_counts = at::where(change.reads_table_tokens, accepted_counts + 1, input_token_counts);
+    const at::Tensor generated_counts = at::where(change.generates, accepted_counts + 1, zero_counts);
 
     at::Tensor generated_tokens = at::cat(
         {drafted.draft_tokens, at::zeros({requests, draft_slots - num_drafts}, drafted.draft_tokens.options())},
@@ -423,7 +423,7 @@ step_output queue_step(
     write_requests_to_table(
         table,
         slots,
-        at::where(changes.generates, verification.next_tokens, first_tokens),
+        at::where(change.generates, verification.next_tokens, first_tokens),
         kept_counts,
         generated_counts
     );

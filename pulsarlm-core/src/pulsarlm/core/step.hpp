@@ -20,10 +20,10 @@ namespace pulsarlm::core {
  * @brief What the host side of a shard adds to the request table for one step, and what the graph of the step needs
  * from the plan.
  *
- * Every other tensor is a part of buffer. The shard has one step_changes in pinned host memory, which it fills, and
+ * Every other tensor is a part of buffer. The shard has one step_change in pinned host memory, which it fills, and
  * one on the GPU, which the graph reads, and copies the buffer of the first to the buffer of the second.
  */
-struct step_changes {
+struct step_change {
     at::Tensor buffer;  // uint8 [bytes]
 
     /*!
@@ -87,20 +87,20 @@ struct step_changes {
 };
 
 /*!
- * @brief Queues the changes of a step on the request table: the appended blocks of page layouts with their counts,
+ * @brief Queues the change of a step on the request table: the appended blocks of page layouts with their counts,
  * and the replaced blocks of recurrent state layouts.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it. After the call, the scratch row of table has
  * no blocks.
  *
- * @param changes The changes on the GPU of table.
- * @pre Every entry of changes names a slot of table or the scratch slot, and every appended block fits in the
+ * @param change The change of the step on the GPU of table.
+ * @pre Every entry of change names a slot of table or the scratch slot, and every appended block fits in the
  * capacity of its layout.
  */
-void apply_step_changes(request_table& table, const step_changes& changes, c10::cuda::CUDAStream stream);
+void apply_step_change(request_table& table, const step_change& change, c10::cuda::CUDAStream stream);
 
 /*!
- * @brief Makes the changes of a step of one size bucket with every entry 0.
+ * @brief Makes the change of a step of one size bucket with every entry 0.
  *
  * The appended blocks have room for ceil(size_bucket / shape.page_size) + shape.max_running_requests blocks for each
  * layout that is no recurrent state layout. The replaced blocks have room for 2 x shape.max_running_requests blocks
@@ -111,7 +111,7 @@ void apply_step_changes(request_table& table, const step_changes& changes, c10::
  * @param device A GPU, or the CPU device, in which case pinned host memory contains the buffer.
  * @pre shape.page_size and shape.max_running_requests are at least 1.
  */
-step_changes make_step_changes(
+step_change make_step_change(
     const engine_shape& shape,
     std::span<const block_descriptor> descriptors,
     std::size_t size_bucket,
@@ -119,10 +119,10 @@ step_changes make_step_changes(
 );
 
 /*!
- * @brief Queues the batch of a step from the request table and the changes of the step.
+ * @brief Queues the batch of a step from the request table and the change of the step.
  *
  * The tensors of the batch are in the order of the requests of the step. request_token_ids has the size of the size
- * bucket of changes. sequence_block_ptrs and sequence_rope_positions have as many entries as the rows of the slots
+ * bucket of change. sequence_block_ptrs and sequence_rope_positions have as many entries as the rows of the slots
  * of table have blocks together.
  *
  * The mass weight of an input token is 0 when the request evicts no page by its score, and when the history position
@@ -133,10 +133,10 @@ step_changes make_step_changes(
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
- * @param changes The changes on the GPU of table.
- * @pre apply_step_changes has queued changes on stream.
+ * @param change The change of the step on the GPU of table.
+ * @pre apply_step_change has queued change on stream.
  */
-batch make_batch(const request_table& table, const step_changes& changes, c10::cuda::CUDAStream stream);
+batch make_batch(const request_table& table, const step_change& change, c10::cuda::CUDAStream stream);
 
 /*!
  * @brief What the graph of a step reports to the host, in the order of the requests of the step.
@@ -159,7 +159,7 @@ struct step_output {
 step_output make_host_step_output(const engine_shape& shape);
 
 /*!
- * @brief Queues one step on stream: the changes of the step on the table, the draft passes, the batch, the model,
+ * @brief Queues one step on stream: the change of the step on the table, the draft passes, the batch, the model,
  * the head, the verification of the draft tokens, the mass of the kept tokens in the accumulated mass, the keys and
  * values of the draft model for the kept tokens, and the new state of the requests of the step in the table.
  *
@@ -177,7 +177,7 @@ step_output make_host_step_output(const engine_shape& shape);
  * block of the state after the last kept input token is the block of the last draft slot. The call changes no other
  * block of a recurrent state layout.
  *
- * @param changes The changes of the step on the GPU of table.
+ * @param change The change of the step on the GPU of table.
  * @param drafter The draft sampler, or null when the engine has no draft model.
  * @param stop_tokens int64 [stop tokens] on the GPU of table, the tokens after which a request accepts no more
  * tokens.
@@ -190,7 +190,7 @@ step_output make_host_step_output(const engine_shape& shape);
  */
 step_output queue_step(
     request_table& table,
-    const step_changes& changes,
+    const step_change& change,
     pulsarlm::model& model,
     pulsarlm::lm_head& head,
     rejection_sampler& verifier,

@@ -24,7 +24,7 @@ struct step_graph_set::implementation_type {
 
     c10::cuda::CUDAStream stream;
     at::Tensor stop_tokens;
-    std::map<std::size_t, step_changes> device_changes;
+    std::map<std::size_t, step_change> device_changes;
     std::map<graph_key, captured_step> graphs;
 };
 
@@ -66,12 +66,12 @@ step_graph_set::step_graph_set(
 
     const std::vector<std::size_t> buckets = make_input_size_buckets(shape);
     for (auto bucket = buckets.rbegin(); bucket != buckets.rend(); bucket++) {
-        const step_changes& changes = this->implementation->device_changes
-                                          .emplace(
-                                              *bucket,
-                                              make_step_changes(shape, descriptors, *bucket, table.tokens.device())
-                                          )
-                                          .first->second;
+        const step_change& change = this->implementation->device_changes
+                                        .emplace(
+                                            *bucket,
+                                            make_step_change(shape, descriptors, *bucket, table.tokens.device())
+                                        )
+                                        .first->second;
         for (const std::int64_t num_drafts : draft_counts) {
             for (const bool filters : {false, true}) {
                 implementation_type::captured_step& captured = this->implementation->graphs
@@ -81,7 +81,7 @@ step_graph_set::step_graph_set(
                     captured.first.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
                     captured.second = queue_step(
                         table,
-                        changes,
+                        change,
                         model,
                         head,
                         verifier,
@@ -111,15 +111,15 @@ step_graph_set::step_graph_set(
 
 step_graph_set::~step_graph_set() = default;
 
-void step_graph_set::queue(const step_changes& changes, bool drafts, bool filters, step_output& output) {
+void step_graph_set::queue(const step_change& change, bool drafts, bool filters, step_output& output) {
     c10::cuda::CUDAStreamGuard guard(this->implementation->stream);
-    const auto bucket = static_cast<std::size_t>(changes.prefill_tokens.size(0));
-    const auto device_changes = this->implementation->device_changes.find(bucket);
+    const auto bucket = static_cast<std::size_t>(change.prefill_tokens.size(0));
+    const auto device_change = this->implementation->device_changes.find(bucket);
     const auto graph = this->implementation->graphs.find({bucket, drafts, filters});
-    assert(device_changes != this->implementation->device_changes.end());
+    assert(device_change != this->implementation->device_changes.end());
     assert(graph != this->implementation->graphs.end());
 
-    device_changes->second.buffer.copy_(changes.buffer, /*non_blocking=*/true);
+    device_change->second.buffer.copy_(change.buffer, /*non_blocking=*/true);
     auto& [captured_graph, captured_output] = graph->second;
     captured_graph.replay();
     output.generated_tokens.copy_(captured_output.generated_tokens, /*non_blocking=*/true);

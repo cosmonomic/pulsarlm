@@ -18,7 +18,7 @@ namespace pulsarlm::core {
  * A slot is the row of one running request, from the start of the request until its last step completes. The
  * scratch row is the slot shape.max_running_requests, which the entries of a step without a request name, so that
  * the graph of a step reads and writes them without a mask. The contents of the scratch row have no meaning. The host
- * writes the fields of the first group through the changes of a step. The GPU writes the fields of the second group
+ * writes the fields of the first group through the change of a step. The GPU writes the fields of the second group
  * inside the graph of a step, after the host has set them once when a request takes the slot.
  */
 struct request_table {

@@ -65,7 +65,7 @@ class step_setup {
     std::optional<draft_sampler> drafter;
     std::vector<block_descriptor> descriptors;
     request_table table;
-    step_changes changes;
+    step_change change;
     at::Tensor stop_tokens;
     std::vector<at::Tensor> blocks;
 
@@ -84,11 +84,11 @@ class step_setup {
           at::kFloat,
           device
       )),
-      changes(make_step_changes(step_shape(), this->descriptors, size_bucket, device)),
+      change(make_step_change(step_shape(), this->descriptors, size_bucket, device)),
       stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))) {
-        this->changes.request_slot_ids.fill_(scratch_slot);
-        this->changes.appended_block_slots.fill_(scratch_slot);
-        this->changes.replaced_block_slots.fill_(scratch_slot);
+        this->change.request_slot_ids.fill_(scratch_slot);
+        this->change.appended_block_slots.fill_(scratch_slot);
+        this->change.replaced_block_slots.fill_(scratch_slot);
         this->table.top_k.narrow(0, 0, used_slots).fill_(std::numeric_limits<std::int64_t>::max());
         this->table.top_p.narrow(0, 0, used_slots).fill_(2.0);
         this->table.remaining_tokens.narrow(0, 0, used_slots).fill_(100);
@@ -120,12 +120,12 @@ class step_setup {
         const std::vector<std::uint8_t>& generates
     ) {
         const std::int64_t requests = static_cast<std::int64_t>(slots.size());
-        assign(this->changes.request_slot_ids.narrow(0, 0, requests), slots);
-        assign(this->changes.input_token_counts.narrow(0, 0, requests), input_token_counts);
-        assign(this->changes.reads_table_tokens.narrow(0, 0, requests), reads_table_tokens);
-        assign(this->changes.drafts.narrow(0, 0, requests), drafts);
-        assign(this->changes.generates.narrow(0, 0, requests), generates);
-        this->changes.written_block_counts.narrow(0, 0, requests).fill_(1);
+        assign(this->change.request_slot_ids.narrow(0, 0, requests), slots);
+        assign(this->change.input_token_counts.narrow(0, 0, requests), input_token_counts);
+        assign(this->change.reads_table_tokens.narrow(0, 0, requests), reads_table_tokens);
+        assign(this->change.drafts.narrow(0, 0, requests), drafts);
+        assign(this->change.generates.narrow(0, 0, requests), generates);
+        this->change.written_block_counts.narrow(0, 0, requests).fill_(1);
         for (const std::int32_t slot : slots) {
             this->give_block(slot);
         }
@@ -134,7 +134,7 @@ class step_setup {
     step_output run(std::int64_t num_drafts) {
         return queue_step(
             this->table,
-            this->changes,
+            this->change,
             this->model,
             this->head,
             this->verifier,
@@ -174,7 +174,7 @@ at::Tensor one_hot_row(std::int64_t token) {
 
 void setup_prefill_chunk_of_slot_0(step_setup& setup, std::uint8_t generates) {
     setup.write_requests({0}, {3}, {false}, {false}, {generates});
-    assign(setup.changes.prefill_tokens, std::vector<std::int64_t>{5, 6, 7, 0, 0, 0, 0, 0});
+    assign(setup.change.prefill_tokens, std::vector<std::int64_t>{5, 6, 7, 0, 0, 0, 0, 0});
     setup.table.history_positions[0].fill_(10);
     setup.table.rope_positions[0].fill_(10);
 }
@@ -193,7 +193,7 @@ void setup_drafting_slot_1(step_setup& setup) {
 
 void setup_two_requests(step_setup& setup) {
     setup.write_requests({2, 0}, {2, 1}, {false, true}, {false, false}, {true, true});
-    assign(setup.changes.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
+    assign(setup.change.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
     setup.table.tokens[0].fill_(9);
     setup.table.tokens[1].fill_(4);
     setup.table.history_positions[1].fill_(7);
@@ -458,7 +458,7 @@ TEST_CASE("a prefill chunk and a request that drafts share one step") {
     }
     step_setup setup(model_layouts::kv, agreeing_draft_step);
     setup.write_requests({2, 0}, {2, 2}, {false, true}, {false, true}, {true, true});
-    assign(setup.changes.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
+    assign(setup.change.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
     setup.table.tokens[0].fill_(9);
 
     const step_output output = setup.run(one_draft);

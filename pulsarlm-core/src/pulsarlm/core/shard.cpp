@@ -183,7 +183,7 @@ class shard_state {
         std::stop_token cancellation;
     };
 
-    using step_buffer_type = std::pair<step_changes, step_output>;
+    using step_buffer_type = std::pair<step_change, step_output>;
 
     at::Device device;
     engine_shape shape;
@@ -209,8 +209,8 @@ class shard_state {
     void write_row(shard::request_slot_id_type request_slot_id, const request_start& start);
     void copy_resumed_state(shard::request_slot_id_type request_slot_id);
     step_buffer_type take_step_buffers(std::size_t size_bucket);
-    void fill_step_changes(
-        step_changes& changes,
+    void fill_step_change(
+        step_change& change,
         const step_plan& plan,
         std::span<const std::uint64_t> token_counts,
         const block_manager::new_block_list& new_blocks
@@ -392,7 +392,7 @@ shard_state::step_buffer_type shard_state::take_step_buffers(std::size_t size_bu
     std::vector<step_buffer_type>& free_buffers = this->free_step_buffers[size_bucket];
     if (free_buffers.empty()) {
         return step_buffer_type(
-            make_step_changes(this->shape, this->descriptors, size_bucket, at::Device(at::kCPU)),
+            make_step_change(this->shape, this->descriptors, size_bucket, at::Device(at::kCPU)),
             make_host_step_output(this->shape)
         );
     }
@@ -401,8 +401,8 @@ shard_state::step_buffer_type shard_state::take_step_buffers(std::size_t size_bu
     return buffers;
 }
 
-void shard_state::fill_step_changes(
-    step_changes& changes,
+void shard_state::fill_step_change(
+    step_change& change,
     const step_plan& plan,
     std::span<const std::uint64_t> token_counts,
     const block_manager::new_block_list& new_blocks
@@ -411,14 +411,14 @@ void shard_state::fill_step_changes(
     const std::size_t page_size = this->shape.page_size;
     const std::size_t requests = plan.request_slot_ids.size();
 
-    std::int32_t* request_slot_ids = changes.request_slot_ids.data_ptr<std::int32_t>();
-    std::int32_t* input_token_counts = changes.input_token_counts.data_ptr<std::int32_t>();
-    bool* reads_table_tokens = changes.reads_table_tokens.data_ptr<bool>();
-    bool* drafts = changes.drafts.data_ptr<bool>();
-    bool* generates = changes.generates.data_ptr<bool>();
-    std::int32_t* written_block_counts = changes.written_block_counts.data_ptr<std::int32_t>();
-    std::int64_t* prefill_tokens = changes.prefill_tokens.data_ptr<std::int64_t>();
-    changes.prefill_tokens.zero_();
+    std::int32_t* request_slot_ids = change.request_slot_ids.data_ptr<std::int32_t>();
+    std::int32_t* input_token_counts = change.input_token_counts.data_ptr<std::int32_t>();
+    bool* reads_table_tokens = change.reads_table_tokens.data_ptr<bool>();
+    bool* drafts = change.drafts.data_ptr<bool>();
+    bool* generates = change.generates.data_ptr<bool>();
+    std::int32_t* written_block_counts = change.written_block_counts.data_ptr<std::int32_t>();
+    std::int64_t* prefill_tokens = change.prefill_tokens.data_ptr<std::int64_t>();
+    change.prefill_tokens.zero_();
     std::size_t token_offset = 0;
     for (std::size_t i = 0; i < this->shape.max_running_requests; i++) {
         if (i >= requests) {
@@ -446,13 +446,13 @@ void shard_state::fill_step_changes(
         token_offset += count;
     }
 
-    const std::size_t appended_capacity = static_cast<std::size_t>(changes.appended_block_slots.size(0));
+    const std::size_t appended_capacity = static_cast<std::size_t>(change.appended_block_slots.size(0));
     assert(new_blocks.appended_block_ptrs.size() <= appended_capacity);
-    std::int32_t* appended_slots = changes.appended_block_slots.data_ptr<std::int32_t>();
-    std::int32_t* appended_layouts = changes.appended_block_layouts.data_ptr<std::int32_t>();
-    std::int32_t* appended_offsets = changes.appended_block_offsets.data_ptr<std::int32_t>();
-    std::int64_t* appended_ptrs = changes.appended_block_ptrs.data_ptr<std::int64_t>();
-    std::int32_t* appended_rope_positions = changes.appended_block_rope_positions.data_ptr<std::int32_t>();
+    std::int32_t* appended_slots = change.appended_block_slots.data_ptr<std::int32_t>();
+    std::int32_t* appended_layouts = change.appended_block_layouts.data_ptr<std::int32_t>();
+    std::int32_t* appended_offsets = change.appended_block_offsets.data_ptr<std::int32_t>();
+    std::int64_t* appended_ptrs = change.appended_block_ptrs.data_ptr<std::int64_t>();
+    std::int32_t* appended_rope_positions = change.appended_block_rope_positions.data_ptr<std::int32_t>();
     std::vector<std::int32_t> list_offsets(requests * this->descriptors.size(), 0);
     for (std::size_t j = 0; j < appended_capacity; j++) {
         if (j >= new_blocks.appended_block_ptrs.size()) {
@@ -477,11 +477,11 @@ void shard_state::fill_step_changes(
         list_offset++;
     }
 
-    const std::size_t replaced_capacity = static_cast<std::size_t>(changes.replaced_block_slots.size(0));
+    const std::size_t replaced_capacity = static_cast<std::size_t>(change.replaced_block_slots.size(0));
     assert(new_blocks.pending_block_ptrs.size() <= replaced_capacity);
-    std::int32_t* replaced_slots = changes.replaced_block_slots.data_ptr<std::int32_t>();
-    std::int32_t* replaced_indices = changes.replaced_block_indices.data_ptr<std::int32_t>();
-    std::int64_t* replaced_ptrs = changes.replaced_block_ptrs.data_ptr<std::int64_t>();
+    std::int32_t* replaced_slots = change.replaced_block_slots.data_ptr<std::int32_t>();
+    std::int32_t* replaced_indices = change.replaced_block_indices.data_ptr<std::int32_t>();
+    std::int64_t* replaced_ptrs = change.replaced_block_ptrs.data_ptr<std::int64_t>();
     for (std::size_t j = 0; j < replaced_capacity; j++) {
         if (j >= new_blocks.pending_block_ptrs.size()) {
             replaced_slots[j] = scratch_slot;
@@ -550,7 +550,7 @@ task<std::vector<std::vector<digest>>> shard_state::run_step(
     step_result& result
 ) {
     step_buffer_type buffers = this->take_step_buffers(size_bucket);
-    this->fill_step_changes(buffers.first, plan, token_counts, new_blocks);
+    this->fill_step_change(buffers.first, plan, token_counts, new_blocks);
     this->graphs.queue(buffers.first, drafts, filters, buffers.second);
     const std::expected<void, cudaError_t> synchronized = co_await synchronize(this->compute_stream.stream());
     if (!synchronized.has_value()) {

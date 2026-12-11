@@ -92,7 +92,7 @@ class graph_setup {
     request_table replayed_table;
     at::Tensor stop_tokens;
     std::vector<at::Tensor> blocks;
-    std::vector<step_changes> eager_changes;
+    std::vector<step_change> eager_changes;
     std::optional<step_graph_set> graphs;
 
     graph_setup(model_layouts layouts, std::optional<std::int64_t> draft_step)
@@ -110,12 +110,12 @@ class graph_setup {
         return std::vector<request_table*>{&this->eager_table, &this->replayed_table};
     }
 
-    step_changes make_host_changes(std::size_t bucket) const {
-        step_changes changes = make_step_changes(step_shape(), this->descriptors, bucket, host_device);
-        changes.request_slot_ids.fill_(scratch_slot);
-        changes.appended_block_slots.fill_(scratch_slot);
-        changes.replaced_block_slots.fill_(scratch_slot);
-        return changes;
+    step_change make_host_change(std::size_t bucket) const {
+        step_change change = make_step_change(step_shape(), this->descriptors, bucket, host_device);
+        change.request_slot_ids.fill_(scratch_slot);
+        change.appended_block_slots.fill_(scratch_slot);
+        change.replaced_block_slots.fill_(scratch_slot);
+        return change;
     }
 
     void give_block(std::int64_t slot) {
@@ -136,7 +136,7 @@ class graph_setup {
     }
 
     void write_requests(
-        const step_changes& changes,
+        const step_change& change,
         const std::vector<std::int32_t>& slots,
         const std::vector<std::int32_t>& input_token_counts,
         const std::vector<std::uint8_t>& reads_table_tokens,
@@ -144,12 +144,12 @@ class graph_setup {
         const std::vector<std::uint8_t>& generates
     ) {
         const std::int64_t requests = static_cast<std::int64_t>(slots.size());
-        assign(changes.request_slot_ids.narrow(0, 0, requests), slots);
-        assign(changes.input_token_counts.narrow(0, 0, requests), input_token_counts);
-        assign(changes.reads_table_tokens.narrow(0, 0, requests), reads_table_tokens);
-        assign(changes.drafts.narrow(0, 0, requests), drafts);
-        assign(changes.generates.narrow(0, 0, requests), generates);
-        changes.written_block_counts.narrow(0, 0, requests).fill_(1);
+        assign(change.request_slot_ids.narrow(0, 0, requests), slots);
+        assign(change.input_token_counts.narrow(0, 0, requests), input_token_counts);
+        assign(change.reads_table_tokens.narrow(0, 0, requests), reads_table_tokens);
+        assign(change.drafts.narrow(0, 0, requests), drafts);
+        assign(change.generates.narrow(0, 0, requests), generates);
+        change.written_block_counts.narrow(0, 0, requests).fill_(1);
         for (const std::int32_t slot : slots) {
             this->give_block(slot);
         }
@@ -169,17 +169,17 @@ class graph_setup {
         );
     }
 
-    step_output run_eager(const step_changes& host_changes, bool drafts, bool filters) {
-        step_changes& changes = this->eager_changes.emplace_back(make_step_changes(
+    step_output run_eager(const step_change& host_change, bool drafts, bool filters) {
+        step_change& change = this->eager_changes.emplace_back(make_step_change(
             step_shape(),
             this->descriptors,
-            static_cast<std::size_t>(host_changes.prefill_tokens.size(0)),
+            static_cast<std::size_t>(host_change.prefill_tokens.size(0)),
             device
         ));
-        changes.buffer.copy_(host_changes.buffer);
+        change.buffer.copy_(host_change.buffer);
         return queue_step(
             this->eager_table,
-            changes,
+            change,
             this->model,
             this->head,
             this->verifier,
@@ -191,9 +191,9 @@ class graph_setup {
         );
     }
 
-    step_output run_replayed(const step_changes& host_changes, bool drafts, bool filters) {
+    step_output run_replayed(const step_change& host_change, bool drafts, bool filters) {
         step_output output = make_host_step_output(step_shape());
-        this->graphs->queue(host_changes, drafts, filters, output);
+        this->graphs->queue(host_change, drafts, filters, output);
         return output;
     }
 
@@ -250,15 +250,15 @@ void require_equal_outputs(const step_output& eager_output, const step_output& r
 
 void require_equal_steps(
     graph_setup& setup,
-    const step_changes& changes,
+    const step_change& change,
     bool drafts,
     bool filters,
     const std::vector<std::int32_t>& expected_counts
 ) {
     setup.build_graphs();
 
-    const step_output eager_output = setup.run_eager(changes, drafts, filters);
-    const step_output replayed_output = setup.run_replayed(changes, drafts, filters);
+    const step_output eager_output = setup.run_eager(change, drafts, filters);
+    const step_output replayed_output = setup.run_replayed(change, drafts, filters);
     setup.synchronize();
 
     REQUIRE((host_copy<std::int32_t>(replayed_output.generated_counts) == expected_counts));
@@ -266,16 +266,16 @@ void require_equal_steps(
     require_equal_tables(setup.eager_table, setup.replayed_table);
 }
 
-void setup_drafting_slot_1(graph_setup& setup, const step_changes& changes) {
-    setup.write_requests(changes, {1}, {2}, {true}, {true}, {true});
+void setup_drafting_slot_1(graph_setup& setup, const step_change& change) {
+    setup.write_requests(change, {1}, {2}, {true}, {true}, {true});
     for (request_table* table : setup.tables()) {
         table->tokens[1].fill_(9);
         table->history_positions[1].fill_(20);
     }
 }
 
-void setup_decoding_slot_1(graph_setup& setup, const step_changes& changes) {
-    setup.write_requests(changes, {1}, {1}, {true}, {false}, {true});
+void setup_decoding_slot_1(graph_setup& setup, const step_change& change) {
+    setup.write_requests(change, {1}, {1}, {true}, {false}, {true});
     for (request_table* table : setup.tables()) {
         table->tokens[1].fill_(9);
         table->history_positions[1].fill_(20);
@@ -284,8 +284,8 @@ void setup_decoding_slot_1(graph_setup& setup, const step_changes& changes) {
 
 void require_equal_sampling_steps(std::int64_t top_k, bool filters) {
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
-    const step_changes changes = setup.make_host_changes(size_bucket);
-    setup_drafting_slot_1(setup, changes);
+    const step_change change = setup.make_host_change(size_bucket);
+    setup_drafting_slot_1(setup, change);
     for (request_table* table : setup.tables()) {
         table->temperatures[1].fill_(1.0);
         table->top_k[1].fill_(top_k);
@@ -293,8 +293,8 @@ void require_equal_sampling_steps(std::int64_t top_k, bool filters) {
     }
     setup.build_graphs();
 
-    const step_output eager_output = setup.run_eager(changes, with_drafts, filters);
-    const step_output replayed_output = setup.run_replayed(changes, with_drafts, filters);
+    const step_output eager_output = setup.run_eager(change, with_drafts, filters);
+    const step_output replayed_output = setup.run_replayed(change, with_drafts, filters);
     setup.synchronize();
 
     require_equal_outputs(eager_output, replayed_output);
@@ -308,10 +308,10 @@ TEST_CASE("a replayed step whose draft is accepted equals the eager step") {
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
-    const step_changes changes = setup.make_host_changes(size_bucket);
-    setup_drafting_slot_1(setup, changes);
+    const step_change change = setup.make_host_change(size_bucket);
+    setup_drafting_slot_1(setup, change);
 
-    require_equal_steps(setup, changes, with_drafts, without_filters, {2, 0, 0});
+    require_equal_steps(setup, change, with_drafts, without_filters, {2, 0, 0});
 }
 
 TEST_CASE("a replayed step whose draft is rejected equals the eager step") {
@@ -319,10 +319,10 @@ TEST_CASE("a replayed step whose draft is rejected equals the eager step") {
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv, disagreeing_draft_step);
-    const step_changes changes = setup.make_host_changes(size_bucket);
-    setup_drafting_slot_1(setup, changes);
+    const step_change change = setup.make_host_change(size_bucket);
+    setup_drafting_slot_1(setup, change);
 
-    require_equal_steps(setup, changes, with_drafts, without_filters, {1, 0, 0});
+    require_equal_steps(setup, change, with_drafts, without_filters, {1, 0, 0});
 }
 
 TEST_CASE("a replayed step without drafts in a set with a draft sampler equals the eager step") {
@@ -330,10 +330,10 @@ TEST_CASE("a replayed step without drafts in a set with a draft sampler equals t
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
-    const step_changes changes = setup.make_host_changes(size_bucket);
-    setup_decoding_slot_1(setup, changes);
+    const step_change change = setup.make_host_change(size_bucket);
+    setup_decoding_slot_1(setup, change);
 
-    require_equal_steps(setup, changes, without_drafts, without_filters, {1, 0, 0});
+    require_equal_steps(setup, change, without_drafts, without_filters, {1, 0, 0});
 }
 
 TEST_CASE("a set without a draft sampler replays a step without drafts") {
@@ -341,10 +341,10 @@ TEST_CASE("a set without a draft sampler replays a step without drafts") {
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv, std::nullopt);
-    const step_changes changes = setup.make_host_changes(size_bucket);
-    setup_decoding_slot_1(setup, changes);
+    const step_change change = setup.make_host_change(size_bucket);
+    setup_decoding_slot_1(setup, change);
 
-    require_equal_steps(setup, changes, without_drafts, without_filters, {1, 0, 0});
+    require_equal_steps(setup, change, without_drafts, without_filters, {1, 0, 0});
 }
 
 TEST_CASE("a replayed step with a prefill chunk and a request that drafts equals the eager step") {
@@ -352,14 +352,14 @@ TEST_CASE("a replayed step with a prefill chunk and a request that drafts equals
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
-    const step_changes changes = setup.make_host_changes(size_bucket);
-    setup.write_requests(changes, {2, 0}, {2, 2}, {false, true}, {false, true}, {true, true});
-    assign(changes.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
+    const step_change change = setup.make_host_change(size_bucket);
+    setup.write_requests(change, {2, 0}, {2, 2}, {false, true}, {false, true}, {true, true});
+    assign(change.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
     for (request_table* table : setup.tables()) {
         table->tokens[0].fill_(9);
     }
 
-    require_equal_steps(setup, changes, with_drafts, without_filters, {1, 2, 0});
+    require_equal_steps(setup, change, with_drafts, without_filters, {1, 2, 0});
 }
 
 TEST_CASE("two steps queued without a wait between them equal two eager steps") {
@@ -367,16 +367,16 @@ TEST_CASE("two steps queued without a wait between them equal two eager steps") 
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
-    const step_changes first_changes = setup.make_host_changes(size_bucket);
-    setup_drafting_slot_1(setup, first_changes);
-    const step_changes second_changes = setup.make_host_changes(size_bucket);
-    second_changes.buffer.copy_(first_changes.buffer);
+    const step_change first_change = setup.make_host_change(size_bucket);
+    setup_drafting_slot_1(setup, first_change);
+    const step_change second_change = setup.make_host_change(size_bucket);
+    second_change.buffer.copy_(first_change.buffer);
     setup.build_graphs();
 
-    const step_output first_eager_output = setup.run_eager(first_changes, with_drafts, without_filters);
-    const step_output second_eager_output = setup.run_eager(second_changes, with_drafts, without_filters);
-    const step_output first_replayed_output = setup.run_replayed(first_changes, with_drafts, without_filters);
-    const step_output second_replayed_output = setup.run_replayed(second_changes, with_drafts, without_filters);
+    const step_output first_eager_output = setup.run_eager(first_change, with_drafts, without_filters);
+    const step_output second_eager_output = setup.run_eager(second_change, with_drafts, without_filters);
+    const step_output first_replayed_output = setup.run_replayed(first_change, with_drafts, without_filters);
+    const step_output second_replayed_output = setup.run_replayed(second_change, with_drafts, without_filters);
     setup.synchronize();
 
     REQUIRE((host_copy<std::int64_t>(second_replayed_output.generated_tokens[0]) == std::vector<std::int64_t>{12, 13}));
@@ -390,10 +390,10 @@ TEST_CASE("a replayed step of the smallest size bucket equals the eager step") {
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
-    const step_changes changes = setup.make_host_changes(make_input_size_buckets(step_shape()).front());
-    setup_decoding_slot_1(setup, changes);
+    const step_change change = setup.make_host_change(make_input_size_buckets(step_shape()).front());
+    setup_decoding_slot_1(setup, change);
 
-    require_equal_steps(setup, changes, without_drafts, without_filters, {1, 0, 0});
+    require_equal_steps(setup, change, without_drafts, without_filters, {1, 0, 0});
 }
 
 TEST_CASE("a replayed step of the largest size bucket with an appended block equals the eager step") {
@@ -401,21 +401,21 @@ TEST_CASE("a replayed step of the largest size bucket with an appended block equ
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
-    const step_changes changes = setup.make_host_changes(make_input_size_buckets(step_shape()).back());
-    setup.write_requests(changes, {0, 1, 2}, {8, 2, 2}, {false, true, true}, {false, true, true}, {true, true, true});
-    assign(changes.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0});
-    changes.written_block_counts[0].fill_(2);
-    changes.appended_block_slots[0].fill_(0);
-    changes.appended_block_layouts[0].fill_(0);
-    changes.appended_block_offsets[0].fill_(0);
-    changes.appended_block_ptrs[0].fill_(4096);
-    changes.appended_block_rope_positions[0].fill_(4);
+    const step_change change = setup.make_host_change(make_input_size_buckets(step_shape()).back());
+    setup.write_requests(change, {0, 1, 2}, {8, 2, 2}, {false, true, true}, {false, true, true}, {true, true, true});
+    assign(change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0});
+    change.written_block_counts[0].fill_(2);
+    change.appended_block_slots[0].fill_(0);
+    change.appended_block_layouts[0].fill_(0);
+    change.appended_block_offsets[0].fill_(0);
+    change.appended_block_ptrs[0].fill_(4096);
+    change.appended_block_rope_positions[0].fill_(4);
     for (request_table* table : setup.tables()) {
         table->tokens[1].fill_(9);
         table->tokens[2].fill_(20);
     }
 
-    require_equal_steps(setup, changes, with_drafts, without_filters, {1, 2, 2});
+    require_equal_steps(setup, change, with_drafts, without_filters, {1, 2, 2});
 }
 
 TEST_CASE("replayed steps with and without filters equal the eager steps with the same flag") {
@@ -452,14 +452,14 @@ TEST_CASE(
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
-    const step_changes changes = setup.make_host_changes(size_bucket);
-    setup_drafting_slot_1(setup, changes);
+    const step_change change = setup.make_host_change(size_bucket);
+    setup_drafting_slot_1(setup, change);
     for (request_table* table : setup.tables()) {
         table->history_positions[1].fill_(5);
     }
     setup.set_recurrent_blocks(1, {700, 701, 702, 703});
 
-    require_equal_steps(setup, changes, with_drafts, without_filters, {1, 0, 0});
+    require_equal_steps(setup, change, with_drafts, without_filters, {1, 0, 0});
     REQUIRE(
         (host_copy<std::int64_t>(
              setup.replayed_table.block_ptrs[1].narrow(0, recurrent_layout_offset, recurrent_layout_capacity)
@@ -472,8 +472,8 @@ TEST_CASE("the capture of the graphs leaves the table unchanged") {
         SKIP("no CUDA device");
     }
     graph_setup setup(model_layouts::kv_and_recurrent_state, agreeing_draft_step);
-    const step_changes changes = setup.make_host_changes(size_bucket);
-    setup_drafting_slot_1(setup, changes);
+    const step_change change = setup.make_host_change(size_bucket);
+    setup_drafting_slot_1(setup, change);
     setup.set_recurrent_blocks(1, {700, 701, 702, 703});
     const std::vector<at::Tensor> rows_before = slot_rows(setup.replayed_table);
 
@@ -498,14 +498,14 @@ TEST_CASE("two threads that capture their graphs at the same time both replay a 
     const auto capture_and_replay = [&](std::size_t thread) {
         try {
             graph_setup setup(model_layouts::kv, agreeing_draft_step);
-            const step_changes changes = setup.make_host_changes(size_bucket);
-            setup_drafting_slot_1(setup, changes);
+            const step_change change = setup.make_host_change(size_bucket);
+            setup_drafting_slot_1(setup, change);
             start.arrive_and_wait();
             for (std::size_t capture = 0; capture < captures; capture++) {
                 setup.build_graphs();
             }
-            const step_output eager_output = setup.run_eager(changes, with_drafts, without_filters);
-            const step_output replayed_output = setup.run_replayed(changes, with_drafts, without_filters);
+            const step_output eager_output = setup.run_eager(change, with_drafts, without_filters);
+            const step_output replayed_output = setup.run_replayed(change, with_drafts, without_filters);
             if (cudaStreamSynchronize(setup.stream.stream()) != cudaSuccess) {
                 failures[thread] = "the stream reported an error";
                 return;
