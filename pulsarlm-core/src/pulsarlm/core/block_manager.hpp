@@ -142,7 +142,8 @@ class block_manager {
      * The request then takes the hot blocks of the pages of hot_page_digests, which are the blocks of those pages
      * in the block cache. The request takes the pages in their order, up to the last page for which every layout
      * with one block per page has a hot block. The manager reads no block of these pages from the store. A block
-     * that the request takes hot and that the manager has not written to the store counts as not written.
+     * that the request takes hot counts as not written to the store, so the next store_blocks of the request
+     * writes the block, and the lease of the request references the block from then on.
      *
      * The request can start at n pages after the stored state when the request has taken the first n of these
      * pages, every sliding window layout has the blocks of the pages that an input token after those n pages can

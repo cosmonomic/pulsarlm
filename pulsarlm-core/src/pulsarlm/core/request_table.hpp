@@ -309,6 +309,7 @@ struct step_request_params {
     at::Tensor max_generated_tokens;  // int64 [request_slots]
     at::Tensor cycle_tokens;  // int64 [request_slots]
     at::Tensor mass_tokens;  // int64 [request_slots]
+    at::Tensor mass_start_positions;  // int64 [request_slots]
     at::Tensor min_samples;  // int64 [request_slots]
     at::Tensor threshold_quantiles;  // fp64 [request_slots]
     at::Tensor attention_mass_decays;  // fp64 [request_slots]
