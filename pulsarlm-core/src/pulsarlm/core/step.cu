@@ -219,9 +219,11 @@ at::Tensor make_mass_weights(
     const at::Tensor cycle_tokens = params.cycle_tokens.index_select(0, token_requests);
     const at::Tensor cycle_ends = (at::div(first_positions, cycle_tokens, "floor") + 1) * cycle_tokens;
     const at::Tensor window_starts = cycle_ends - params.mass_tokens.index_select(0, token_requests);
+    const at::Tensor token_positions = first_positions + token_indices;
     const at::Tensor measured = inside_requests &
         params.threshold_quantiles.index_select(0, token_requests).gt(-std::numeric_limits<double>::infinity()) &
-        (first_positions + token_indices).ge(window_starts);
+        token_positions.ge(window_starts) &
+        token_positions.ge(params.mass_start_positions.index_select(0, token_requests));
 
     const at::Tensor decays = params.attention_mass_decays.index_select(0, token_requests);
     const at::Tensor later_tokens = (token_input_counts - 1 - token_indices).to(at::kDouble);

@@ -26,6 +26,7 @@ struct gather_values_params {
     std::int64_t* max_generated_tokens;  // [requests]
     std::int64_t* cycle_tokens;  // [requests]
     std::int64_t* mass_tokens;  // [requests]
+    std::int64_t* mass_start_positions;  // [requests]
     std::int64_t* min_samples;  // [requests]
     double* threshold_quantiles;  // [requests]
     double* attention_mass_decays;  // [requests]
@@ -54,6 +55,7 @@ __global__ void __launch_bounds__(gather_threads) gather_values(const gather_val
     p.max_generated_tokens[r] = static_cast<std::int64_t>(params.max_generated_tokens);
     p.cycle_tokens[r] = static_cast<std::int64_t>(params.cycle_tokens);
     p.mass_tokens[r] = static_cast<std::int64_t>(params.mass_tokens);
+    p.mass_start_positions[r] = static_cast<std::int64_t>(params.mass_start_position);
     p.min_samples[r] = static_cast<std::int64_t>(params.min_samples);
     p.threshold_quantiles[r] = params.threshold_quantile;
     p.attention_mass_decays[r] = params.attention_mass_decay;
@@ -79,6 +81,7 @@ gather_request_params(const request_table& table, const at::Tensor& request_slot
         .max_generated_tokens = at::empty({requests}, options.dtype(at::kLong)),
         .cycle_tokens = at::empty({requests}, options.dtype(at::kLong)),
         .mass_tokens = at::empty({requests}, options.dtype(at::kLong)),
+        .mass_start_positions = at::empty({requests}, options.dtype(at::kLong)),
         .min_samples = at::empty({requests}, options.dtype(at::kLong)),
         .threshold_quantiles = at::empty({requests}, options.dtype(at::kDouble)),
         .attention_mass_decays = at::empty({requests}, options.dtype(at::kDouble)),
@@ -102,6 +105,7 @@ gather_request_params(const request_table& table, const at::Tensor& request_slot
             .max_generated_tokens = gathered.max_generated_tokens.data_ptr<std::int64_t>(),
             .cycle_tokens = gathered.cycle_tokens.data_ptr<std::int64_t>(),
             .mass_tokens = gathered.mass_tokens.data_ptr<std::int64_t>(),
+            .mass_start_positions = gathered.mass_start_positions.data_ptr<std::int64_t>(),
             .min_samples = gathered.min_samples.data_ptr<std::int64_t>(),
             .threshold_quantiles = gathered.threshold_quantiles.data_ptr<double>(),
             .attention_mass_decays = gathered.attention_mass_decays.data_ptr<double>(),

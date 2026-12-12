@@ -59,7 +59,8 @@ __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const acc
     const std::int64_t k = p.kept_counts[r];
     const std::int64_t cycle_end = (h / c + 1) * c;
     const std::int64_t window_start = cycle_end - static_cast<std::int64_t>(params.mass_tokens);
-    if (!(params.threshold_quantile > -INFINITY) || h + k <= window_start) {
+    const auto mass_start = static_cast<std::int64_t>(params.mass_start_position);
+    if (!(params.threshold_quantile > -INFINITY) || h + k <= max(window_start, mass_start)) {
         return;
     }
 
@@ -73,7 +74,8 @@ __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const acc
     }
     __syncthreads();
 
-    const std::int64_t t = h + k - (h > window_start ? h : cycle_end - c);
+    const std::int64_t first_accumulated = max(h, mass_start);
+    const std::int64_t t = h + k - (first_accumulated > window_start ? first_accumulated : cycle_end - c);
     const auto factor = static_cast<float>(pow(1.0 - a, static_cast<double>(t)));
     const std::int64_t query_heads = p.layout_mass_widths[d * 2] / p.max_decode_tokens;
     const std::int64_t mass_entries = blocks * query_heads;

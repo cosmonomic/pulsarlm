@@ -19,9 +19,10 @@ namespace pulsarlm {
 namespace {
 
 constexpr std::array<std::byte, 4> mark{std::byte{'P'}, std::byte{'L'}, std::byte{'S'}, std::byte{'R'}};
-constexpr std::uint32_t format_version = 2;
+constexpr std::uint32_t format_version = 3;
 constexpr std::size_t digest_size = 2 * sizeof(std::uint64_t);
 constexpr std::size_t record_header_size = sizeof(std::uint64_t) + sizeof(std::int64_t) + sizeof(std::uint32_t);
+constexpr std::size_t layout_count_size = sizeof(std::uint32_t);
 constexpr std::size_t layout_header_size = 3 * sizeof(std::uint32_t);
 constexpr std::size_t eviction_header_size = 4 * sizeof(std::uint64_t);
 
@@ -65,11 +66,11 @@ std::unexpected<state_decode_error> failure(state_decode_error::cause_type cause
     return std::unexpected(state_decode_error{.cause = cause});
 }
 
-void append(std::vector<std::byte>& bytes, const eviction_state& eviction, std::size_t digest_count) {
+void append(std::vector<std::byte>& bytes, const eviction_state& eviction, std::size_t block_count) {
     const std::size_t query_head_count = eviction.density_means.size();
-    assert(eviction.mass_norms.size() == digest_count);
+    assert(eviction.mass_norms.size() == block_count);
     assert(eviction.density_m2s.size() == query_head_count);
-    assert(eviction.mass_sums.size() == digest_count * query_head_count);
+    assert(eviction.mass_sums.size() == block_count * query_head_count);
     append(bytes, to_count(query_head_count));
     append(bytes, eviction.density_count);
     append(bytes, eviction.score_count);
@@ -116,7 +117,7 @@ read_doubles(std::span<const std::byte>& bytes, std::size_t count) {
 }
 
 std::expected<eviction_state, state_decode_error>
-read_eviction_state(std::span<const std::byte>& bytes, std::size_t digest_count) {
+read_eviction_state(std::span<const std::byte>& bytes, std::size_t block_count) {
     using cause_type = state_decode_error::cause_type;
     if (bytes.size() < sizeof(std::uint32_t)) {
         return failure(cause_type::truncated);
@@ -130,12 +131,12 @@ read_eviction_state(std::span<const std::byte>& bytes, std::size_t digest_count)
     eviction.score_count = read<std::uint64_t>(bytes);
     eviction.score_mean = std::bit_cast<double>(read<std::uint64_t>(bytes));
     eviction.score_m2 = std::bit_cast<double>(read<std::uint64_t>(bytes));
-    auto mass_norms = read_floats(bytes, digest_count);
+    auto mass_norms = read_floats(bytes, block_count);
     if (!mass_norms) {
         return std::unexpected(mass_norms.error());
     }
     eviction.mass_norms = std::move(*mass_norms);
-    auto mass_sums = read_floats(bytes, digest_count * query_head_count);
+    auto mass_sums = read_floats(bytes, block_count * query_head_count);
     if (!mass_sums) {
         return std::unexpected(mass_sums.error());
     }
@@ -160,6 +161,10 @@ std::vector<std::byte> encode_state_record(const state_record& record) {
     append(bytes, format_version);
     append(bytes, record.token_count);
     append(bytes, static_cast<std::uint64_t>(record.rope_position));
+    append(bytes, to_count(record.tail_tokens.size()));
+    for (std::int64_t token : record.tail_tokens) {
+        append(bytes, static_cast<std::uint64_t>(token));
+    }
     append(bytes, to_count(record.layout_states.size()));
     for (const layout_state& layout : record.layout_states) {
         assert(layout.rope_positions.empty() || layout.rope_positions.size() == layout.page_digests.size());
@@ -175,7 +180,7 @@ std::vector<std::byte> encode_state_record(const state_record& record) {
         }
         append(bytes, static_cast<std::uint8_t>(layout.eviction.has_value() ? 1 : 0));
         if (layout.eviction.has_value()) {
-            append(bytes, *layout.eviction, layout.page_digests.size());
+            append(bytes, *layout.eviction, layout.page_digests.size() + (record.tail_tokens.empty() ? 0 : 1));
         }
     }
     return bytes;
@@ -199,6 +204,17 @@ std::expected<state_record, state_decode_error> decode_state_record(std::span<co
     state_record record;
     record.token_count = read<std::uint64_t>(rest);
     record.rope_position = static_cast<std::int64_t>(read<std::uint64_t>(rest));
+    const std::uint32_t tail_token_count = read<std::uint32_t>(rest);
+    if (!fits(rest, tail_token_count, sizeof(std::int64_t))) {
+        return failure(cause_type::truncated);
+    }
+    record.tail_tokens.reserve(tail_token_count);
+    for (std::uint32_t t = 0; t < tail_token_count; t++) {
+        record.tail_tokens.push_back(static_cast<std::int64_t>(read<std::uint64_t>(rest)));
+    }
+    if (rest.size() < layout_count_size) {
+        return failure(cause_type::truncated);
+    }
     const std::uint32_t layout_count = read<std::uint32_t>(rest);
     if (!fits(rest, layout_count, layout_header_size)) {
         return failure(cause_type::truncated);
@@ -239,7 +255,7 @@ std::expected<state_record, state_decode_error> decode_state_record(std::span<co
             return failure(cause_type::malformed);
         }
         if (eviction_mark == 1) {
-            auto eviction = read_eviction_state(rest, digest_count);
+            auto eviction = read_eviction_state(rest, digest_count + (tail_token_count == 0 ? 0 : 1));
             if (!eviction) {
                 return std::unexpected(eviction.error());
             }

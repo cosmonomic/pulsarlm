@@ -56,13 +56,16 @@ struct block_manager::implementation_type {
         retry_policy store_retry_policy
     );
 
-    task<std::expected<void, std::variant<allocation_error, block_store::block_store_io_error>>> add_request(
+    task<std::expected<std::vector<std::uint32_t>, std::variant<allocation_error, block_store::block_store_io_error>>>
+    add_request(
         request_id_type request_id,
         const block_store::lease& lease,
         std::span<const std::vector<block_key>> block_keys,
         std::uint64_t token_count,
+        std::span<const digest> hot_page_digests,
         std::stop_token cancellation
     );
+    void release_hot_pages(request_id_type request_id, std::uint32_t kept_page_count);
     std::expected<new_block_list, allocation_error> allocate_blocks(
         std::span<const request_id_type> request_ids,
         std::span<const std::uint64_t> history_position_bounds,
@@ -114,6 +117,10 @@ struct block_manager::implementation_type {
     std::vector<std::uint32_t> layout_ids;  // [layouts]
     std::vector<std::size_t> layout_block_bytes;  // [layouts]
     std::vector<std::size_t> page_layout_positions;
+    /*!
+     * @brief The positions of the layouts whose list has one block for every page of the request.
+     */
+    std::vector<std::size_t> every_page_layout_positions;
     std::vector<std::size_t> recurrent_state_layout_positions;
     std::vector<std::size_t> sliding_window_layout_positions;
     std::vector<std::size_t> sliding_windows;  // [sliding window layouts]
@@ -163,6 +170,22 @@ struct block_manager::implementation_type {
      * @brief Releases every block of the request and erases the request.
      */
     void discard_request(request_id_type request_id);
+    /*!
+     * @brief Appends the hot blocks of the pages of page_digests, which start at the page first_page, to the lists of
+     * the request, up to the first page for which a layout with one block per page has no hot block.
+     * @return The number of pages whose blocks the request took.
+     */
+    std::uint32_t take_hot_pages(request_type& request, std::uint64_t first_page, std::span<const digest> page_digests);
+    /*!
+     * @brief Whether the request, which has taken hot pages after the page first_page, has the blocks to start at
+     * page_count pages after the page first_page.
+     */
+    bool can_start(const request_type& request, std::uint64_t first_page, std::uint64_t page_count) const;
+    /*!
+     * @return The first page that ends after token_count minus window, which is the first page that an input token
+     * at the history position token_count can attend in a sliding window layout with window tokens.
+     */
+    std::uint64_t first_window_page(std::uint64_t token_count, std::size_t window) const;
 };
 
 block_manager::implementation_type::implementation_type(
@@ -177,6 +200,7 @@ block_manager::implementation_type::implementation_type(
 : layout_ids(),
   layout_block_bytes(),
   page_layout_positions(),
+  every_page_layout_positions(),
   recurrent_state_layout_positions(),
   sliding_window_layout_positions(),
   sliding_windows(),
@@ -198,6 +222,8 @@ block_manager::implementation_type::implementation_type(
         if (const auto* window = std::get_if<sliding_window_block_descriptor>(&descriptors[position])) {
             this->sliding_window_layout_positions.push_back(position);
             this->sliding_windows.push_back(window->window_size);
+        } else if (!std::holds_alternative<recurrent_state_block_descriptor>(descriptors[position])) {
+            this->every_page_layout_positions.push_back(position);
         }
     }
 }
@@ -318,12 +344,94 @@ void block_manager::implementation_type::discard_request(request_id_type request
     this->requests.erase(request_id);
 }
 
-task<std::expected<void, std::variant<block_manager::allocation_error, block_store::block_store_io_error>>>
+std::uint32_t block_manager::implementation_type::take_hot_pages(
+    request_type& request,
+    std::uint64_t first_page,
+    std::span<const digest> page_digests
+) {
+    std::uint32_t taken_pages = 0;
+    for (const digest& page_digest : page_digests) {
+        const std::uint64_t page = first_page + taken_pages;
+        std::vector<ptr_type> page_blocks;
+        for (const std::size_t position : this->every_page_layout_positions) {
+            const std::optional<ptr_type> found = this->cache.find(block_key{page_digest, this->layout_ids[position]});
+            if (!found.has_value()) {
+                break;
+            }
+            page_blocks.push_back(*found);
+        }
+        if (page_blocks.size() < this->every_page_layout_positions.size()) {
+            for (const ptr_type block : page_blocks) {
+                this->cache.release(block);
+            }
+            break;
+        }
+        for (std::size_t i = 0; i < page_blocks.size(); i++) {
+            const std::size_t position = this->every_page_layout_positions[i];
+            const block_key key{page_digest, this->layout_ids[position]};
+            this->append_entry(request.lists[position], page_blocks[i], key, page, false);
+        }
+        for (const std::size_t position : this->sliding_window_layout_positions) {
+            const block_key key{page_digest, this->layout_ids[position]};
+            const std::optional<ptr_type> found = this->cache.find(key);
+            if (found.has_value()) {
+                this->append_entry(request.lists[position], *found, key, page, false);
+            }
+        }
+        for (const std::size_t position : this->recurrent_state_layout_positions) {
+            const block_key key{page_digest, this->layout_ids[position]};
+            const std::optional<ptr_type> found = this->cache.find(key);
+            if (found.has_value()) {
+                this->append_entry(request.lists[position], *found, key, page, false);
+            }
+        }
+        taken_pages++;
+    }
+    return taken_pages;
+}
+
+std::uint64_t
+block_manager::implementation_type::first_window_page(std::uint64_t token_count, std::size_t window) const {
+    return token_count > window ? (token_count - window) / this->page_size : 0;
+}
+
+bool block_manager::implementation_type::can_start(
+    const request_type& request,
+    std::uint64_t first_page,
+    std::uint64_t page_count
+) const {
+    const std::uint64_t start_page = first_page + page_count;
+    for (std::size_t w = 0; w < this->sliding_window_layout_positions.size(); w++) {
+        const block_list_type& list = request.lists[this->sliding_window_layout_positions[w]];
+        for (std::uint64_t page = this->first_window_page(start_page * this->page_size, this->sliding_windows[w]);
+             page < start_page;
+             page++) {
+            if (std::ranges::find(list.pages, std::optional<std::uint64_t>(page)) == list.pages.end()) {
+                return false;
+            }
+        }
+    }
+    if (page_count == 0) {
+        return true;
+    }
+    for (const std::size_t position : this->recurrent_state_layout_positions) {
+        const block_list_type& list = request.lists[position];
+        if (std::ranges::find(list.pages, std::optional<std::uint64_t>(start_page - 1)) == list.pages.end()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+task<std::expected<
+    std::vector<std::uint32_t>,
+    std::variant<block_manager::allocation_error, block_store::block_store_io_error>>>
 block_manager::implementation_type::add_request(
     request_id_type request_id,
     const block_store::lease& lease,
     std::span<const std::vector<block_key>> block_keys,
     std::uint64_t token_count,
+    std::span<const digest> hot_page_digests,
     std::stop_token cancellation
 ) {
     assert(!this->requests.contains(request_id));
@@ -401,8 +509,16 @@ block_manager::implementation_type::add_request(
         }
     }
 
+    const std::uint32_t taken_pages = this->take_hot_pages(request, pages, hot_page_digests);
+    std::vector<std::uint32_t> start_page_counts{0};
+    for (std::uint32_t page_count = 1; page_count <= taken_pages; page_count++) {
+        if (this->can_start(request, pages, page_count)) {
+            start_page_counts.push_back(page_count);
+        }
+    }
+
     if (read_keys.empty()) {
-        co_return {};
+        co_return start_page_counts;
     }
     std::expected<void, retry_error<block_store::block_store_io_error>> read = co_await retry(
         this->store_retry_policy,
@@ -423,7 +539,77 @@ block_manager::implementation_type::add_request(
         list.stored[index] = true;
         this->cache.insert(read_keys[i], static_cast<ptr_type>(list.block_ptrs[index]));
     }
-    co_return {};
+    co_return start_page_counts;
+}
+
+void block_manager::implementation_type::release_hot_pages(request_id_type request_id, std::uint32_t kept_page_count) {
+    request_type& request = this->find_request(request_id);
+    assert(request.open_steps.empty());
+    assert(request.complete_pages == request.next_page);
+    const std::uint64_t start_page = request.complete_pages + kept_page_count;
+    const auto remove_entries_if = [this](block_list_type& list, const auto& removed) {
+        std::size_t kept_count = 0;
+        for (std::size_t index = 0; index < list.block_ptrs.size(); index++) {
+            if (removed(list.pages[index])) {
+                this->cache.release(static_cast<ptr_type>(list.block_ptrs[index]));
+                continue;
+            }
+            list.block_ptrs[kept_count] = list.block_ptrs[index];
+            list.block_keys[kept_count] = list.block_keys[index];
+            list.pages[kept_count] = list.pages[index];
+            list.stored[kept_count] = list.stored[index];
+            kept_count++;
+        }
+        list.block_ptrs.resize(kept_count);
+        list.block_keys.resize(kept_count);
+        list.pages.resize(kept_count);
+        list.stored.resize(kept_count);
+    };
+
+    for (const std::size_t position : this->every_page_layout_positions) {
+        remove_entries_if(request.lists[position], [start_page](const std::optional<std::uint64_t>& page) {
+            return page.has_value() && *page >= start_page;
+        });
+    }
+    for (std::size_t w = 0; w < this->sliding_window_layout_positions.size(); w++) {
+        const std::uint64_t first_page = this->first_window_page(
+            start_page * this->page_size,
+            this->sliding_windows[w]
+        );
+        remove_entries_if(
+            request.lists[this->sliding_window_layout_positions[w]],
+            [start_page, first_page](const std::optional<std::uint64_t>& page) {
+                return *page >= start_page || *page < first_page;
+            }
+        );
+    }
+    const std::optional<std::uint64_t> page_end_page = kept_page_count == 0
+        ? std::nullopt
+        : std::optional<std::uint64_t>(start_page - 1);
+    for (const std::size_t position : this->recurrent_state_layout_positions) {
+        block_list_type& list = request.lists[position];
+        std::optional<std::size_t> kept_index;
+        for (std::size_t index = this->max_decode_tokens; index < list.block_ptrs.size(); index++) {
+            if (list.pages[index] == page_end_page) {
+                kept_index = index;
+            } else {
+                this->cache.release(static_cast<ptr_type>(list.block_ptrs[index]));
+            }
+        }
+        if (kept_index.has_value()) {
+            list.block_ptrs[this->max_decode_tokens] = list.block_ptrs[*kept_index];
+            list.block_keys[this->max_decode_tokens] = list.block_keys[*kept_index];
+            list.pages[this->max_decode_tokens] = std::nullopt;
+            list.stored[this->max_decode_tokens] = list.stored[*kept_index];
+        }
+        const std::size_t kept_count = this->max_decode_tokens + (kept_index.has_value() ? 1 : 0);
+        list.block_ptrs.resize(kept_count);
+        list.block_keys.resize(kept_count);
+        list.pages.resize(kept_count);
+        list.stored.resize(kept_count);
+    }
+    request.complete_pages = start_page;
+    request.next_page = start_page;
 }
 
 std::expected<block_manager::new_block_list, block_manager::allocation_error>
@@ -647,15 +833,23 @@ block_manager::block_manager(
 
 block_manager::~block_manager() = default;
 
-task<std::expected<void, std::variant<block_manager::allocation_error, block_store::block_store_io_error>>>
+task<std::expected<
+    std::vector<std::uint32_t>,
+    std::variant<block_manager::allocation_error, block_store::block_store_io_error>>>
 block_manager::add_request(
     request_id_type request_id,
     const block_store::lease& lease,
     std::span<const std::vector<block_key>> block_keys,
     std::uint64_t token_count,
+    std::span<const digest> hot_page_digests,
     std::stop_token cancellation
 ) {
-    return this->implementation->add_request(request_id, lease, block_keys, token_count, std::move(cancellation));
+    return this->implementation
+        ->add_request(request_id, lease, block_keys, token_count, hot_page_digests, std::move(cancellation));
+}
+
+void block_manager::release_hot_pages(request_id_type request_id, std::uint32_t kept_page_count) {
+    this->implementation->release_hot_pages(request_id, kept_page_count);
 }
 
 std::expected<block_manager::new_block_list, block_manager::allocation_error> block_manager::allocate_blocks(

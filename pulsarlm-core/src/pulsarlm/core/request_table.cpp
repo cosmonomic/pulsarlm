@@ -162,6 +162,7 @@ device_array<request_params> make_initial_params(std::size_t size, at::Device de
         .max_generated_tokens = 0,
         .cycle_tokens = 1,
         .mass_tokens = 0,
+        .mass_start_position = 0,
         .min_samples = 0,
         .threshold_quantile = -std::numeric_limits<double>::infinity(),
         .attention_mass_decay = 0.0,
