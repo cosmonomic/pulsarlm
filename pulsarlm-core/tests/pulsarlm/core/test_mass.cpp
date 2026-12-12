@@ -10,6 +10,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -77,6 +78,7 @@ struct mass_request {
     std::int64_t history_position;
     std::int64_t cycle_tokens;
     std::int64_t mass_tokens;
+    std::int64_t mass_start_position;
     double threshold_quantile;
     double decay;
     std::vector<std::int32_t> block_counts;  // [layouts]
@@ -87,9 +89,16 @@ std::int64_t window_start(const mass_request& request) {
     return cycle_end - request.mass_tokens;
 }
 
+/*!
+ * @return The history position of the first token whose mass the request accumulates in its cycle.
+ */
+std::int64_t mass_start(const mass_request& request) {
+    return std::max(window_start(request), request.mass_start_position);
+}
+
 bool takes_part(const mass_request& request) {
     return request.threshold_quantile > no_threshold &&
-        request.history_position + request.kept_tokens > window_start(request);
+        request.history_position + request.kept_tokens > mass_start(request);
 }
 
 /*!
@@ -99,7 +108,8 @@ std::int64_t decay_tokens(const mass_request& request) {
     const std::int64_t h = request.history_position;
     const std::int64_t w = window_start(request);
     const std::int64_t cycle_start = w + request.mass_tokens - request.cycle_tokens;
-    return h + request.kept_tokens - (h > w ? h : cycle_start);
+    const std::int64_t first_position = std::max(h, request.mass_start_position);
+    return h + request.kept_tokens - (first_position > w ? first_position : cycle_start);
 }
 
 /*!
@@ -287,6 +297,7 @@ class mass_setup {
         );
         params.cycle_tokens = static_cast<std::uint64_t>(request.cycle_tokens);
         params.mass_tokens = static_cast<std::uint64_t>(request.mass_tokens);
+        params.mass_start_position = static_cast<std::uint64_t>(request.mass_start_position);
         params.threshold_quantile = request.threshold_quantile;
         params.attention_mass_decay = request.decay;
         upload_request_params(this->table, static_cast<std::uint32_t>(request_slot), params);
@@ -437,6 +448,7 @@ mass_request prefill_chunk(std::int32_t input_tokens, std::int64_t history_posit
         .history_position = history_position,
         .cycle_tokens = 16,
         .mass_tokens = 8,
+        .mass_start_position = 0,
         .threshold_quantile = 0.0,
         .decay = 0.25,
         .block_counts = {3, 2, 3},
@@ -452,6 +464,7 @@ mass_request table_token_request(std::int32_t input_tokens, std::int32_t kept_to
         .history_position = history_position,
         .cycle_tokens = 16,
         .mass_tokens = 8,
+        .mass_start_position = 0,
         .threshold_quantile = 0.5,
         .decay = 0.125,
         .block_counts = {2, 1, 4},
@@ -617,6 +630,83 @@ TEST_CASE("the entries of the blocks at and after the block counts stay 0") {
     for (std::int64_t column = 4 + 1; column < 8; column++) {
         REQUIRE(bits(norms[column]) == 0);
     }
+}
+
+TEST_CASE("a request whose kept tokens end at its mass_start_position keeps its accumulated mass bitwise") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    mass_request request = prefill_chunk(5, 8);
+    request.mass_start_position = 13;
+    REQUIRE_FALSE(takes_part(request));
+    mass_setup setup({request}, 16);
+    const std::vector<std::uint32_t> sums_before = bit_patterns(setup.mass_sums());
+    const std::vector<std::uint32_t> norms_before = bit_patterns(setup.mass_norms());
+
+    setup.run();
+
+    REQUIRE((bit_patterns(setup.mass_sums()) == sums_before));
+    REQUIRE((bit_patterns(setup.mass_norms()) == norms_before));
+}
+
+TEST_CASE("the accumulated mass decays from the mass_start_position when it is inside the mass window") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+
+    SECTION("a prefill chunk that starts before the mass_start_position") {
+        mass_request request = prefill_chunk(5, 8);
+        request.mass_start_position = 10;
+        REQUIRE(decay_tokens(request) == 3);
+        mass_setup setup({request}, 17);
+        require_reference(setup);
+    }
+    SECTION("a request that reads its token of the table after the mass_start_position decays over its kept tokens") {
+        mass_request request = table_token_request(3, 2, 12);
+        request.mass_start_position = 10;
+        REQUIRE(decay_tokens(request) == 2);
+        mass_setup setup({request}, 18);
+        require_reference(setup);
+    }
+}
+
+TEST_CASE("a mass_start_position before the window start gives the table of a request without one") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const mass_request without_start = prefill_chunk(5, 6);
+    mass_request with_start = without_start;
+    with_start.mass_start_position = 4;
+    REQUIRE(decay_tokens(with_start) == 11);
+    mass_setup first({without_start}, 19);
+    mass_setup second({with_start}, 19);
+
+    first.run();
+    second.run();
+
+    REQUIRE((bit_patterns(first.mass_sums()) == bit_patterns(second.mass_sums())));
+    REQUIRE((bit_patterns(first.mass_norms()) == bit_patterns(second.mass_norms())));
+}
+
+TEST_CASE(
+    "a request that resumes before its mass_start_position inside the mass window accumulates the mass of a request "
+    "that computed every token"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const mass_request continued = prefill_chunk(4, 10);
+    mass_request resumed = prefill_chunk(6, 8);
+    resumed.mass_start_position = 10;
+    REQUIRE(decay_tokens(resumed) == decay_tokens(continued));
+    mass_setup continued_setup({continued}, 20);
+    mass_setup resumed_setup({resumed}, 20);
+
+    continued_setup.run();
+    resumed_setup.run();
+
+    REQUIRE((bit_patterns(resumed_setup.mass_sums()) == bit_patterns(continued_setup.mass_sums())));
+    REQUIRE((bit_patterns(resumed_setup.mass_norms()) == bit_patterns(continued_setup.mass_norms())));
 }
 
 TEST_CASE("two runs of the same step give bitwise equal tables") {

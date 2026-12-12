@@ -94,10 +94,11 @@ batch make_reference_batch(const request_table& table, const queue_step_params& 
         const std::int64_t h = history_positions[request_slot];
         const auto c = static_cast<std::int64_t>(params[request_slot].cycle_tokens);
         const std::int64_t window_start = (h / c + 1) * c - static_cast<std::int64_t>(params[request_slot].mass_tokens);
+        const auto mass_start_position = static_cast<std::int64_t>(params[request_slot].mass_start_position);
         const double a = params[request_slot].attention_mass_decay;
         if (p >= request_offsets[requests] ||
             params[request_slot].threshold_quantile == -std::numeric_limits<double>::infinity() ||
-            h + i < window_start) {
+            h + i < std::max(window_start, mass_start_position)) {
             request_mass_weights.push_back(0.0F);
         } else if (reads_table_tokens[r]) {
             request_mass_weights.push_back(1.0F);
@@ -267,6 +268,12 @@ void set_mass_policy(
     params.mass_tokens = mass_tokens;
     params.threshold_quantile = 0.0;
     params.attention_mass_decay = a;
+    upload_request_params(table, request_slot, params);
+}
+
+void set_mass_start_position(request_table& table, std::uint32_t request_slot, std::uint64_t mass_start_position) {
+    request_params params = download_request_params(table)[request_slot];
+    params.mass_start_position = mass_start_position;
     upload_request_params(table, request_slot, params);
 }
 
@@ -658,6 +665,66 @@ TEST_CASE("a mass window of a whole cycle gives every input token of the cycle i
 
     for (std::int64_t i = 0; i < 5; i++) {
         REQUIRE(close_weight(weights[i], prefill_weight(0.5, 5, i)));
+    }
+}
+
+TEST_CASE("the input tokens of a prefill chunk before the mass_start_position have weight 0 inside the mass window") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    request_table table = make_step_table();
+    set_mass_policy(table, 2, 40, 16, 0.25);
+    set_mass_start_position(table, 2, 32);
+
+    const std::vector<float> weights = mass_weights(table, make_prefill_chunk_of_request_2());
+
+    REQUIRE(weights[0] == 0.0F);
+    REQUIRE(weights[1] == 0.0F);
+    for (std::int64_t i = 2; i < 5; i++) {
+        REQUIRE(close_weight(weights[i], prefill_weight(0.25, 5, i)));
+    }
+}
+
+TEST_CASE("a mass_start_position before the window start leaves the weights of a prefill chunk unchanged") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    request_table table = make_step_table();
+    set_mass_policy(table, 2, 35, 3, 0.25);
+    set_mass_start_position(table, 2, 31);
+
+    const std::vector<float> weights = mass_weights(table, make_prefill_chunk_of_request_2());
+
+    REQUIRE(weights[0] == 0.0F);
+    REQUIRE(weights[1] == 0.0F);
+    for (std::int64_t i = 2; i < 5; i++) {
+        REQUIRE(close_weight(weights[i], prefill_weight(0.25, 5, i)));
+    }
+}
+
+TEST_CASE("a request that reads its token of the table has weight 0 before its mass_start_position") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    request_table table = make_step_table();
+    set_mass_policy(table, 1, 24, 8, 0.25);
+
+    SECTION("at the mass_start_position") {
+        set_mass_start_position(table, 1, 20);
+        const std::vector<float> weights = mass_weights(table, make_table_token_request_1(2));
+        REQUIRE(weights[0] == 1.0F);
+        REQUIRE(weights[1] == 1.0F);
+    }
+    SECTION("one token before the mass_start_position") {
+        set_mass_start_position(table, 1, 21);
+        const std::vector<float> weights = mass_weights(table, make_table_token_request_1(2));
+        REQUIRE(weights[0] == 0.0F);
+        REQUIRE(weights[1] == 1.0F);
+    }
+    SECTION("with every input token before the mass_start_position") {
+        set_mass_start_position(table, 1, 22);
+        const std::vector<float> weights = mass_weights(table, make_table_token_request_1(2));
+        REQUIRE((weights == std::vector<float>(8, 0.0F)));
     }
 }
 

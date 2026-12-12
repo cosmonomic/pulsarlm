@@ -528,6 +528,7 @@ void set_policy(
             .max_generated_tokens = 0,
             .cycle_tokens = cycle_tokens,
             .mass_tokens = cycle_tokens,
+            .mass_start_position = 0,
             .min_samples = min_samples,
             .threshold_quantile = threshold_quantile,
             .attention_mass_decay = 0.5,

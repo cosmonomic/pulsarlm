@@ -29,7 +29,8 @@ namespace {
 
 using core::block_manager;
 using io_error_type = block_store::block_store_io_error;
-using add_result_type = std::expected<void, std::variant<block_manager::allocation_error, io_error_type>>;
+using page_counts_type = std::vector<std::uint32_t>;
+using add_result_type = std::expected<page_counts_type, std::variant<block_manager::allocation_error, io_error_type>>;
 using allocation_result_type = std::expected<block_manager::new_block_list, block_manager::allocation_error>;
 using store_result_type = std::expected<void, io_error_type>;
 
@@ -244,6 +245,9 @@ class manager_fixture {
     block_manager manager;
 
     manager_fixture()
+    : manager_fixture(capacity_bytes()) {}
+
+    explicit manager_fixture(std::size_t manager_capacity_bytes)
     : layouts(manager_descriptors()),
       released_keys(),
       back(),
@@ -256,7 +260,7 @@ class manager_fixture {
           core::testing::device,
           layouts,
           manager_shape(),
-          capacity_bytes(),
+          manager_capacity_bytes,
           front,
           gpu_stream(),
           single_attempt()
@@ -268,8 +272,9 @@ class manager_fixture {
 
 task<void> add_empty(block_manager& manager, block_manager::request_id_type id, const block_store::lease& lease) {
     const std::vector<std::vector<block_key>> lists = no_keys();
-    const add_result_type added = co_await manager.add_request(id, lease, lists, 0, std::stop_token{});
+    const add_result_type added = co_await manager.add_request(id, lease, lists, 0, {}, std::stop_token{});
     REQUIRE(added.has_value());
+    REQUIRE((*added == page_counts_type{0}));
 }
 
 task<void> request_without_state(manager_fixture& f) {
@@ -295,7 +300,7 @@ task<void> hot_keys_read_nothing(manager_fixture& f) {
     const core::block_cache::statistics_type before = f.manager.statistics();
 
     const std::vector<std::vector<block_key>> lists = page_keys(1);
-    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, {}, std::stop_token{});
     REQUIRE(added.has_value());
 
     REQUIRE(store_reads(f.front) == 0);
@@ -326,7 +331,7 @@ task<void> cold_keys_read_from_store(manager_fixture& f) {
     const std::uint64_t hits_before = f.front.statistics().block_hits;
 
     const std::vector<std::vector<block_key>> lists = page_keys(5);
-    const add_result_type added = co_await f.manager.add_request(1, a, lists, 4, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(1, a, lists, 4, {}, std::stop_token{});
     REQUIRE(added.has_value());
     REQUIRE(f.front.statistics().block_hits == hits_before + 4);
 
@@ -340,7 +345,7 @@ task<void> cold_keys_read_from_store(manager_fixture& f) {
     REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(5, recurrent_layout));
 
     const std::uint64_t reads_before = store_reads(f.front);
-    const add_result_type second = co_await f.manager.add_request(2, a, lists, 4, std::stop_token{});
+    const add_result_type second = co_await f.manager.add_request(2, a, lists, 4, {}, std::stop_token{});
     REQUIRE(second.has_value());
     REQUIRE(store_reads(f.front) == reads_before);
     for (const std::uint32_t layout : page_layouts) {
@@ -359,7 +364,7 @@ task<void> recurrent_key_follows_decode_blocks(manager_fixture& f) {
 
     std::vector<std::vector<block_key>> lists = no_keys();
     lists[2].push_back(key(7, recurrent_layout));
-    const add_result_type added = co_await f.manager.add_request(1, a, lists, 4, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(1, a, lists, 4, {}, std::stop_token{});
     REQUIRE(added.has_value());
 
     const std::vector<std::int64_t> list = ptrs(f.manager, 1, recurrent_layout);
@@ -407,7 +412,7 @@ task<void> failing_read_leaves_no_request(manager_fixture& f) {
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
     std::vector<std::vector<block_key>> lists = no_keys();
     lists[0].push_back(lost);
-    const add_result_type added = co_await f.manager.add_request(1, a, lists, 4, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(1, a, lists, 4, {}, std::stop_token{});
     REQUIRE(!added.has_value());
     REQUIRE(std::holds_alternative<io_error_type>(added.error()));
     const io_error_type& error = std::get<io_error_type>(added.error());
@@ -427,7 +432,7 @@ task<void> add_that_does_not_fit(manager_fixture& f) {
     for (std::uint64_t page = 0; page < 25; page++) {
         lists[1].push_back(key(page, wide_kv_layout));
     }
-    const add_result_type added = co_await f.manager.add_request(1, a, lists, 25 * page_size, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(1, a, lists, 25 * page_size, {}, std::stop_token{});
     REQUIRE(!added.has_value());
     REQUIRE(std::holds_alternative<block_manager::allocation_error>(added.error()));
     REQUIRE(
@@ -578,7 +583,7 @@ task<void> completed_page_gets_keys(manager_fixture& f) {
     }
 
     const std::vector<std::vector<block_key>> lists = page_keys(1);
-    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, {}, std::stop_token{});
     REQUIRE(added.has_value());
     REQUIRE(store_reads(f.front) == 0);
     for (const std::uint32_t layout : page_layouts) {
@@ -820,7 +825,7 @@ task<void> removed_request_releases_blocks(manager_fixture& f) {
     REQUIRE(f.manager.statistics().referenced_blocks == referenced_before);
 
     const std::vector<std::vector<block_key>> lists = page_keys(1);
-    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, {}, std::stop_token{});
     REQUIRE(added.has_value());
     REQUIRE(store_reads(f.front) == 0);
     for (std::size_t i = 0; i < page_layouts.size(); i++) {
@@ -980,7 +985,7 @@ task<void> removed_block_stays_hot(manager_fixture& f) {
 
     std::vector<std::vector<block_key>> lists = no_keys();
     lists[0].push_back(key(1, kv_layout));
-    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, {}, std::stop_token{});
     REQUIRE(added.has_value());
 
     REQUIRE(store_reads(f.front) == 0);
@@ -1113,6 +1118,347 @@ task<void> step_after_removal(manager_fixture& f) {
     REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(6, recurrent_layout));
 }
 
+/*!
+ * @brief Adds the request id without a stored state to manager, which has layout_count layouts, with the hot pages of
+ * hot_page_digests.
+ * @return The page counts of add_request.
+ */
+task<page_counts_type> add_with_hot_pages(
+    block_manager& manager,
+    block_manager::request_id_type id,
+    const block_store::lease& lease,
+    std::size_t layout_count,
+    std::span<const digest> hot_page_digests
+) {
+    const std::vector<std::vector<block_key>> lists(layout_count);
+    add_result_type added = co_await manager.add_request(id, lease, lists, 0, hot_page_digests, std::stop_token{});
+    REQUIRE(added.has_value());
+    co_return std::move(*added);
+}
+
+/*!
+ * @return The first count entries of list.
+ */
+std::vector<std::int64_t> first_ptrs(const std::vector<std::int64_t>& list, std::size_t count) {
+    return std::vector<std::int64_t>(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(count));
+}
+
+class kv_fixture {
+  public:
+    std::vector<block_descriptor> layouts;
+    std::vector<block_key> released_keys;
+    memory_block_store back;
+    host_block_store front;
+    block_manager manager;
+
+    kv_fixture()
+    : layouts({kv_block_descriptor{.bytes = layout_bytes(kv_layout), .layout_id = kv_layout, .query_heads = 1}}),
+      released_keys(),
+      back(),
+      front(
+          layouts,
+          8 * core::testing::host_slab_bytes(),
+          std::make_unique<release_recording_block_store>(back, this->released_keys)
+      ),
+      manager(
+          core::testing::device,
+          layouts,
+          manager_shape(),
+          capacity_bytes(),
+          front,
+          gpu_stream(),
+          single_attempt()
+      ) {
+        REQUIRE(check_block_descriptors(this->layouts));
+    }
+};
+
+task<void> kv_hot_pages_end_at_first_page_without_hot_block(kv_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    const std::vector<digest> computed{page_digest(1), page_digest(2), page_digest(3)};
+    const page_counts_type first_counts = co_await add_with_hot_pages(f.manager, 1, a, 1, {});
+    REQUIRE((first_counts == page_counts_type{0}));
+    step_one(f.manager, 1, a, 0, 12, computed);
+    const std::vector<std::int64_t> first_list = ptrs(f.manager, 1, kv_layout);
+
+    const std::vector<digest> hot{page_digest(1), page_digest(2), page_digest(9), page_digest(3)};
+    const page_counts_type counts = co_await add_with_hot_pages(f.manager, 2, a, 1, hot);
+
+    REQUIRE((counts == page_counts_type{0, 1, 2}));
+    REQUIRE(store_reads(f.front) == 0);
+    f.manager.release_hot_pages(2, 2);
+    REQUIRE((ptrs(f.manager, 2, kv_layout) == first_ptrs(first_list, 2)));
+    REQUIRE(
+        (keys(f.manager, 2, kv_layout) == std::vector<std::optional<block_key>>{key(1, kv_layout), key(2, kv_layout)})
+    );
+
+    const block_manager::new_block_list next = step_one(f.manager, 2, a, 8, 4, {page_digest(13)});
+    REQUIRE((next.appended_pages == std::vector<std::uint64_t>{2}));
+    REQUIRE(
+        (keys(f.manager, 2, kv_layout) ==
+         std::vector<std::optional<block_key>>{key(1, kv_layout), key(2, kv_layout), key(13, kv_layout)})
+    );
+    REQUIRE(store_reads(f.front) == 0);
+}
+
+/*!
+ * @brief Request 3 computes the pages of page_digest(1) and page_digest(2) in one step and keeps the page-end block of
+ * page_digest(2). Request 1 then computes the same pages in one step and the page of page_digest(3) in another step,
+ * and keeps the page-end block of page_digest(3). No request computes a page-end block of page_digest(1).
+ */
+task<void> recurrent_page_end_blocks_decide_page_counts(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    co_await add_empty(f.manager, 3, a);
+    step_one(f.manager, 3, a, 0, 8, {page_digest(1), page_digest(2)});
+    REQUIRE(keys(f.manager, 3, recurrent_layout)[max_decode_tokens] == key(2, recurrent_layout));
+    co_await add_empty(f.manager, 1, a);
+    step_one(f.manager, 1, a, 0, 8, {page_digest(1), page_digest(2)});
+    step_one(f.manager, 1, a, 8, 4, {page_digest(3)});
+    REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(3, recurrent_layout));
+    const std::vector<std::vector<std::int64_t>> first_lists = list_ptrs(f.manager, 3);
+
+    const std::vector<digest> hot{page_digest(1), page_digest(2), page_digest(3)};
+    const page_counts_type counts = co_await add_with_hot_pages(f.manager, 2, a, all_layouts.size(), hot);
+
+    REQUIRE((counts == page_counts_type{0, 2, 3}));
+    REQUIRE(store_reads(f.front) == 0);
+    f.manager.release_hot_pages(2, 2);
+    for (std::size_t position = 0; position < all_layouts.size(); position++) {
+        if (all_layouts[position] == recurrent_layout) {
+            continue;
+        }
+        REQUIRE((ptrs(f.manager, 2, all_layouts[position]) == first_ptrs(first_lists[position], 2)));
+    }
+    REQUIRE(ptrs(f.manager, 2, recurrent_layout).size() == max_decode_tokens + 1);
+    const std::vector<std::optional<block_key>> expected_recurrent_keys{
+        std::nullopt,
+        std::nullopt,
+        key(2, recurrent_layout)
+    };
+    REQUIRE((keys(f.manager, 2, recurrent_layout) == expected_recurrent_keys));
+    REQUIRE(
+        ptrs(f.manager, 2, recurrent_layout)[max_decode_tokens] ==
+        ptrs(f.manager, 3, recurrent_layout)[max_decode_tokens]
+    );
+
+    const block_manager::new_block_list next = step_one(f.manager, 2, a, 8, 4, {page_digest(3)});
+    REQUIRE((next.appended_pages == std::vector<std::uint64_t>{2, 2, 2}));
+    REQUIRE(keys(f.manager, 2, recurrent_layout)[max_decode_tokens] == key(3, recurrent_layout));
+    REQUIRE(store_reads(f.front) == 0);
+}
+
+/*!
+ * @brief 16 slabs contain the blocks of the requests of a test in which several requests keep page-end blocks.
+ */
+std::size_t three_request_capacity_bytes() {
+    return 16 * core::testing::slab_bytes();
+}
+
+/*!
+ * @brief Runs the requests 4, 3 and 1, in that order, which compute the pages of page_digest(1) to page_digest(1),
+ * page_digest(2) and page_digest(3), one page per step. Afterwards the page-end block of the recurrent layout of each
+ * of the three pages is the state block of one of the requests and has the key of its page.
+ */
+task<void> compute_pages_in_three_requests(manager_fixture& f, const block_store::lease& lease) {
+    const std::vector<block_manager::request_id_type> ids{4, 3, 1};
+    for (std::uint64_t pages = 1; pages <= 3; pages++) {
+        const block_manager::request_id_type id = ids[pages - 1];
+        co_await add_empty(f.manager, id, lease);
+        for (std::uint64_t page = 0; page < pages; page++) {
+            step_one(f.manager, id, lease, page * page_size, page_size, {page_digest(page + 1)});
+        }
+        REQUIRE(keys(f.manager, id, recurrent_layout)[max_decode_tokens] == key(pages, recurrent_layout));
+    }
+}
+
+task<void> hot_pages_follow_stored_state(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    co_await compute_pages_in_three_requests(f, a);
+
+    const std::vector<std::vector<block_key>> lists = page_keys(1);
+    const std::vector<digest> hot{page_digest(2), page_digest(3)};
+    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, hot, std::stop_token{});
+
+    REQUIRE(added.has_value());
+    REQUIRE((*added == page_counts_type{0, 1, 2}));
+    REQUIRE(store_reads(f.front) == 0);
+    f.manager.release_hot_pages(2, 1);
+    for (const std::uint32_t layout : page_layouts) {
+        REQUIRE((keys(f.manager, 2, layout) == std::vector<std::optional<block_key>>{key(1, layout), key(2, layout)}));
+    }
+    REQUIRE(keys(f.manager, 2, recurrent_layout)[max_decode_tokens] == key(2, recurrent_layout));
+    REQUIRE(
+        ptrs(f.manager, 2, recurrent_layout)[max_decode_tokens] ==
+        ptrs(f.manager, 3, recurrent_layout)[max_decode_tokens]
+    );
+}
+
+task<void> release_of_every_hot_page(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    co_await compute_pages_in_three_requests(f, a);
+    const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
+
+    const std::vector<digest> hot{page_digest(1), page_digest(2), page_digest(3)};
+    const page_counts_type counts = co_await add_with_hot_pages(f.manager, 2, a, all_layouts.size(), hot);
+    REQUIRE((counts == page_counts_type{0, 1, 2, 3}));
+    f.manager.release_hot_pages(2, 0);
+
+    REQUIRE(f.manager.statistics().referenced_blocks == referenced_before + max_decode_tokens);
+    for (const std::uint32_t layout : page_layouts) {
+        REQUIRE(f.manager.block_ptrs(2, layout).empty());
+    }
+    REQUIRE((keys(f.manager, 2, recurrent_layout) == std::vector<std::optional<block_key>>(max_decode_tokens)));
+    const block_manager::new_block_list next = step_one(f.manager, 2, a, 0, 4, {page_digest(11)});
+    REQUIRE((next.appended_pages == std::vector<std::uint64_t>{0, 0, 0}));
+    for (const std::uint32_t layout : page_layouts) {
+        REQUIRE((keys(f.manager, 2, layout) == std::vector<std::optional<block_key>>{key(11, layout)}));
+    }
+}
+
+task<void> hot_block_is_written_by_store_blocks(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    const block_store::lease b = f.front.open_lease();
+    co_await add_empty(f.manager, 1, a);
+    fill_and_complete(f, a, 4, {page_digest(1)});
+
+    const std::vector<digest> hot{page_digest(1)};
+    const page_counts_type counts = co_await add_with_hot_pages(f.manager, 2, b, all_layouts.size(), hot);
+    REQUIRE((counts == page_counts_type{0, 1}));
+    f.manager.release_hot_pages(2, 1);
+    const block_store::statistics_type before = f.front.statistics();
+
+    const store_result_type stored = co_await f.manager.store_blocks(2, b, std::stop_token{});
+
+    REQUIRE(stored.has_value());
+    REQUIRE(f.front.statistics().block_writes == before.block_writes + 4);
+    for (const std::uint32_t layout : all_layouts) {
+        const bool equal = co_await stored_block_contains_only(f.front, b, key(1, layout), 0x20 + layout);
+        REQUIRE(equal);
+    }
+}
+
+task<void> hot_block_written_for_another_lease_is_written_again(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    const block_store::lease b = f.front.open_lease();
+    co_await add_empty(f.manager, 1, a);
+    fill_and_complete(f, a, 4, {page_digest(1)});
+    const store_result_type first_stored = co_await f.manager.store_blocks(1, a, std::stop_token{});
+    REQUIRE(first_stored.has_value());
+
+    const std::vector<digest> hot{page_digest(1)};
+    const page_counts_type counts = co_await add_with_hot_pages(f.manager, 2, b, all_layouts.size(), hot);
+    REQUIRE((counts == page_counts_type{0, 1}));
+    f.manager.release_hot_pages(2, 1);
+    const block_store::statistics_type before = f.front.statistics();
+
+    const store_result_type stored = co_await f.manager.store_blocks(2, b, std::stop_token{});
+
+    REQUIRE(stored.has_value());
+    const block_store::statistics_type after = f.front.statistics();
+    REQUIRE(after.block_writes == before.block_writes);
+    REQUIRE(after.duplicate_block_writes == before.duplicate_block_writes + 4);
+    for (const std::uint32_t layout : all_layouts) {
+        const bool equal = co_await stored_block_contains_only(f.front, b, key(1, layout), 0x20 + layout);
+        REQUIRE(equal);
+    }
+}
+
+task<void> failed_read_with_hot_pages_leaves_no_request(manager_fixture& f) {
+    const block_key lost = key(9, kv_layout);
+    {
+        const block_store::lease writer = f.back.open_lease();
+        const std::vector<std::byte> content(layout_bytes(kv_layout), std::byte{0x19});
+        const std::vector<std::size_t> sizes{content.size()};
+        const std::vector<std::uintptr_t> sources{reinterpret_cast<std::uintptr_t>(content.data())};
+        const store_result_type written = co_await f.back.write_blocks(
+            writer,
+            std::span<const block_key>(&lost, 1),
+            sizes,
+            sources,
+            std::nullopt,
+            std::stop_token{}
+        );
+        REQUIRE(written.has_value());
+        const store_result_type stored = co_await f.back.write_state(
+            writer,
+            page_digest(9),
+            record(1),
+            std::span<const block_key>(&lost, 1),
+            std::stop_token{}
+        );
+        REQUIRE(stored.has_value());
+    }
+    const block_store::lease a = f.front.open_lease();
+    const std::vector<digest> state_digests{page_digest(9)};
+    const auto found = co_await f.front.find_state(a, state_digests, std::stop_token{});
+    REQUIRE(found.has_value());
+    REQUIRE(found->has_value());
+    f.back.lose_block(lost);
+    co_await add_empty(f.manager, 1, a);
+    step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
+    const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
+
+    std::vector<std::vector<block_key>> lists = no_keys();
+    lists[0].push_back(lost);
+    const std::vector<digest> hot{page_digest(1)};
+    const add_result_type failed = co_await f.manager.add_request(2, a, lists, 4, hot, std::stop_token{});
+
+    REQUIRE(!failed.has_value());
+    REQUIRE(std::holds_alternative<io_error_type>(failed.error()));
+    REQUIRE(std::get<io_error_type>(failed.error()).cause == io_error_type::cause_type::store_error);
+    REQUIRE(f.manager.statistics().referenced_blocks == referenced_before);
+    const page_counts_type counts = co_await add_with_hot_pages(f.manager, 2, a, all_layouts.size(), hot);
+    REQUIRE((counts == page_counts_type{0, 1}));
+}
+
+task<void> cancelled_read_with_hot_pages_leaves_no_request(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    const bool written = co_await write_stored_block(f.front, a, key(5, kv_layout), 0x51);
+    REQUIRE(written);
+    co_await add_empty(f.manager, 1, a);
+    step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
+    const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
+
+    std::vector<std::vector<block_key>> lists = no_keys();
+    lists[0].push_back(key(5, kv_layout));
+    const std::vector<digest> hot{page_digest(1)};
+    std::stop_source cancellation;
+    cancellation.request_stop();
+    const add_result_type cancelled = co_await f.manager.add_request(2, a, lists, 4, hot, cancellation.get_token());
+
+    REQUIRE(!cancelled.has_value());
+    REQUIRE(std::holds_alternative<io_error_type>(cancelled.error()));
+    REQUIRE(std::get<io_error_type>(cancelled.error()).cause == io_error_type::cause_type::cancelled);
+    REQUIRE(f.manager.statistics().referenced_blocks == referenced_before);
+    const page_counts_type counts = co_await add_with_hot_pages(f.manager, 2, a, all_layouts.size(), hot);
+    REQUIRE((counts == page_counts_type{0, 1}));
+}
+
+task<void> failed_add_with_hot_pages_leaves_no_request(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    co_await add_empty(f.manager, 1, a);
+    step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
+    const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
+
+    std::vector<std::vector<block_key>> lists = no_keys();
+    for (std::uint64_t page = 0; page < 25; page++) {
+        lists[1].push_back(key(page + 100, wide_kv_layout));
+    }
+    const std::vector<digest> hot{page_digest(1)};
+    const add_result_type failed = co_await f.manager.add_request(2, a, lists, 25 * page_size, hot, std::stop_token{});
+
+    REQUIRE(!failed.has_value());
+    REQUIRE(std::holds_alternative<block_manager::allocation_error>(failed.error()));
+    REQUIRE(
+        std::get<block_manager::allocation_error>(failed.error()).cause ==
+        block_manager::allocation_error::cause_type::no_free_block
+    );
+    REQUIRE(f.manager.statistics().referenced_blocks == referenced_before);
+    REQUIRE(store_reads(f.front) == 0);
+    const page_counts_type counts = co_await add_with_hot_pages(f.manager, 2, a, all_layouts.size(), hot);
+    REQUIRE((counts == page_counts_type{0, 1}));
+}
+
 constexpr std::uint32_t short_window_layout = 20;
 constexpr std::uint32_t page_window_layout = 21;
 constexpr std::size_t short_window = 6;
@@ -1185,8 +1531,9 @@ class window_fixture {
 task<void>
 add_empty_window_request(block_manager& manager, block_manager::request_id_type id, const block_store::lease& lease) {
     const std::vector<std::vector<block_key>> lists(3);
-    const add_result_type added = co_await manager.add_request(id, lease, lists, 0, std::stop_token{});
+    const add_result_type added = co_await manager.add_request(id, lease, lists, 0, {}, std::stop_token{});
     REQUIRE(added.has_value());
+    REQUIRE((*added == page_counts_type{0}));
 }
 
 /*!
@@ -1356,7 +1703,7 @@ task<void> dropped_block_is_released_and_stays_hot(window_fixture& f) {
 
     std::vector<std::vector<block_key>> lists(3);
     lists[1].push_back(key(0, short_window_layout));
-    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(2, a, lists, 4, {}, std::stop_token{});
     REQUIRE(added.has_value());
     REQUIRE(store_reads(f.front) == 0);
     REQUIRE((ptrs(f.manager, 2, short_window_layout) == std::vector<std::int64_t>{short_page_0}));
@@ -1380,7 +1727,7 @@ task<void> stored_window_list_drops_its_first_pages(window_fixture& f) {
             REQUIRE(written);
         }
     }
-    const add_result_type added = co_await f.manager.add_request(1, a, lists, 5 * page_size, std::stop_token{});
+    const add_result_type added = co_await f.manager.add_request(1, a, lists, 5 * page_size, {}, std::stop_token{});
     REQUIRE(added.has_value());
     const std::vector<std::int64_t> short_before = ptrs(f.manager, 1, short_window_layout);
     const std::vector<std::int64_t> page_before = ptrs(f.manager, 1, page_window_layout);
@@ -1478,6 +1825,51 @@ task<void> drop_and_eviction_in_one_step(window_fixture& f) {
              key(1, kv_layout),
              key(2, short_window_layout)
          })
+    );
+}
+
+task<void> window_hot_pages_need_the_blocks_inside_the_window(window_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    std::vector<std::vector<block_key>> lists(3);
+    for (std::uint64_t page = 0; page < 5; page++) {
+        lists[0].push_back(key(page, kv_layout));
+    }
+    for (std::uint64_t page = 2; page < 5; page++) {
+        lists[1].push_back(key(page, short_window_layout));
+    }
+    for (std::uint64_t page = 3; page < 5; page++) {
+        lists[2].push_back(key(page, page_window_layout));
+    }
+    for (const std::vector<block_key>& list : lists) {
+        for (const block_key& k : list) {
+            const bool written = co_await write_stored_block(f.front, a, k, 0x30);
+            REQUIRE(written);
+        }
+    }
+    const add_result_type first = co_await f.manager.add_request(1, a, lists, 5 * page_size, {}, std::stop_token{});
+    REQUIRE(first.has_value());
+    const std::uint64_t reads_before = store_reads(f.front);
+    const std::vector<std::int64_t> kv_list = ptrs(f.manager, 1, kv_layout);
+    const std::vector<std::int64_t> short_list = ptrs(f.manager, 1, short_window_layout);
+    const std::vector<std::int64_t> page_list = ptrs(f.manager, 1, page_window_layout);
+
+    const std::vector<digest> hot{page_digest(0), page_digest(1), page_digest(2), page_digest(3), page_digest(4)};
+    const page_counts_type counts = co_await add_with_hot_pages(f.manager, 2, a, 3, hot);
+
+    REQUIRE((counts == page_counts_type{0, 5}));
+    REQUIRE(store_reads(f.front) == reads_before);
+    f.manager.release_hot_pages(2, 5);
+    REQUIRE((ptrs(f.manager, 2, kv_layout) == kv_list));
+    REQUIRE((ptrs(f.manager, 2, short_window_layout) == std::vector<std::int64_t>{short_list[1], short_list[2]}));
+    REQUIRE((ptrs(f.manager, 2, page_window_layout) == page_list));
+
+    REQUIRE(passed_blocks(5 * page_size, short_window, 3) == 0);
+    REQUIRE(passed_blocks(5 * page_size, page_window, 3) == 0);
+    const block_manager::new_block_list next = step_window_request(f.manager, 2, a, 5 * page_size, 1, 1, {0, 0});
+    REQUIRE((next.appended_pages == std::vector<std::uint64_t>{5, 5, 5}));
+    REQUIRE(
+        (ptrs(f.manager, 2, short_window_layout) ==
+         std::vector<std::int64_t>{short_list[1], short_list[2], next.appended_block_ptrs[1]})
     );
 }
 
@@ -1802,6 +2194,89 @@ TEST_CASE("complete_step removes the dropped sliding window blocks and the block
     }
     window_fixture f;
     run(drop_and_eviction_in_one_step(f));
+}
+
+TEST_CASE("a request takes the hot pages up to the first page without a hot block, and reads none from the store") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    kv_fixture f;
+    run(kv_hot_pages_end_at_first_page_without_hot_block(f));
+}
+
+TEST_CASE("a request with a recurrent layout can start only at the hot pages whose page-end block is hot") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f(three_request_capacity_bytes());
+    run(recurrent_page_end_blocks_decide_page_counts(f));
+}
+
+TEST_CASE("a request with a stored state takes the hot pages after the blocks of its stored state") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f(three_request_capacity_bytes());
+    run(hot_pages_follow_stored_state(f));
+}
+
+TEST_CASE("release_hot_pages with 0 kept pages leaves the request with its decode blocks only") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f(three_request_capacity_bytes());
+    run(release_of_every_hot_page(f));
+}
+
+TEST_CASE("store_blocks writes the blocks that a request took hot and that the manager has not written") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(hot_block_is_written_by_store_blocks(f));
+}
+
+TEST_CASE("store_blocks writes a block that a request took hot again when another lease wrote it before") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(hot_block_written_for_another_lease_is_written_again(f));
+}
+
+TEST_CASE("add_request with hot pages whose store read fails leaves no request and no referenced block") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(failed_read_with_hot_pages_leaves_no_request(f));
+}
+
+TEST_CASE("add_request with hot pages whose cancellation is requested leaves no request and no referenced block") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(cancelled_read_with_hot_pages_leaves_no_request(f));
+}
+
+TEST_CASE("add_request with hot pages that does not fit leaves no request and no referenced block") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(failed_add_with_hot_pages_leaves_no_request(f));
+}
+
+TEST_CASE(
+    "a request with sliding window layouts can start only where the cache has every window block that the next input "
+    "token can attend"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    window_fixture f;
+    run(window_hot_pages_need_the_blocks_inside_the_window(f));
 }
 
 }  // namespace pulsarlm::testing

@@ -29,6 +29,7 @@ inline request_params make_greedy_params(std::uint64_t prefill_end_position, std
         .max_generated_tokens = max_generated_tokens,
         .cycle_tokens = 1,
         .mass_tokens = 0,
+        .mass_start_position = 0,
         .min_samples = 0,
         .threshold_quantile = -std::numeric_limits<double>::infinity(),
         .attention_mass_decay = 0.0,
@@ -75,8 +76,8 @@ inline bool equal_request_params(const request_params& first, const request_para
     return first.temperature == second.temperature && first.top_p == second.top_p && first.top_k == second.top_k &&
         first.seed == second.seed && first.prefill_end_position == second.prefill_end_position &&
         first.max_generated_tokens == second.max_generated_tokens && first.cycle_tokens == second.cycle_tokens &&
-        first.mass_tokens == second.mass_tokens && first.min_samples == second.min_samples &&
-        first.threshold_quantile == second.threshold_quantile &&
+        first.mass_tokens == second.mass_tokens && first.mass_start_position == second.mass_start_position &&
+        first.min_samples == second.min_samples && first.threshold_quantile == second.threshold_quantile &&
         first.attention_mass_decay == second.attention_mass_decay && first.sink_pages == second.sink_pages &&
         first.working_pages == second.working_pages && first.capacity_pages == second.capacity_pages;
 }

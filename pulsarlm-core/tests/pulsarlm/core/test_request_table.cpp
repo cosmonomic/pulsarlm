@@ -75,6 +75,7 @@ request_params first_written_params() {
         .max_generated_tokens = 300,
         .cycle_tokens = 64,
         .mass_tokens = 32,
+        .mass_start_position = 48,
         .min_samples = 5,
         .threshold_quantile = -1.25,
         .attention_mass_decay = 0.125,
@@ -94,6 +95,7 @@ request_params second_written_params() {
         .max_generated_tokens = 12,
         .cycle_tokens = 128,
         .mass_tokens = 16,
+        .mass_start_position = 256,
         .min_samples = 2,
         .threshold_quantile = 0.5,
         .attention_mass_decay = 0.75,
@@ -413,6 +415,7 @@ TEST_CASE("the params of every request slot of a new table have no threshold, cy
         REQUIRE(slot_params.max_generated_tokens == 0);
         REQUIRE(slot_params.cycle_tokens == 1);
         REQUIRE(slot_params.mass_tokens == 0);
+        REQUIRE(slot_params.mass_start_position == 0);
         REQUIRE(slot_params.min_samples == 0);
         REQUIRE(slot_params.threshold_quantile == -std::numeric_limits<double>::infinity());
         REQUIRE(slot_params.attention_mass_decay == 0.0);
@@ -467,6 +470,7 @@ TEST_CASE("gather_request_params returns every field of the params of each reque
              gathered.max_generated_tokens,
              gathered.cycle_tokens,
              gathered.mass_tokens,
+             gathered.mass_start_positions,
              gathered.min_samples,
              gathered.threshold_quantiles,
              gathered.attention_mass_decays,
@@ -485,6 +489,7 @@ TEST_CASE("gather_request_params returns every field of the params of each reque
     REQUIRE(gathered.max_generated_tokens.scalar_type() == at::kLong);
     REQUIRE(gathered.cycle_tokens.scalar_type() == at::kLong);
     REQUIRE(gathered.mass_tokens.scalar_type() == at::kLong);
+    REQUIRE(gathered.mass_start_positions.scalar_type() == at::kLong);
     REQUIRE(gathered.min_samples.scalar_type() == at::kLong);
     REQUIRE(gathered.threshold_quantiles.scalar_type() == at::kDouble);
     REQUIRE(gathered.attention_mass_decays.scalar_type() == at::kDouble);
@@ -500,6 +505,7 @@ TEST_CASE("gather_request_params returns every field of the params of each reque
     std::vector<std::int64_t> max_generated_tokens;
     std::vector<std::int64_t> cycle_tokens;
     std::vector<std::int64_t> mass_tokens;
+    std::vector<std::int64_t> mass_start_positions;
     std::vector<std::int64_t> min_samples;
     std::vector<double> threshold_quantiles;
     std::vector<double> attention_mass_decays;
@@ -515,6 +521,7 @@ TEST_CASE("gather_request_params returns every field of the params of each reque
         max_generated_tokens.push_back(static_cast<std::int64_t>(params.max_generated_tokens));
         cycle_tokens.push_back(static_cast<std::int64_t>(params.cycle_tokens));
         mass_tokens.push_back(static_cast<std::int64_t>(params.mass_tokens));
+        mass_start_positions.push_back(static_cast<std::int64_t>(params.mass_start_position));
         min_samples.push_back(static_cast<std::int64_t>(params.min_samples));
         threshold_quantiles.push_back(params.threshold_quantile);
         attention_mass_decays.push_back(params.attention_mass_decay);
@@ -530,6 +537,7 @@ TEST_CASE("gather_request_params returns every field of the params of each reque
     REQUIRE((host_copy<std::int64_t>(gathered.max_generated_tokens) == max_generated_tokens));
     REQUIRE((host_copy<std::int64_t>(gathered.cycle_tokens) == cycle_tokens));
     REQUIRE((host_copy<std::int64_t>(gathered.mass_tokens) == mass_tokens));
+    REQUIRE((host_copy<std::int64_t>(gathered.mass_start_positions) == mass_start_positions));
     REQUIRE((host_copy<std::int64_t>(gathered.min_samples) == min_samples));
     REQUIRE((host_copy<double>(gathered.threshold_quantiles) == threshold_quantiles));
     REQUIRE((host_copy<double>(gathered.attention_mass_decays) == attention_mass_decays));
