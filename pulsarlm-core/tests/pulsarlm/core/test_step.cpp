@@ -23,8 +23,8 @@ namespace pulsarlm::core::testing {
 namespace {
 
 constexpr std::size_t size_bucket = 8;
-constexpr std::int32_t scratch_request_id = 3;
-constexpr std::int64_t used_request_ids = 3;
+constexpr std::int32_t scratch_request_slot = 3;
+constexpr std::int64_t used_request_slots = 3;
 
 constexpr std::int64_t no_drafts = 0;
 constexpr std::int64_t one_draft = 1;
@@ -72,7 +72,7 @@ class step_setup {
     at::Tensor stop_tokens;
     std::vector<at::Tensor> blocks;
     /*!
-     * @brief The params of the requests with the request ids 0, 1 and 2, as write_params last wrote them.
+     * @brief The params of the requests in the request slots 0, 1 and 2, as write_params last wrote them.
      */
     std::vector<request_params> params;
     std::size_t max_evicting_requests = step_shape().max_evicting_requests;
@@ -95,80 +95,82 @@ class step_setup {
       )),
       change(make_step_change(step_shape(), this->descriptors, size_bucket, device)),
       stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))),
-      params(used_request_ids, make_greedy_params(0, 100)) {
-        this->change.request_ids.fill_(scratch_request_id);
-        this->change.appended_block_request_ids.fill_(scratch_request_id);
-        this->change.replaced_block_request_ids.fill_(scratch_request_id);
-        for (std::int64_t request_id = 0; request_id < used_request_ids; request_id++) {
-            this->write_params(request_id);
+      params(used_request_slots, make_greedy_params(0, 100)) {
+        this->change.request_slots.fill_(scratch_request_slot);
+        this->change.appended_block_request_slots.fill_(scratch_request_slot);
+        this->change.replaced_block_request_slots.fill_(scratch_request_slot);
+        for (std::int64_t request_slot = 0; request_slot < used_request_slots; request_slot++) {
+            this->write_params(request_slot);
         }
     }
 
-    void write_params(std::int64_t request_id) {
-        upload_request_params(this->table, static_cast<std::uint32_t>(request_id), this->params[request_id]);
+    void write_params(std::int64_t request_slot) {
+        upload_request_params(this->table, static_cast<std::uint32_t>(request_slot), this->params[request_slot]);
     }
 
     /*!
-     * @brief Gives the request request_id the history position history_position and the params of a request that has
-     * generated draw_count tokens and can generate remaining_tokens more.
+     * @brief Gives the request in the request slot request_slot the history position history_position and the params of
+     * a request that has generated draw_count tokens and can generate remaining_tokens more.
      *
      * @pre draw_count is at least 1, because a request that reads its token of the table has drawn that token.
      */
     void set_decoding(
-        std::int64_t request_id,
+        std::int64_t request_slot,
         std::int64_t history_position,
         std::uint64_t draw_count,
         std::uint64_t remaining_tokens
     ) {
-        this->table.history_positions[request_id].fill_(history_position);
-        this->params[request_id].prefill_end_position = static_cast<std::uint64_t>(history_position) + 1 - draw_count;
-        this->params[request_id].max_generated_tokens = remaining_tokens + draw_count;
-        this->write_params(request_id);
+        this->table.history_positions[request_slot].fill_(history_position);
+        this->params[request_slot].prefill_end_position = static_cast<std::uint64_t>(history_position) + 1 - draw_count;
+        this->params[request_slot].max_generated_tokens = remaining_tokens + draw_count;
+        this->write_params(request_slot);
     }
 
     /*!
-     * @brief Gives the request request_id the history position history_position and the params of a request whose
-     * prefill chunk of input_token_count tokens draws the first next token when draws is true, and ends before the
-     * prefill end position otherwise.
+     * @brief Gives the request in the request slot request_slot the history position history_position and the params of
+     * a request whose prefill chunk of input_token_count tokens draws the first next token when draws is true, and ends
+     * before the prefill end position otherwise.
      */
     void
-    set_prefill(std::int64_t request_id, std::int64_t history_position, std::int64_t input_token_count, bool draws) {
-        this->table.history_positions[request_id].fill_(history_position);
+    set_prefill(std::int64_t request_slot, std::int64_t history_position, std::int64_t input_token_count, bool draws) {
+        this->table.history_positions[request_slot].fill_(history_position);
         const auto chunk_end = static_cast<std::uint64_t>(history_position + input_token_count);
-        this->params[request_id].prefill_end_position = draws ? chunk_end : chunk_end + 1;
-        this->params[request_id].max_generated_tokens = 100;
-        this->write_params(request_id);
+        this->params[request_slot].prefill_end_position = draws ? chunk_end : chunk_end + 1;
+        this->params[request_slot].max_generated_tokens = 100;
+        this->write_params(request_slot);
     }
 
-    void give_block(std::int64_t request_id) {
+    void give_block(std::int64_t request_slot) {
         this->blocks.push_back(at::zeros({64}, at::device(device).dtype(at::kByte)));
-        this->table.block_ptrs[request_id][0].fill_(reinterpret_cast<std::int64_t>(this->blocks.back().data_ptr()));
-        this->table.block_rope_positions[request_id][0].fill_(0);
-        this->table.block_counts[request_id][0].fill_(1);
+        this->table.block_ptrs[request_slot][0].fill_(reinterpret_cast<std::int64_t>(this->blocks.back().data_ptr()));
+        this->table.block_rope_positions[request_slot][0].fill_(0);
+        this->table.block_counts[request_slot][0].fill_(1);
     }
 
-    void set_recurrent_blocks(std::int64_t request_id, const std::vector<std::int64_t>& block_ptrs) {
+    void set_recurrent_blocks(std::int64_t request_slot, const std::vector<std::int64_t>& block_ptrs) {
         assign(
-            this->table.block_ptrs[request_id].narrow(0, recurrent_layout_offset, recurrent_layout_capacity),
+            this->table.block_ptrs[request_slot].narrow(0, recurrent_layout_offset, recurrent_layout_capacity),
             block_ptrs
         );
-        this->table.block_counts[request_id][recurrent_layout].fill_(recurrent_layout_capacity);
+        this->table.block_counts[request_slot][recurrent_layout].fill_(recurrent_layout_capacity);
     }
 
-    std::vector<std::int64_t> recurrent_blocks(std::int64_t request_id) const {
+    std::vector<std::int64_t> recurrent_blocks(std::int64_t request_slot) const {
         return host_copy<std::int64_t>(
-            this->table.block_ptrs[request_id].narrow(0, recurrent_layout_offset, recurrent_layout_capacity)
+            this->table.block_ptrs[request_slot].narrow(0, recurrent_layout_offset, recurrent_layout_capacity)
         );
     }
 
-    void
-    write_requests(const std::vector<std::int32_t>& request_ids, const std::vector<std::int32_t>& input_token_counts) {
-        const std::int64_t requests = static_cast<std::int64_t>(request_ids.size());
-        assign(this->change.request_ids.narrow(0, 0, requests), request_ids);
+    void write_requests(
+        const std::vector<std::int32_t>& request_slots,
+        const std::vector<std::int32_t>& input_token_counts
+    ) {
+        const std::int64_t requests = static_cast<std::int64_t>(request_slots.size());
+        assign(this->change.request_slots.narrow(0, 0, requests), request_slots);
         assign(this->change.input_token_counts.narrow(0, 0, requests), input_token_counts);
         this->change.written_block_counts.narrow(0, 0, requests).fill_(1);
-        for (const std::int32_t request_id : request_ids) {
-            this->give_block(request_id);
+        for (const std::int32_t request_slot : request_slots) {
+            this->give_block(request_slot);
         }
     }
 
@@ -261,26 +263,26 @@ void draft_once_in_request_1(
 }
 
 /*!
- * @brief Sets the eviction policy of the request request_id to a policy that evicts by its score, with cycles of
- * cycle_tokens tokens, a mass window of mass_tokens tokens and the decay a, and sets the accumulated mass and norm of
- * the first block of layout 0 of the request.
+ * @brief Sets the eviction policy of the request in the request slot request_slot to a policy that evicts by its score,
+ * with cycles of cycle_tokens tokens, a mass window of mass_tokens tokens and the decay a, and sets the accumulated
+ * mass and norm of the first block of layout 0 of the request.
  */
 void set_mass_policy(
     step_setup& setup,
-    std::int64_t request_id,
+    std::int64_t request_slot,
     std::uint64_t cycle_tokens,
     std::uint64_t mass_tokens,
     double a,
     float mass_sum,
     float mass_norm
 ) {
-    setup.params[request_id].cycle_tokens = cycle_tokens;
-    setup.params[request_id].mass_tokens = mass_tokens;
-    setup.params[request_id].threshold_quantile = 0.0;
-    setup.params[request_id].attention_mass_decay = a;
-    setup.write_params(request_id);
-    setup.table.mass_sums[request_id][0].fill_(mass_sum);
-    setup.table.mass_norms[request_id][0].fill_(mass_norm);
+    setup.params[request_slot].cycle_tokens = cycle_tokens;
+    setup.params[request_slot].mass_tokens = mass_tokens;
+    setup.params[request_slot].threshold_quantile = 0.0;
+    setup.params[request_slot].attention_mass_decay = a;
+    setup.write_params(request_slot);
+    setup.table.mass_sums[request_slot][0].fill_(mass_sum);
+    setup.table.mass_norms[request_slot][0].fill_(mass_norm);
 }
 
 /*!
@@ -311,40 +313,40 @@ std::vector<at::Tensor> per_request_fields(const request_table& table) {
     };
 }
 
-const std::vector<std::int64_t> request_ids_outside_step{0, 2};
+const std::vector<std::int64_t> request_slots_outside_step{0, 2};
 
 void fill_distinct_rows(const request_table& table) {
     const std::vector<at::Tensor> fields = per_request_fields(table);
     for (std::size_t field = 0; field < fields.size(); field++) {
-        for (const std::int64_t request_id : request_ids_outside_step) {
-            fields[field][request_id].fill_(static_cast<std::int64_t>(1 + 10 * field) + request_id);
+        for (const std::int64_t request_slot : request_slots_outside_step) {
+            fields[field][request_slot].fill_(static_cast<std::int64_t>(1 + 10 * field) + request_slot);
         }
     }
 }
 
-std::vector<at::Tensor> rows_outside_step(const request_table& table) {
-    const at::Tensor request_ids = at::tensor(request_ids_outside_step).to(device);
+std::vector<at::Tensor> values_outside_step(const request_table& table) {
+    const at::Tensor request_slots = at::tensor(request_slots_outside_step).to(device);
     std::vector<at::Tensor> rows;
     for (const at::Tensor& field : per_request_fields(table)) {
-        rows.push_back(field.index_select(0, request_ids).cpu());
+        rows.push_back(field.index_select(0, request_slots).cpu());
     }
     return rows;
 }
 
 /*!
- * @return Whether the request slots of the requests of first and second have the same bytes in every tensor and the same
- * params, and every other tensor of first has the bytes of the same tensor of second. The scratch request slot is left
- * out, because its contents have no meaning.
+ * @return Whether the request slots of the requests of first and second have the same bytes in every tensor and the
+ * same params, and every other tensor of first has the bytes of the same tensor of second. The scratch request slot is
+ * left out, because its contents have no meaning.
  */
-bool equal_request_rows(const request_table& first, const request_table& second) {
+bool equal_request_slots(const request_table& first, const request_table& second) {
     const std::vector<at::Tensor> first_fields = table_fields(first);
     const std::vector<at::Tensor> second_fields = table_fields(second);
     for (std::size_t field = 0; field < first_fields.size(); field++) {
         at::Tensor first_field = first_fields[field].cpu();
         at::Tensor second_field = second_fields[field].cpu();
         if (first_field.dim() >= 1 && first_field.size(0) == first.block_counts.size(0)) {
-            first_field = first_field.narrow(0, 0, used_request_ids);
-            second_field = second_field.narrow(0, 0, used_request_ids);
+            first_field = first_field.narrow(0, 0, used_request_slots);
+            second_field = second_field.narrow(0, 0, used_request_slots);
         }
         if (!at::equal(
                 first_field.contiguous().flatten().view(at::kByte),
@@ -356,40 +358,40 @@ bool equal_request_rows(const request_table& first, const request_table& second)
     const std::vector<request_params> first_params = download_request_params(first);
     const std::vector<request_params> second_params = download_request_params(second);
     return equal_request_params(
-        std::span(first_params).first(static_cast<std::size_t>(used_request_ids)),
-        std::span(second_params).first(static_cast<std::size_t>(used_request_ids))
+        std::span(first_params).first(static_cast<std::size_t>(used_request_slots)),
+        std::span(second_params).first(static_cast<std::size_t>(used_request_slots))
     );
 }
 
 /*!
- * @brief Gives the request request_id a prefill chunk of 4 tokens after pages 0 and 1 that draws the first next token
- * and ends a cycle of 4 tokens, without a threshold and with the capacity of capacity_pages pages. Entry
- * appended_index of the appended blocks of the step appends the block 102 of page 2.
+ * @brief Gives the request in the request slot request_slot a prefill chunk of 4 tokens after pages 0 and 1 that draws
+ * the first next token and ends a cycle of 4 tokens, without a threshold and with the capacity of capacity_pages pages.
+ * Entry appended_index of the appended blocks of the step appends the block 102 of page 2.
  */
 void set_chunk_at_cycle_end(
     step_setup& setup,
-    std::int64_t request_id,
+    std::int64_t request_slot,
     std::int64_t appended_index,
     std::uint32_t capacity_pages
 ) {
-    assign(setup.table.block_ptrs[request_id].narrow(0, 0, 2), std::vector<std::int64_t>{100, 101});
-    assign(setup.table.block_rope_positions[request_id].narrow(0, 0, 2), std::vector<std::int32_t>{0, 4});
-    setup.table.block_counts[request_id][0].fill_(2);
-    setup.change.appended_block_request_ids[appended_index].fill_(request_id);
+    assign(setup.table.block_ptrs[request_slot].narrow(0, 0, 2), std::vector<std::int64_t>{100, 101});
+    assign(setup.table.block_rope_positions[request_slot].narrow(0, 0, 2), std::vector<std::int32_t>{0, 4});
+    setup.table.block_counts[request_slot][0].fill_(2);
+    setup.change.appended_block_request_slots[appended_index].fill_(request_slot);
     setup.change.appended_block_layouts[appended_index].fill_(0);
     setup.change.appended_block_offsets[appended_index].fill_(0);
     setup.change.appended_block_ptrs[appended_index].fill_(102);
-    setup.table.rope_positions[request_id].fill_(8);
-    setup.params[request_id].cycle_tokens = 4;
-    setup.params[request_id].mass_tokens = 4;
-    setup.params[request_id].working_pages = 1;
-    setup.params[request_id].capacity_pages = capacity_pages;
-    setup.params[request_id].min_samples = 2;
-    setup.set_prefill(request_id, 8, 4, true);
+    setup.table.rope_positions[request_slot].fill_(8);
+    setup.params[request_slot].cycle_tokens = 4;
+    setup.params[request_slot].mass_tokens = 4;
+    setup.params[request_slot].working_pages = 1;
+    setup.params[request_slot].capacity_pages = capacity_pages;
+    setup.params[request_slot].min_samples = 2;
+    setup.set_prefill(request_slot, 8, 4, true);
 }
 
 /*!
- * @brief A prefill chunk of 4 tokens of the request with the request id 0 as set_chunk_at_cycle_end describes it.
+ * @brief A prefill chunk of 4 tokens of the request in request slot 0 as set_chunk_at_cycle_end describes it.
  */
 void setup_prefill_chunk_at_cycle_end(step_setup& setup, std::uint32_t capacity_pages) {
     setup.write_requests({0}, {4});
@@ -398,16 +400,16 @@ void setup_prefill_chunk_at_cycle_end(step_setup& setup, std::uint32_t capacity_
 }
 
 /*!
- * @brief Writes capacity_pages to the params of the requests request_ids and queues evict_pages for them, followed by
- * the scratch request slot up to max_evicting_requests of step_shape().
+ * @brief Writes capacity_pages to the params of the requests in the request slots request_slots and queues evict_pages
+ * for them, followed by the scratch request slot up to max_evicting_requests of step_shape().
  */
-void evict_eagerly(step_setup& setup, std::vector<std::int32_t> request_ids, std::uint32_t capacity_pages) {
-    for (const std::int32_t request_id : request_ids) {
-        setup.params[request_id].capacity_pages = capacity_pages;
-        setup.write_params(request_id);
+void evict_eagerly(step_setup& setup, std::vector<std::int32_t> request_slots, std::uint32_t capacity_pages) {
+    for (const std::int32_t request_slot : request_slots) {
+        setup.params[request_slot].capacity_pages = capacity_pages;
+        setup.write_params(request_slot);
     }
-    request_ids.resize(step_shape().max_evicting_requests, scratch_request_id);
-    evict_pages(setup.table, at::tensor(request_ids).to(device), communicator(), c10::cuda::getCurrentCUDAStream());
+    request_slots.resize(step_shape().max_evicting_requests, scratch_request_slot);
+    evict_pages(setup.table, at::tensor(request_slots).to(device), communicator(), c10::cuda::getCurrentCUDAStream());
 }
 
 /*!
@@ -427,7 +429,8 @@ class uniform_head final : public pulsarlm::lm_head {
 };
 
 /*!
- * @brief Runs one step of the decoding requests request_ids of setup, each with one input token, with head.
+ * @brief Runs one step of the decoding requests in the request slots request_slots of setup, each with one input token,
+ * with head.
  */
 step_output run_with_head(step_setup& setup, pulsarlm::lm_head& head) {
     return queue_step(
@@ -447,20 +450,20 @@ step_output run_with_head(step_setup& setup, pulsarlm::lm_head& head) {
 }
 
 /*!
- * @brief Gives the request request_id the seed seed and the temperature 1, and makes it a decoding request at the
- * history position history_position that has generated draw_count tokens.
+ * @brief Gives the request in the request slot request_slot the seed seed and the temperature 1, and makes it a
+ * decoding request at the history position history_position that has generated draw_count tokens.
  */
 void set_sampling_request(
     step_setup& setup,
-    std::int64_t request_id,
+    std::int64_t request_slot,
     std::uint64_t seed,
     std::int64_t history_position,
     std::uint64_t draw_count
 ) {
-    setup.params[request_id].seed = seed;
-    setup.params[request_id].temperature = 1.0F;
-    setup.table.tokens[request_id].fill_(9);
-    setup.set_decoding(request_id, history_position, draw_count, 100);
+    setup.params[request_slot].seed = seed;
+    setup.params[request_slot].temperature = 1.0F;
+    setup.table.tokens[request_slot].fill_(9);
+    setup.set_decoding(request_slot, history_position, draw_count, 100);
 }
 
 }  // namespace
@@ -525,7 +528,7 @@ TEST_CASE("two steps on one table continue from the token of the first step") {
     REQUIRE(entry(setup.table.history_positions, 1) == 22);
 }
 
-TEST_CASE("the requests of a step report in step order and update their own rows") {
+TEST_CASE("the requests of a step report in step order and update their own request slots") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -572,19 +575,19 @@ TEST_CASE("a token wraps around at the end of the vocabulary") {
     REQUIRE(first_generated_token(output, 0) == 0);
 }
 
-TEST_CASE("the padding entries of a step change no other row") {
+TEST_CASE("the padding entries of a step change no other request slot") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     step_setup setup;
     setup_decoding_request_1(setup);
     fill_distinct_rows(setup.table);
-    const std::vector<at::Tensor> rows_before = rows_outside_step(setup.table);
+    const std::vector<at::Tensor> rows_before = values_outside_step(setup.table);
     const std::vector<request_params> params_before = download_request_params(setup.table);
 
     const step_output output = setup.run(no_drafts);
 
-    const std::vector<at::Tensor> rows_after = rows_outside_step(setup.table);
+    const std::vector<at::Tensor> rows_after = values_outside_step(setup.table);
     for (std::size_t field = 0; field < rows_before.size(); field++) {
         REQUIRE(at::equal(rows_after[field], rows_before[field]));
     }
@@ -867,7 +870,7 @@ TEST_CASE(
     REQUIRE(setup.table.block_counts[0][0].item<std::int32_t>() == 1);
     REQUIRE(setup.table.block_ptrs[0][0].item<std::int64_t>() == 102);
     REQUIRE(setup.table.block_rope_positions[0][0].item<std::int32_t>() == 0);
-    REQUIRE(equal_request_rows(setup.table, eager_setup.table));
+    REQUIRE(equal_request_slots(setup.table, eager_setup.table));
 }
 
 TEST_CASE("a step in which two requests end a cycle evicts both in the order of the requests of the step") {
@@ -888,14 +891,14 @@ TEST_CASE("a step in which two requests end a cycle evicts both in the order of 
     eager_setup.run(no_drafts);
     evict_eagerly(eager_setup, {2, 0}, 2);
 
-    for (const std::int64_t request_id : {2, 0}) {
-        REQUIRE(entry(setup.table.history_positions, request_id) == 12);
-        REQUIRE(entry(setup.table.rope_positions, request_id) == 4);
-        REQUIRE(setup.table.block_counts[request_id][0].item<std::int32_t>() == 1);
-        REQUIRE(setup.table.block_ptrs[request_id][0].item<std::int64_t>() == 102);
-        REQUIRE(setup.table.block_rope_positions[request_id][0].item<std::int32_t>() == 0);
+    for (const std::int64_t request_slot : {2, 0}) {
+        REQUIRE(entry(setup.table.history_positions, request_slot) == 12);
+        REQUIRE(entry(setup.table.rope_positions, request_slot) == 4);
+        REQUIRE(setup.table.block_counts[request_slot][0].item<std::int32_t>() == 1);
+        REQUIRE(setup.table.block_ptrs[request_slot][0].item<std::int64_t>() == 102);
+        REQUIRE(setup.table.block_rope_positions[request_slot][0].item<std::int32_t>() == 0);
     }
-    REQUIRE(equal_request_rows(setup.table, eager_setup.table));
+    REQUIRE(equal_request_slots(setup.table, eager_setup.table));
 }
 
 TEST_CASE("a step of an engine without evicting requests runs like a step with them") {
@@ -907,9 +910,9 @@ TEST_CASE("a step of an engine without evicting requests runs like a step with t
     step_setup setup;
     setup.max_evicting_requests = shape.max_evicting_requests;
     setup.change = make_step_change(shape, setup.descriptors, size_bucket, device);
-    setup.change.request_ids.fill_(scratch_request_id);
-    setup.change.appended_block_request_ids.fill_(scratch_request_id);
-    setup.change.replaced_block_request_ids.fill_(scratch_request_id);
+    setup.change.request_slots.fill_(scratch_request_slot);
+    setup.change.appended_block_request_slots.fill_(scratch_request_slot);
+    setup.change.replaced_block_request_slots.fill_(scratch_request_slot);
     setup_decoding_request_1(setup);
 
     const step_output output = setup.run(no_drafts);

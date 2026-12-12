@@ -28,10 +28,10 @@ struct step_change {
     at::Tensor buffer;  // uint8 [bytes]
 
     /*!
-     * @brief The request id of each request of the step, in the order of the requests. The entries after the last
-     * request name the scratch row.
+     * @brief The request slot of each request of the step, in the order of the requests. The entries after the last
+     * request name the scratch request slot.
      */
-    at::Tensor request_ids;  // int32 [max_running_requests]
+    at::Tensor request_slots;  // int32 [max_running_requests]
     /*!
      * @brief The number of input tokens of each request. 0 after the last request.
      */
@@ -50,10 +50,10 @@ struct step_change {
     /*!
      * @brief The blocks that the step appends to the block lists of page layouts. Entry i appends
      * appended_block_ptrs[i] to the blocks of layout appended_block_layouts[i] of the request
-     * appended_block_request_ids[i], in the order of the entries. The entries after the last appended block name the
-     * scratch row.
+     * appended_block_request_slots[i], in the order of the entries. The entries after the last appended block name the
+     * scratch request slot.
      */
-    at::Tensor appended_block_request_ids;  // int32 [appended blocks]
+    at::Tensor appended_block_request_slots;  // int32 [appended blocks]
     at::Tensor appended_block_layouts;  // int32 [appended blocks]
     /*!
      * @brief The position of each appended block after the end that its block list has before the step: 0 for the
@@ -64,10 +64,10 @@ struct step_change {
 
     /*!
      * @brief The blocks that the step puts in place of blocks of recurrent state layouts. Entry i writes
-     * replaced_block_ptrs[i] at replaced_block_indices[i] in the row of the request replaced_block_request_ids[i].
-     * The entries after the last replaced block name the scratch row.
+     * replaced_block_ptrs[i] at replaced_block_indices[i] in the request slot replaced_block_request_slots[i]. The
+     * entries after the last replaced block name the scratch request slot.
      */
-    at::Tensor replaced_block_request_ids;  // int32 [replaced blocks]
+    at::Tensor replaced_block_request_slots;  // int32 [replaced blocks]
     at::Tensor replaced_block_indices;  // int32 [replaced blocks]
     at::Tensor replaced_block_ptrs;  // int64 [replaced blocks]
 
@@ -87,11 +87,12 @@ struct step_change {
  * table.page_size, where the list is the list before the step removes blocks from its front, or 0 for a list that
  * has no block before the step. Each further appended block of the list is table.page_size later.
  *
- * The call reads nothing on the host, so a CUDA graph can capture it. After the call, the scratch row of table has
- * no blocks.
+ * The call reads nothing on the host, so a CUDA graph can capture it. After the call, the scratch request slot of
+ * table has no blocks.
  *
  * @param change The change of the step on the GPU of table.
- * @pre Every entry of change names a row of table, and every appended block fits in the capacity of its layout.
+ * @pre Every entry of change names a request slot of table, and every appended block fits in the capacity of its
+ * layout.
  */
 void apply_step_change(request_table& table, const step_change& change, c10::cuda::CUDAStream stream);
 
@@ -118,8 +119,8 @@ step_change make_step_change(
  * @brief Queues the batch of a step from the request table and the change of the step.
  *
  * The tensors of the batch are in the order of the requests of the step. request_token_ids has the size of the size
- * bucket of change. sequence_block_ptrs and sequence_rope_positions have as many entries as the rows of the requests
- * of table have blocks together.
+ * bucket of change. sequence_block_ptrs and sequence_rope_positions have as many entries as the request slots of the
+ * requests of table have blocks together.
  *
  * The mass weight of an input token is 0 when the request evicts no page by its score, and when the history position
  * of the token is before the start of the mass window of the cycle of the request, which is the mass_tokens of the

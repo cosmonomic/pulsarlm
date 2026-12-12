@@ -37,9 +37,9 @@ namespace pulsarlm::core {
  */
 struct step_plan {
     /*!
-     * @brief The request id of each request of the step, in the order of the requests.
+     * @brief The request slot of each request of the step, in the order of the requests.
      */
-    std::vector<std::uint32_t> request_ids;
+    std::vector<std::uint32_t> request_slots;
     std::vector<std::uint32_t> input_token_counts;
 };
 
@@ -91,8 +91,6 @@ struct step_result {
  */
 class shard {
   public:
-    using request_id_type = std::uint32_t;
-
     /*!
      * @brief Starts the thread of the shard, builds the modules on that thread, and captures the step graphs.
      * Returns when the shard can take tasks.
@@ -136,26 +134,26 @@ class shard {
     std::span<const block_descriptor> block_descriptors() const noexcept;
 
     /*!
-     * @brief Adds a request with a request id that no request has: makes the blocks of its stored state present, and
-     * writes its row of the request table.
+     * @brief Adds a request in a request slot that no request has: makes the blocks of its stored state present, and
+     * writes the request slot of the request in the request table.
      *
      * @param lease The lease of the request in the store.
      * @param cancellation The cancellation of the request, which every read and write of the store for the request
      * receives.
-     * @pre No request has the request id request_id, and request_id is less than shape.max_running_requests.
+     * @pre No request has the request slot request_slot, and request_slot is less than shape.max_running_requests.
      * @pre params.tokens is not empty, and params.state.token_count is a multiple of shape.page_size.
      * @pre params.eviction is a policy that the engine accepts: cycle_tokens is a multiple of shape.page_size,
      * n_working is at least cycle_tokens and at least the window of every sliding window layout, and
      * max_context_capacity is not negative, is at most shape.max_context_window, and is 0 or at least n_sink plus
      * n_working plus cycle_tokens. A policy that evicts needs shape.max_evicting_requests above 0.
      * @pre params.state.token_count is a multiple of params.eviction.cycle_tokens when the policy evicts.
-     * @pre lease stays alive until remove_request for request_id completed.
-     * @return Nothing, or the error of block_manager::add_request. After an error no request has the request id
-     * request_id.
+     * @pre lease stays alive until remove_request for request_slot completed.
+     * @return Nothing, or the error of block_manager::add_request. After an error no request has the request
+     * slot request_slot.
      */
     task<std::expected<void, std::variant<block_manager::allocation_error, block_store::block_store_io_error>>>
     add_request(
-        request_id_type request_id,
+        std::uint32_t request_slot,
         add_request_params params,
         const block_store::lease& lease,
         std::stop_token cancellation
@@ -193,13 +191,13 @@ class shard {
      * that is later than the state it started with, or the error of the store.
      */
     task<std::expected<std::optional<state_record>, block_store::block_store_io_error>>
-    store_blocks(request_id_type request_id);
+    store_blocks(std::uint32_t request_slot);
 
     /*!
-     * @brief Releases the blocks of the request. Afterwards no request has the request id request_id.
+     * @brief Releases the blocks of the request. Afterwards no request has the request slot request_slot.
      * @pre No task of the shard for the request is incomplete.
      */
-    task<void> remove_request(request_id_type request_id);
+    task<void> remove_request(std::uint32_t request_slot);
 
     /*!
      * @brief The statistics of the block cache of this GPU.

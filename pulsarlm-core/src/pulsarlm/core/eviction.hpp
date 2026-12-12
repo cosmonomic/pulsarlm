@@ -18,7 +18,7 @@ namespace pulsarlm::core {
 double normal_quantile(double probability) noexcept;
 
 /*!
- * @brief Queues the eviction at the cycle end of each request that evicting_request_ids names.
+ * @brief Queues the eviction at the cycle end of each request that evicting_request_slots names.
  *
  * For each such request, the call does the following in this order. cycle_tokens, sink_pages, working_pages,
  * capacity_pages, min_samples and threshold_quantile are the values of table.params of the request.
@@ -54,12 +54,12 @@ double normal_quantile(double probability) noexcept;
  * the request becomes the RoPE position after the last page.
  *
  * A sliding window layout evicts no page by score, and loses only the blocks of the pages that the request evicts by
- * age. A recurrent state layout loses no block. The call changes nothing for a request that evicting_request_ids
- * does not name, and queues nothing when evicting_request_ids has no entry. The call reads nothing on the host,
+ * age. A recurrent state layout loses no block. The call changes nothing for a request that evicting_request_slots
+ * does not name, and queues nothing when evicting_request_slots has no entry. The call reads nothing on the host,
  * so a CUDA graph can capture it.
  *
- * @param evicting_request_ids int32 [shape.max_evicting_requests] on the GPU of table, the request ids of the
- * requests whose eviction cycle ends. The entries after the last such request name the scratch entry.
+ * @param evicting_request_slots int32 [shape.max_evicting_requests] on the GPU of table, the request slots of the
+ * requests whose eviction cycle ends. The entries after the last such request name the scratch request slot.
  * @param comm The communicator of this GPU. Every GPU of the communicator queues the call for the same requests in
  * the same order.
  * @pre table.history_positions of each named request is a multiple of its cycle_tokens, and the
@@ -67,13 +67,13 @@ double normal_quantile(double probability) noexcept;
  * @pre working_pages of each named request is at least the pages of cycle_tokens tokens, and covers the
  * window of every sliding window layout.
  * @pre comm.captures_all_reduce accepts the size of an fp32 tensor with one entry for each entry of
- * evicting_request_ids and each of table.context_pages pages, with the pages rounded up to a multiple of 4.
+ * evicting_request_slots and each of table.context_pages pages, with the pages rounded up to a multiple of 4.
  * @pre When table.has_replica_layouts is true, comm.captures_all_gather accepts the size of two fp64 tensors with
- * one entry for each entry of evicting_request_ids and each of table.context_pages pages.
+ * one entry for each entry of evicting_request_slots and each of table.context_pages pages.
  */
 void evict_pages(
     request_table& table,
-    const at::Tensor& evicting_request_ids,
+    const at::Tensor& evicting_request_slots,
     const communicator& comm,
     c10::cuda::CUDAStream stream
 );

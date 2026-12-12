@@ -33,11 +33,11 @@ struct gather_values_params {
     std::int32_t* working_pages;  // [requests]
     std::int32_t* capacity_pages;  // [requests]
     const request_params* params;  // [max_running_requests + 1]
-    const std::int32_t* request_ids;  // [requests]
+    const std::int32_t* request_slots;  // [requests]
     int requests;
 };
 
-// One thread per request of request_ids.
+// One thread per request slot of request_slots.
 __global__ void __launch_bounds__(gather_threads) gather_values(const gather_values_params p) {
     ops::cuda::wait_for_prior_kernels();
     ops::cuda::allow_next_kernel();
@@ -45,7 +45,7 @@ __global__ void __launch_bounds__(gather_threads) gather_values(const gather_val
     if (r >= p.requests) {
         return;
     }
-    const request_params params = p.params[p.request_ids[r]];
+    const request_params params = p.params[p.request_slots[r]];
     p.temperatures[r] = params.temperature;
     p.top_p[r] = params.top_p;
     p.top_k[r] = static_cast<std::int64_t>(params.top_k);
@@ -65,11 +65,11 @@ __global__ void __launch_bounds__(gather_threads) gather_values(const gather_val
 }  // namespace
 
 step_request_params
-gather_request_params(const request_table& table, const at::Tensor& request_ids, c10::cuda::CUDAStream stream) {
-    assert(request_ids.scalar_type() == at::kInt && request_ids.is_contiguous());
+gather_request_params(const request_table& table, const at::Tensor& request_slots, c10::cuda::CUDAStream stream) {
+    assert(request_slots.scalar_type() == at::kInt && request_slots.is_contiguous());
     c10::cuda::CUDAStreamGuard guard(stream);
-    const std::int64_t requests = request_ids.size(0);
-    const at::TensorOptions options = request_ids.options();
+    const std::int64_t requests = request_slots.size(0);
+    const at::TensorOptions options = request_slots.options();
     step_request_params gathered{
         .temperatures = at::empty({requests}, options.dtype(at::kFloat)),
         .top_p = at::empty({requests}, options.dtype(at::kFloat)),
@@ -109,7 +109,7 @@ gather_request_params(const request_table& table, const at::Tensor& request_ids,
             .working_pages = gathered.working_pages.data_ptr<std::int32_t>(),
             .capacity_pages = gathered.capacity_pages.data_ptr<std::int32_t>(),
             .params = table.params.data(),
-            .request_ids = request_ids.const_data_ptr<std::int32_t>(),
+            .request_slots = request_slots.const_data_ptr<std::int32_t>(),
             .requests = static_cast<int>(requests),
         }
     );

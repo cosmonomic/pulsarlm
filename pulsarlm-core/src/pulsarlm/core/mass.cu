@@ -26,7 +26,7 @@ struct accumulate_mass_params {
     const std::int64_t* layout_mass_widths;  // [layouts, 2]
     const std::int64_t* history_positions;  // [max_running_requests + 1]
     const request_params* params;  // [max_running_requests + 1]
-    const std::int32_t* request_ids;  // [requests]
+    const std::int32_t* request_slots;  // [requests]
     const std::int32_t* input_token_counts;  // [requests]
     const std::int32_t* kept_counts;  // [requests]
     const std::int32_t* sequence_offsets;  // [layouts, requests + 1]
@@ -48,13 +48,13 @@ __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const acc
     ops::cuda::allow_next_kernel();
     const int d = static_cast<int>(blockIdx.x);
     const int r = static_cast<int>(blockIdx.y);
-    const std::int64_t request_id = p.request_ids[r];
-    const std::int64_t blocks = p.block_counts[request_id * p.layouts + d];
+    const std::int64_t request_slot = p.request_slots[r];
+    const std::int64_t blocks = p.block_counts[request_slot * p.layouts + d];
     if (p.layout_mass_widths[d * 2] == 0 || blocks == 0) {
         return;
     }
-    const request_params& params = p.params[request_id];
-    const std::int64_t h = p.history_positions[request_id];
+    const request_params& params = p.params[request_slot];
+    const std::int64_t h = p.history_positions[request_slot];
     const auto c = static_cast<std::int64_t>(params.cycle_tokens);
     const std::int64_t k = p.kept_counts[r];
     const std::int64_t cycle_end = (h / c + 1) * c;
@@ -79,8 +79,8 @@ __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const acc
     const std::int64_t mass_entries = blocks * query_heads;
     const std::int32_t* layout_sequence_offsets = p.sequence_offsets + d * (p.requests + 1);
     const std::int64_t first_segment_block = layout_sequence_offsets[r] - layout_sequence_offsets[0];
-    float* sums = p.mass_sums + request_id * p.mass_columns + p.layout_mass_offsets[d * 2];
-    float* norms = p.mass_norms + request_id * p.kv_blocks + p.layout_mass_offsets[d * 2 + 1];
+    float* sums = p.mass_sums + request_slot * p.mass_columns + p.layout_mass_offsets[d * 2];
+    float* norms = p.mass_norms + request_slot * p.kv_blocks + p.layout_mass_offsets[d * 2 + 1];
 
     for (std::int64_t entry = threadIdx.x; entry < mass_entries + blocks; entry += mass_threads) {
         const bool norm = entry >= mass_entries;
@@ -111,11 +111,11 @@ void accumulate_mass(
     c10::cuda::CUDAStream stream
 ) {
     assert(kept_counts.scalar_type() == at::kInt && kept_counts.is_contiguous());
-    assert(kept_counts.size(0) == change.request_ids.size(0));
+    assert(kept_counts.size(0) == change.request_slots.size(0));
     c10::cuda::CUDAStreamGuard guard(stream);
     const std::int64_t mass_columns = table.mass_sums.size(1);
     const std::int64_t kv_blocks = table.mass_norms.size(1);
-    const std::int64_t requests = change.request_ids.size(0);
+    const std::int64_t requests = change.request_slots.size(0);
     const std::int64_t layouts = table.block_counts.size(1);
     if (mass_columns + kv_blocks == 0) {
         return;
@@ -132,7 +132,7 @@ void accumulate_mass(
             .layout_mass_widths = table.layout_mass_widths.const_data_ptr<std::int64_t>(),
             .history_positions = table.history_positions.const_data_ptr<std::int64_t>(),
             .params = table.params.data(),
-            .request_ids = change.request_ids.const_data_ptr<std::int32_t>(),
+            .request_slots = change.request_slots.const_data_ptr<std::int32_t>(),
             .input_token_counts = change.input_token_counts.const_data_ptr<std::int32_t>(),
             .kept_counts = kept_counts.const_data_ptr<std::int32_t>(),
             .sequence_offsets = b.sequence_offsets.const_data_ptr<std::int32_t>(),

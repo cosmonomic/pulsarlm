@@ -39,17 +39,17 @@ inline request_params make_greedy_params(std::uint64_t prefill_end_position, std
 }
 
 /*!
- * @brief Writes params to the request slot request_id of table with write_request_params on the current stream, and
+ * @brief Writes params to the request slot request_slot of table with write_request_params on the current stream, and
  * waits until the copy completes.
  */
-inline void upload_request_params(request_table& table, std::uint32_t request_id, const request_params& params) {
+inline void upload_request_params(request_table& table, std::uint32_t request_slot, const request_params& params) {
     const at::Tensor pinned = at::empty(
         {static_cast<std::int64_t>(sizeof(request_params))},
         at::TensorOptions().dtype(at::kByte).pinned_memory(true)
     );
     std::memcpy(pinned.data_ptr(), &params, sizeof(request_params));
     const c10::cuda::CUDAStream stream = c10::cuda::getCurrentCUDAStream();
-    write_request_params(table, request_id, *static_cast<const request_params*>(pinned.data_ptr()), stream);
+    write_request_params(table, request_slot, *static_cast<const request_params*>(pinned.data_ptr()), stream);
     stream.synchronize();
 }
 

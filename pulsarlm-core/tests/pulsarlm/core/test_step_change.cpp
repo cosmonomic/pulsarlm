@@ -42,13 +42,13 @@ std::vector<at::Tensor> parts_in_buffer_order(const step_change& change) {
         change.prefill_tokens,
         change.appended_block_ptrs,
         change.replaced_block_ptrs,
-        change.request_ids,
+        change.request_slots,
         change.input_token_counts,
         change.written_block_counts,
-        change.appended_block_request_ids,
+        change.appended_block_request_slots,
         change.appended_block_layouts,
         change.appended_block_offsets,
-        change.replaced_block_request_ids,
+        change.replaced_block_request_slots,
         change.replaced_block_indices,
         change.dropped_block_counts,
     };
@@ -68,14 +68,14 @@ TEST_CASE("the parts of the change of a step have the sizes of their size bucket
     const step_change change = make_step_change(make_shape(), descriptors, 24, device);
 
     REQUIRE((change.prefill_tokens.sizes() == at::IntArrayRef{24}));
-    REQUIRE((change.request_ids.sizes() == at::IntArrayRef{4}));
+    REQUIRE((change.request_slots.sizes() == at::IntArrayRef{4}));
     REQUIRE((change.input_token_counts.sizes() == at::IntArrayRef{4}));
     REQUIRE((change.written_block_counts.sizes() == at::IntArrayRef{4}));
-    REQUIRE((change.appended_block_request_ids.sizes() == at::IntArrayRef{18}));
+    REQUIRE((change.appended_block_request_slots.sizes() == at::IntArrayRef{18}));
     REQUIRE((change.appended_block_layouts.sizes() == at::IntArrayRef{18}));
     REQUIRE((change.appended_block_offsets.sizes() == at::IntArrayRef{18}));
     REQUIRE((change.appended_block_ptrs.sizes() == at::IntArrayRef{18}));
-    REQUIRE((change.replaced_block_request_ids.sizes() == at::IntArrayRef{8}));
+    REQUIRE((change.replaced_block_request_slots.sizes() == at::IntArrayRef{8}));
     REQUIRE((change.replaced_block_indices.sizes() == at::IntArrayRef{8}));
     REQUIRE((change.replaced_block_ptrs.sizes() == at::IntArrayRef{8}));
     REQUIRE((change.dropped_block_counts.sizes() == at::IntArrayRef{4, 1}));
@@ -92,13 +92,13 @@ TEST_CASE("the parts of the change of a step have their dtypes") {
     REQUIRE(change.prefill_tokens.scalar_type() == at::kLong);
     REQUIRE(change.appended_block_ptrs.scalar_type() == at::kLong);
     REQUIRE(change.replaced_block_ptrs.scalar_type() == at::kLong);
-    REQUIRE(change.request_ids.scalar_type() == at::kInt);
+    REQUIRE(change.request_slots.scalar_type() == at::kInt);
     REQUIRE(change.input_token_counts.scalar_type() == at::kInt);
     REQUIRE(change.written_block_counts.scalar_type() == at::kInt);
-    REQUIRE(change.appended_block_request_ids.scalar_type() == at::kInt);
+    REQUIRE(change.appended_block_request_slots.scalar_type() == at::kInt);
     REQUIRE(change.appended_block_layouts.scalar_type() == at::kInt);
     REQUIRE(change.appended_block_offsets.scalar_type() == at::kInt);
-    REQUIRE(change.replaced_block_request_ids.scalar_type() == at::kInt);
+    REQUIRE(change.replaced_block_request_slots.scalar_type() == at::kInt);
     REQUIRE(change.replaced_block_indices.scalar_type() == at::kInt);
     REQUIRE(change.dropped_block_counts.scalar_type() == at::kInt);
 }
@@ -178,13 +178,13 @@ TEST_CASE("a copy of the host buffer to the GPU buffer copies every part") {
 
     host.prefill_tokens.fill_(5);
     host.appended_block_ptrs.fill_(9);
-    host.request_ids.fill_(3);
+    host.request_slots.fill_(3);
     host.dropped_block_counts.fill_(4);
     gpu.buffer.copy_(host.buffer);
 
     REQUIRE(at::all(gpu.prefill_tokens == 5).item<bool>());
     REQUIRE(at::all(gpu.appended_block_ptrs == 9).item<bool>());
-    REQUIRE(at::all(gpu.request_ids == 3).item<bool>());
+    REQUIRE(at::all(gpu.request_slots == 3).item<bool>());
     REQUIRE(at::all(gpu.dropped_block_counts == 4).item<bool>());
     REQUIRE(at::all(gpu.input_token_counts == 0).item<bool>());
 }
@@ -196,7 +196,7 @@ TEST_CASE("the change of a step without recurrent state layouts has no replaced 
     const std::vector<block_descriptor> descriptors{kv_descriptor};
     const step_change change = make_step_change(make_shape(), descriptors, 24, device);
 
-    REQUIRE((change.replaced_block_request_ids.sizes() == at::IntArrayRef{0}));
+    REQUIRE((change.replaced_block_request_slots.sizes() == at::IntArrayRef{0}));
     REQUIRE((change.replaced_block_indices.sizes() == at::IntArrayRef{0}));
     REQUIRE((change.replaced_block_ptrs.sizes() == at::IntArrayRef{0}));
 }

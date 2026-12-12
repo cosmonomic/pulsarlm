@@ -136,7 +136,7 @@ struct sample_densities_params {
     const std::int64_t* layout_head_offsets;  // [layouts + 1]
     const std::uint8_t* layout_kinds;  // [layouts]
     const request_params* params;  // [max_running_requests + 1]
-    const std::int32_t* evicting_request_ids;  // [requests]
+    const std::int32_t* evicting_request_slots;  // [requests]
     std::int64_t page_size;
     std::int64_t mass_columns;
     std::int64_t kv_blocks;
@@ -145,7 +145,7 @@ struct sample_densities_params {
     int kv_layouts;
     int pages;
     int requests;
-    int scratch_request_id;
+    int scratch_request_slot;
 };
 
 // One CTA per evicting request along x and kv layout along y. The CTA adds the sampled blocks to the density moments
@@ -157,23 +157,23 @@ __global__ void __launch_bounds__(eviction_threads) sample_densities(const sampl
     ops::cuda::allow_next_kernel();
     const int r = static_cast<int>(blockIdx.x);
     const int k = static_cast<int>(blockIdx.y);
-    const std::int64_t request_id = p.evicting_request_ids[r];
-    const request_params& params = p.params[request_id];
-    if (request_id == p.scratch_request_id || !(params.threshold_quantile > -INFINITY)) {
+    const std::int64_t request_slot = p.evicting_request_slots[r];
+    const request_params& params = p.params[request_slot];
+    if (request_slot == p.scratch_request_slot || !(params.threshold_quantile > -INFINITY)) {
         return;
     }
     const int d = find_kv_layout(p.layout_kinds, p.layouts, k);
-    const std::int64_t blocks = p.block_counts[request_id * p.layouts + d];
+    const std::int64_t blocks = p.block_counts[request_slot * p.layouts + d];
     const std::int64_t cycle_pages = static_cast<std::int64_t>(params.cycle_tokens) / p.page_size;
     const std::int64_t first_sampled = max(static_cast<std::int64_t>(params.sink_pages), blocks - 2 * cycle_pages);
     const std::int64_t sampled_end = blocks - cycle_pages;
     const auto min_samples = static_cast<std::int64_t>(params.min_samples);
     const std::int64_t heads = p.layout_head_offsets[d + 1] - p.layout_head_offsets[d];
-    const float* sums = p.mass_sums + request_id * p.mass_columns + p.layout_mass_offsets[d * 2];
-    const float* norms = p.mass_norms + request_id * p.kv_blocks + p.layout_mass_offsets[d * 2 + 1];
-    double* means = p.density_means + request_id * p.request_query_heads + p.layout_head_offsets[d];
-    double* m2s = p.density_m2s + request_id * p.request_query_heads + p.layout_head_offsets[d];
-    std::int64_t* count = p.density_counts + request_id * p.kv_layouts + k;
+    const float* sums = p.mass_sums + request_slot * p.mass_columns + p.layout_mass_offsets[d * 2];
+    const float* norms = p.mass_norms + request_slot * p.kv_blocks + p.layout_mass_offsets[d * 2 + 1];
+    double* means = p.density_means + request_slot * p.request_query_heads + p.layout_head_offsets[d];
+    double* m2s = p.density_m2s + request_slot * p.request_query_heads + p.layout_head_offsets[d];
+    std::int64_t* count = p.density_counts + request_slot * p.kv_layouts + k;
     const std::int64_t score_row = static_cast<std::int64_t>(k) * p.requests + r;
     double* sample_scores = p.scores + (score_row * 2 + sample_part) * p.pages;
     double* eviction_scores = p.scores + (score_row * 2 + eviction_part) * p.pages;
@@ -232,7 +232,7 @@ struct evict_by_score_params {
     const std::int64_t* layout_mass_offsets;  // [layouts + 1, 2]
     const std::uint8_t* layout_kinds;  // [layouts]
     const request_params* params;  // [max_running_requests + 1]
-    const std::int32_t* evicting_request_ids;  // [requests]
+    const std::int32_t* evicting_request_slots;  // [requests]
     std::int64_t page_size;
     std::int64_t kv_blocks;
     std::int64_t request_blocks;
@@ -244,7 +244,7 @@ struct evict_by_score_params {
     int score_ranks;
     int group_layouts;
     int requests;
-    int scratch_request_id;
+    int scratch_request_slot;
 };
 
 // One CTA per evicting request along x and kv layout along y. Thread 0 adds the sample scores to the score moments in
@@ -256,23 +256,23 @@ __global__ void __launch_bounds__(eviction_threads) evict_by_score(const evict_b
     ops::cuda::allow_next_kernel();
     const int r = static_cast<int>(blockIdx.x);
     const int k = static_cast<int>(blockIdx.y);
-    const std::int64_t request_id = p.evicting_request_ids[r];
-    if (request_id == p.scratch_request_id) {
+    const std::int64_t request_slot = p.evicting_request_slots[r];
+    if (request_slot == p.scratch_request_slot) {
         return;
     }
     const int d = find_kv_layout(p.layout_kinds, p.layouts, k);
-    const std::int64_t blocks = p.block_counts[request_id * p.layouts + d];
+    const std::int64_t blocks = p.block_counts[request_slot * p.layouts + d];
     const std::int64_t page_size = p.page_size;
-    const request_params& params = p.params[request_id];
+    const request_params& params = p.params[request_slot];
     const auto sink_pages = static_cast<std::int64_t>(params.sink_pages);
     const auto working_pages = static_cast<std::int64_t>(params.working_pages);
     const double quantile = params.threshold_quantile;
     const auto min_samples = static_cast<std::int64_t>(params.min_samples);
 
     if (threadIdx.x == 0) {
-        std::int64_t& count = p.score_counts[request_id * p.kv_layouts + k];
-        double& mean = p.score_means[request_id * p.kv_layouts + k];
-        double& m2 = p.score_m2s[request_id * p.kv_layouts + k];
+        std::int64_t& count = p.score_counts[request_slot * p.kv_layouts + k];
+        double& mean = p.score_means[request_slot * p.kv_layouts + k];
+        double& m2 = p.score_m2s[request_slot * p.kv_layouts + k];
         if (quantile > -INFINITY) {
             const std::int64_t cycle_pages = static_cast<std::int64_t>(params.cycle_tokens) / page_size;
             for (std::int64_t i = max(sink_pages, blocks - 2 * cycle_pages); i < blocks - cycle_pages; i++) {
@@ -305,8 +305,8 @@ __global__ void __launch_bounds__(eviction_threads) evict_by_score(const evict_b
     }
     __syncthreads();
 
-    const float* norms = p.mass_norms + request_id * p.kv_blocks + p.layout_mass_offsets[d * 2 + 1];
-    const std::int32_t* positions = p.block_rope_positions + request_id * p.request_blocks + p.layout_offsets[d];
+    const float* norms = p.mass_norms + request_slot * p.kv_blocks + p.layout_mass_offsets[d * 2 + 1];
+    const std::int32_t* positions = p.block_rope_positions + request_slot * p.request_blocks + p.layout_offsets[d];
     bool* presence = p.page_presence + (static_cast<std::int64_t>(r) * p.layouts + d) * p.pages;
     for (std::int64_t i = threadIdx.x; i < blocks; i += eviction_threads) {
         bool kept = true;
@@ -342,12 +342,12 @@ struct mark_pages_params {
     const std::int32_t* block_counts;  // [max_running_requests + 1, layouts]
     const std::int32_t* block_rope_positions;  // [max_running_requests + 1, request_blocks]
     const std::int32_t* layout_offsets;  // [layouts + 1]
-    const std::int32_t* evicting_request_ids;  // [requests]
+    const std::int32_t* evicting_request_slots;  // [requests]
     std::int64_t page_size;
     std::int64_t request_blocks;
     int layouts;
     int pages;
-    int scratch_request_id;
+    int scratch_request_slot;
 };
 
 __device__ bool follows_layouts(const bool* followed_layouts, int layouts, int d) {
@@ -365,15 +365,15 @@ __global__ void __launch_bounds__(eviction_threads) mark_every_page(const mark_p
     ops::cuda::allow_next_kernel();
     const int r = static_cast<int>(blockIdx.x);
     const int d = static_cast<int>(blockIdx.y);
-    const std::int64_t request_id = p.evicting_request_ids[r];
+    const std::int64_t request_slot = p.evicting_request_slots[r];
     const std::uint8_t kind = p.layout_kinds[d];
-    if (request_id == p.scratch_request_id || kind == kv_kind || kind == recurrent_state_kind ||
+    if (request_slot == p.scratch_request_slot || kind == kv_kind || kind == recurrent_state_kind ||
         follows_layouts(p.followed_layouts, p.layouts, d)) {
         return;
     }
-    const std::int64_t blocks = p.block_counts[request_id * p.layouts + d];
+    const std::int64_t blocks = p.block_counts[request_slot * p.layouts + d];
     const std::int64_t page_size = p.page_size;
-    const std::int32_t* positions = p.block_rope_positions + request_id * p.request_blocks + p.layout_offsets[d];
+    const std::int32_t* positions = p.block_rope_positions + request_slot * p.request_blocks + p.layout_offsets[d];
     bool* presence = p.page_presence + (static_cast<std::int64_t>(r) * p.layouts + d) * p.pages;
     for (std::int64_t i = threadIdx.x; i < blocks; i += eviction_threads) {
         presence[positions[i] / page_size] = true;
@@ -387,14 +387,14 @@ __global__ void __launch_bounds__(eviction_threads) mark_follower_pages(const ma
     ops::cuda::allow_next_kernel();
     const int r = static_cast<int>(blockIdx.x);
     const int d = static_cast<int>(blockIdx.y);
-    const std::int64_t request_id = p.evicting_request_ids[r];
+    const std::int64_t request_slot = p.evicting_request_slots[r];
     const bool* followed = p.followed_layouts + static_cast<std::int64_t>(d) * p.layouts;
-    if (request_id == p.scratch_request_id || !follows_layouts(p.followed_layouts, p.layouts, d)) {
+    if (request_slot == p.scratch_request_slot || !follows_layouts(p.followed_layouts, p.layouts, d)) {
         return;
     }
-    const std::int64_t blocks = p.block_counts[request_id * p.layouts + d];
+    const std::int64_t blocks = p.block_counts[request_slot * p.layouts + d];
     const std::int64_t page_size = p.page_size;
-    const std::int32_t* positions = p.block_rope_positions + request_id * p.request_blocks + p.layout_offsets[d];
+    const std::int32_t* positions = p.block_rope_positions + request_slot * p.request_blocks + p.layout_offsets[d];
     bool* request_presence = p.page_presence + static_cast<std::int64_t>(r) * p.layouts * p.pages;
     for (std::int64_t i = threadIdx.x; i < blocks; i += eviction_threads) {
         const std::int64_t page = positions[i] / page_size;
@@ -429,14 +429,14 @@ struct compact_lists_params {
     const std::int64_t* layout_mass_offsets;  // [layouts + 1, 2]
     const std::int64_t* layout_head_offsets;  // [layouts + 1]
     const std::uint8_t* layout_kinds;  // [layouts]
-    const std::int32_t* evicting_request_ids;  // [requests]
+    const std::int32_t* evicting_request_slots;  // [requests]
     std::int64_t page_size;
     std::int64_t request_blocks;
     std::int64_t mass_columns;
     std::int64_t kv_blocks;
     int layouts;
     int pages;
-    int scratch_request_id;
+    int scratch_request_slot;
 };
 
 // One CTA per evicting request along x and layout along y. The CTA moves the kept blocks of the layout up in the order
@@ -448,19 +448,19 @@ __global__ void __launch_bounds__(eviction_threads) compact_lists(const compact_
     ops::cuda::allow_next_kernel();
     const int r = static_cast<int>(blockIdx.x);
     const int d = static_cast<int>(blockIdx.y);
-    const std::int64_t request_id = p.evicting_request_ids[r];
-    if (request_id == p.scratch_request_id) {
+    const std::int64_t request_slot = p.evicting_request_slots[r];
+    if (request_slot == p.scratch_request_slot) {
         return;
     }
     const std::int64_t page_size = p.page_size;
     if (d == 0 && threadIdx.x == 0) {
-        p.rope_positions[request_id] = p.page_counts[r] * page_size;
+        p.rope_positions[request_slot] = p.page_counts[r] * page_size;
     }
     if (p.layout_kinds[d] == recurrent_state_kind) {
         return;
     }
     const bool kv_layout = p.layout_kinds[d] == kv_kind;
-    const std::int64_t blocks = p.block_counts[request_id * p.layouts + d];
+    const std::int64_t blocks = p.block_counts[request_slot * p.layouts + d];
     const std::int64_t heads = p.layout_head_offsets[d + 1] - p.layout_head_offsets[d];
     const std::int64_t list_offset = p.layout_offsets[d];
     const std::int64_t sums_offset = p.layout_mass_offsets[d * 2];
@@ -471,10 +471,10 @@ __global__ void __launch_bounds__(eviction_threads) compact_lists(const compact_
     const std::int32_t* source_positions = p.source_rope_positions + r * p.request_blocks + list_offset;
     const float* source_sums = p.source_mass_sums + r * p.mass_columns + sums_offset;
     const float* source_norms = p.source_mass_norms + r * p.kv_blocks + norms_offset;
-    std::int64_t* ptrs = p.block_ptrs + request_id * p.request_blocks + list_offset;
-    std::int32_t* positions = p.block_rope_positions + request_id * p.request_blocks + list_offset;
-    float* sums = p.mass_sums + request_id * p.mass_columns + sums_offset;
-    float* norms = p.mass_norms + request_id * p.kv_blocks + norms_offset;
+    std::int64_t* ptrs = p.block_ptrs + request_slot * p.request_blocks + list_offset;
+    std::int32_t* positions = p.block_rope_positions + request_slot * p.request_blocks + list_offset;
+    float* sums = p.mass_sums + request_slot * p.mass_columns + sums_offset;
+    float* norms = p.mass_norms + request_slot * p.kv_blocks + norms_offset;
 
     std::int64_t kept_count = 0;
     for (std::int64_t chunk = 0; chunk < blocks; chunk += eviction_threads) {
@@ -512,7 +512,7 @@ __global__ void __launch_bounds__(eviction_threads) compact_lists(const compact_
         }
     }
     if (threadIdx.x == 0) {
-        p.block_counts[request_id * p.layouts + d] = static_cast<std::int32_t>(kept_count);
+        p.block_counts[request_slot * p.layouts + d] = static_cast<std::int32_t>(kept_count);
     }
 }
 
@@ -575,12 +575,12 @@ at::Tensor gather_scores(const at::Tensor& scores, std::int64_t group_layouts, c
 
 void evict_pages(
     request_table& table,
-    const at::Tensor& evicting_request_ids,
+    const at::Tensor& evicting_request_slots,
     const communicator& comm,
     c10::cuda::CUDAStream stream
 ) {
     c10::cuda::CUDAStreamGuard guard(stream);
-    const std::int64_t requests = evicting_request_ids.size(0);
+    const std::int64_t requests = evicting_request_slots.size(0);
     const std::int64_t layouts = table.block_counts.size(1);
     if (requests == 0 || layouts == 0) {
         return;
@@ -592,9 +592,9 @@ void evict_pages(
     const std::int64_t request_blocks = table.block_ptrs.size(1);
     const std::int64_t mass_columns = table.mass_sums.size(1);
     const auto ranks = static_cast<std::int64_t>(comm.size());
-    const auto scratch_request_id = static_cast<int>(table.block_counts.size(0) - 1);
-    const at::Tensor request_ids = evicting_request_ids.to(at::kLong);
-    const at::Tensor source_positions = table.block_rope_positions.index_select(0, request_ids);
+    const auto scratch_request_slot = static_cast<int>(table.block_counts.size(0) - 1);
+    const at::Tensor request_slots = evicting_request_slots.to(at::kLong);
+    const at::Tensor source_positions = table.block_rope_positions.index_select(0, request_slots);
     const at::TensorOptions options = table.block_ptrs.options();
     const dim3 kv_grid(static_cast<unsigned>(requests), static_cast<unsigned>(kv_layouts));
     const dim3 layout_grid(static_cast<unsigned>(requests), static_cast<unsigned>(layouts));
@@ -622,7 +622,7 @@ void evict_pages(
                 .layout_head_offsets = table.layout_head_offsets.const_data_ptr<std::int64_t>(),
                 .layout_kinds = table.layout_kinds.const_data_ptr<std::uint8_t>(),
                 .params = table.params.data(),
-                .evicting_request_ids = evicting_request_ids.const_data_ptr<std::int32_t>(),
+                .evicting_request_slots = evicting_request_slots.const_data_ptr<std::int32_t>(),
                 .page_size = page_size,
                 .mass_columns = mass_columns,
                 .kv_blocks = kv_blocks,
@@ -631,7 +631,7 @@ void evict_pages(
                 .kv_layouts = static_cast<int>(kv_layouts),
                 .pages = static_cast<int>(pages),
                 .requests = static_cast<int>(requests),
-                .scratch_request_id = scratch_request_id,
+                .scratch_request_slot = scratch_request_slot,
             }
         );
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -663,7 +663,7 @@ void evict_pages(
                 .layout_mass_offsets = table.layout_mass_offsets.const_data_ptr<std::int64_t>(),
                 .layout_kinds = table.layout_kinds.const_data_ptr<std::uint8_t>(),
                 .params = table.params.data(),
-                .evicting_request_ids = evicting_request_ids.const_data_ptr<std::int32_t>(),
+                .evicting_request_slots = evicting_request_slots.const_data_ptr<std::int32_t>(),
                 .page_size = page_size,
                 .kv_blocks = kv_blocks,
                 .request_blocks = request_blocks,
@@ -675,7 +675,7 @@ void evict_pages(
                 .score_ranks = gathers ? static_cast<int>(ranks) : 1,
                 .group_layouts = static_cast<int>(group_layouts),
                 .requests = static_cast<int>(requests),
-                .scratch_request_id = scratch_request_id,
+                .scratch_request_slot = scratch_request_slot,
             }
         );
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -688,12 +688,12 @@ void evict_pages(
         .block_counts = table.block_counts.const_data_ptr<std::int32_t>(),
         .block_rope_positions = table.block_rope_positions.const_data_ptr<std::int32_t>(),
         .layout_offsets = table.layout_offsets.const_data_ptr<std::int32_t>(),
-        .evicting_request_ids = evicting_request_ids.const_data_ptr<std::int32_t>(),
+        .evicting_request_slots = evicting_request_slots.const_data_ptr<std::int32_t>(),
         .page_size = page_size,
         .request_blocks = request_blocks,
         .layouts = static_cast<int>(layouts),
         .pages = static_cast<int>(pages),
-        .scratch_request_id = scratch_request_id,
+        .scratch_request_slot = scratch_request_slot,
     };
     ops::cuda::launch<&mark_every_page>(
         ops::cuda::dependent,
@@ -720,14 +720,14 @@ void evict_pages(
     }
     const at::Tensor page_ranks = rank_kept_pages(
         table,
-        gather_request_params(table, evicting_request_ids, stream),
+        gather_request_params(table, evicting_request_slots, stream),
         listed_pages.gt(0)
     );
     const at::Tensor page_counts = page_ranks.amax(1) + 1;
 
-    const at::Tensor source_block_ptrs = table.block_ptrs.index_select(0, request_ids);
-    const at::Tensor source_mass_sums = table.mass_sums.index_select(0, request_ids);
-    const at::Tensor source_mass_norms = table.mass_norms.index_select(0, request_ids);
+    const at::Tensor source_block_ptrs = table.block_ptrs.index_select(0, request_slots);
+    const at::Tensor source_mass_sums = table.mass_sums.index_select(0, request_slots);
+    const at::Tensor source_mass_norms = table.mass_norms.index_select(0, request_slots);
     ops::cuda::launch<&compact_lists>(
         ops::cuda::dependent,
         ops::cuda::cta_grid(layout_grid),
@@ -750,14 +750,14 @@ void evict_pages(
             .layout_mass_offsets = table.layout_mass_offsets.const_data_ptr<std::int64_t>(),
             .layout_head_offsets = table.layout_head_offsets.const_data_ptr<std::int64_t>(),
             .layout_kinds = table.layout_kinds.const_data_ptr<std::uint8_t>(),
-            .evicting_request_ids = evicting_request_ids.const_data_ptr<std::int32_t>(),
+            .evicting_request_slots = evicting_request_slots.const_data_ptr<std::int32_t>(),
             .page_size = page_size,
             .request_blocks = request_blocks,
             .mass_columns = mass_columns,
             .kv_blocks = kv_blocks,
             .layouts = static_cast<int>(layouts),
             .pages = static_cast<int>(pages),
-            .scratch_request_id = scratch_request_id,
+            .scratch_request_slot = scratch_request_slot,
         }
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();

@@ -92,8 +92,8 @@ successor_modules(model_layouts layouts, std::optional<std::int64_t> draft_step,
     };
 }
 
-step_plan plan(std::vector<std::uint32_t> request_ids, std::vector<std::uint32_t> input_token_counts) {
-    return step_plan{.request_ids = std::move(request_ids), .input_token_counts = std::move(input_token_counts)};
+step_plan plan(std::vector<std::uint32_t> request_slots, std::vector<std::uint32_t> input_token_counts) {
+    return step_plan{.request_slots = std::move(request_slots), .input_token_counts = std::move(input_token_counts)};
 }
 
 template <typename value_type>
@@ -218,10 +218,10 @@ class shard_setup {
         return this->tested_shard.block_descriptors();
     }
 
-    add_result_type add(std::uint32_t request_id, add_request_params params, const block_store::lease& lease) {
+    add_result_type add(std::uint32_t request_slot, add_request_params params, const block_store::lease& lease) {
         return wait_for(run_on(
             this->tested_shard.loop(),
-            this->tested_shard.add_request(request_id, std::move(params), lease, std::stop_token{})
+            this->tested_shard.add_request(request_slot, std::move(params), lease, std::stop_token{})
         ));
     }
 
@@ -238,15 +238,15 @@ class shard_setup {
         return result->generated_tokens;
     }
 
-    stored_state_type store_blocks(std::uint32_t request_id) {
-        return wait_for(run_on(this->tested_shard.loop(), this->tested_shard.store_blocks(request_id)));
+    stored_state_type store_blocks(std::uint32_t request_slot) {
+        return wait_for(run_on(this->tested_shard.loop(), this->tested_shard.store_blocks(request_slot)));
     }
 
     /*!
      * @return The state that store_blocks returns for the request, which has one.
      */
-    state_record stored_state(std::uint32_t request_id) {
-        const stored_state_type stored = this->store_blocks(request_id);
+    state_record stored_state(std::uint32_t request_slot) {
+        const stored_state_type stored = this->store_blocks(request_slot);
         REQUIRE(stored.has_value());
         REQUIRE(stored->has_value());
         return **stored;
@@ -255,12 +255,12 @@ class shard_setup {
     /*!
      * @return The tokens that a step of one decoding request with one input token generates.
      */
-    std::vector<std::int64_t> decode(std::uint32_t request_id) {
-        return this->generate(plan({request_id}, {1}))[0];
+    std::vector<std::int64_t> decode(std::uint32_t request_slot) {
+        return this->generate(plan({request_slot}, {1}))[0];
     }
 
-    void remove(std::uint32_t request_id) {
-        wait_for(run_on(this->tested_shard.loop(), this->tested_shard.remove_request(request_id)));
+    void remove(std::uint32_t request_slot) {
+        wait_for(run_on(this->tested_shard.loop(), this->tested_shard.remove_request(request_slot)));
     }
 
     block_cache::statistics_type statistics() {
@@ -466,8 +466,8 @@ std::uint64_t store_reads(const block_store& store) {
 }
 
 /*!
- * @brief Runs the request that has the tokens 1 to 6 and the request id 0 in source for one prefill step and three
- * decoding steps, stores its blocks, removes it, adds it again with the request id 0 to resumed from the returned keys,
+ * @brief Runs the request that has the tokens 1 to 6 and the request slot 0 in source for one prefill step and three
+ * decoding steps, stores its blocks, removes it, adds it again in request slot 0 to resumed from the returned keys,
  * and runs one prefill step and two decoding steps in resumed.
  * @return The tokens that the request generated in resumed.
  */
@@ -517,8 +517,8 @@ generate_after_resume(shard_setup& source, shard_setup& resumed, const block_sto
 }
 
 /*!
- * @brief The tokens that the request of generate_after_resume generates in its last three steps when it runs without
- * an interruption with the request id 1 in target.
+ * @brief The tokens that the request of generate_after_resume generates in its last three steps when it runs in
+ * request slot 1 in target without an interruption.
  */
 std::vector<std::int64_t> generate_without_interruption(shard_setup& target, const block_store::lease& lease) {
     REQUIRE(target.add(1, new_request(successors(1, 6), target.descriptors()), lease).has_value());
@@ -663,8 +663,8 @@ eviction_policy sink_gap_policy() {
 }
 
 /*!
- * @brief Adds a request with the request id 1 that starts from state with the input token next_token, runs it in the
- * same steps as the request with the request id 0, which has the same history and the same next token, and requires
+ * @brief Adds a request in request slot 1 that starts from state with the input token next_token, runs it in the
+ * same steps as the request in request slot 0, which has the same history and the same next token, and requires
  * that both generate the same tokens with equal block lists for decode_steps steps.
  */
 void require_resumed_request_follows(
@@ -913,7 +913,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "an add_request whose store read fails returns the error of the store, and no request has the request id afterwards"
+    "an add_request whose store read fails returns the error of the store, and no request has the request slot "
+    "afterwards"
 ) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");

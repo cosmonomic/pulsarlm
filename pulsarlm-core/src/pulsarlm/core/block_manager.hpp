@@ -38,8 +38,8 @@ namespace pulsarlm::core {
  * list and that has a key remains in the block cache with its key and its content until the cache gives its memory to
  * another block.
  *
- * The manager reads no token and no row of the request table. A request id is a label that the caller
- * chooses, and the shard passes the request id that the request has in the request table.
+ * The manager reads no token and nothing of the request table. A request id is a label that the caller chooses, and
+ * the shard passes the request slot of the request as its request id.
  *
  * @pre One thread calls every function, which is the thread of the shard that owns the manager.
  */

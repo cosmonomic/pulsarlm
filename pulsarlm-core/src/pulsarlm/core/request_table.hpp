@@ -81,14 +81,15 @@ struct request_params {
 static_assert(std::is_trivially_copyable_v<request_params>);
 
 /*!
- * @brief The state of the running requests on one GPU, one entry per request id and one scratch entry after them.
+ * @brief The state of the running requests on one GPU, one request slot per running request and the scratch request
+ * slot after them.
  *
- * Entry r of each field contains the state of the running request whose request id is r, from the start of the
- * request until its last step completes. The scratch entry is the entry shape.max_running_requests, which the
- * entries of a step without a request name, so that the graph of a step reads and writes them without a mask. The
- * contents of the scratch entry have no meaning. The host writes params once when the request starts, and writes the
- * block fields through the change of a step. The GPU writes the other fields inside the graph of a step, after the
- * host has set them once when the request starts.
+ * Request slot r of each field contains the state of the running request that occupies request slot r, from the start
+ * of the request until its last step completes. The scratch request slot is the request slot
+ * shape.max_running_requests, which the entries of a step without a request name, so that the graph of a step reads and
+ * writes them without a mask. The contents of the scratch request slot have no meaning. The host writes params once
+ * when the request starts, and writes the block fields through the change of a step. The GPU writes the other fields
+ * inside the graph of a step, after the host has set them once when the request starts.
  *
  * A table can move and cannot be copied.
  */
@@ -97,7 +98,7 @@ struct request_table {
 
     /*!
      * @brief The blocks of every layout of each request. The blocks of layout d of a request are the entries
-     * [layout_offsets[d], layout_offsets[d] + block_counts[request_id, d]) of the row of the request.
+     * [layout_offsets[d], layout_offsets[d] + block_counts[request_slot, d]) of the request slot of the request.
      */
     at::Tensor block_ptrs;  // int64 [max_running_requests + 1, request_blocks]
     /*!
@@ -126,15 +127,15 @@ struct request_table {
     at::Tensor rope_positions;  // int64 [max_running_requests + 1]
     /*!
      * @brief The accumulated mass of every block of each kv layout, one entry for each query head of the layout. The
-     * entries of block i of layout d of a request start at layout_mass_offsets[d, 0] + i x query_heads of d in the row
-     * of the request, and the blocks are in the order of block_ptrs. The entries of a block that the request does not
-     * have are 0.
+     * entries of block i of layout d of a request start at layout_mass_offsets[d, 0] + i x query_heads of d in the
+     * request slot of the request, and the blocks are in the order of block_ptrs. The entries of a block that the
+     * request does not have are 0.
      */
     at::Tensor mass_sums;  // fp32 [max_running_requests + 1, request mass columns]
     /*!
      * @brief The accumulated norm of the mass of every block of each kv layout. The entry of block i of layout d of a
-     * request is at layout_mass_offsets[d, 1] + i in the row of the request. The density of a block in a query head is
-     * its entry of mass_sums divided by its entry of mass_norms.
+     * request is at layout_mass_offsets[d, 1] + i in the request slot of the request. The density of a block in a query
+     * head is its entry of mass_sums divided by its entry of mass_norms.
      */
     at::Tensor mass_norms;  // fp32 [max_running_requests + 1, request kv blocks]
     /*!
@@ -143,7 +144,7 @@ struct request_table {
     at::Tensor density_counts;  // int64 [max_running_requests + 1, kv layouts]
     /*!
      * @brief The mean of the sampled densities of each query head of each kv layout. The entries of layout d start
-     * at layout_head_offsets[d] in the row of the request.
+     * at layout_head_offsets[d] in the request slot of the request.
      */
     at::Tensor density_means;  // fp64 [max_running_requests + 1, request query heads]
     /*!
@@ -162,8 +163,8 @@ struct request_table {
     at::Tensor score_m2s;  // fp64 [max_running_requests + 1, kv layouts]
 
     /*!
-     * @brief The offset of the blocks of each layout in a row of block_ptrs, in the order of the descriptors. The
-     * last entry is request_blocks. The shard never changes this tensor.
+     * @brief The offset of the blocks of each layout in one request slot of block_ptrs, in the order of the
+     * descriptors. The last entry is request_blocks. The shard never changes this tensor.
      */
     at::Tensor layout_offsets;  // int32 [layouts + 1]
     /*!
@@ -173,20 +174,21 @@ struct request_table {
      */
     at::Tensor layout_mass_widths;  // int64 [layouts, 2]
     /*!
-     * @brief Row d contains the offset of the entries of layout d in a row of mass_sums and in a row of mass_norms.
-     * A layout of another kind than kv has no entries at that place. The last row contains the sizes of the two
-     * rows. The shard never changes this tensor.
+     * @brief Row d contains the offset of the entries of layout d in one request slot of mass_sums and in one request
+     * slot of mass_norms. A layout of another kind than kv has no entries at that place. The last row contains the
+     * numbers of entries of one request slot of mass_sums and of one request slot of mass_norms. The shard never
+     * changes this tensor.
      */
     at::Tensor layout_mass_offsets;  // int64 [layouts + 1, 2]
     /*!
-     * @brief The offset of the query heads of each layout in a row of density_means. A layout of another kind than
-     * kv has no query heads at that place. The last entry is the size of the row. The shard never changes this
-     * tensor.
+     * @brief The offset of the query heads of each layout in one request slot of density_means. A layout of another
+     * kind than kv has no query heads at that place. The last entry is the number of entries of one request slot of
+     * density_means. The shard never changes this tensor.
      */
     at::Tensor layout_head_offsets;  // int64 [layouts + 1]
     /*!
-     * @brief The offset in a row of block_ptrs of the blocks of each recurrent state layout, in the order of the
-     * descriptors. The shard never changes this tensor.
+     * @brief The offset in one request slot of block_ptrs of the blocks of each recurrent state layout, in the order of
+     * the descriptors. The shard never changes this tensor.
      */
     at::Tensor recurrent_layout_offsets;  // int64 [recurrent state layouts]
     /*!
@@ -250,7 +252,7 @@ std::size_t layout_block_capacity(const block_descriptor& descriptor, const engi
  * @brief Makes the table of a GPU.
  *
  * Every entry of every tensor is 0. Every value of params is 0, except that threshold_quantile is minus infinity and
- * cycle_tokens is 1, so that a request id whose params the host has not written measures no mass.
+ * cycle_tokens is 1, so that a request slot whose params the host has not written measures no mass.
  *
  * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
  * @param draft_hidden_dim The number of entries of a draft hidden state, or 0 when the engine has no draft model.
@@ -271,14 +273,14 @@ request_table make_request_table(
 );
 
 /*!
- * @brief Queues the copy of params to table.params[request_id] on stream.
+ * @brief Queues the copy of params to table.params[request_slot] on stream.
  *
- * @pre request_id is less than shape.max_running_requests of table.
+ * @pre request_slot is less than shape.max_running_requests of table.
  * @pre params is in pinned host memory, and stays unchanged until the copy completes.
  */
 void write_request_params(
     request_table& table,
-    std::uint32_t request_id,
+    std::uint32_t request_slot,
     const request_params& params,
     c10::cuda::CUDAStream stream
 );
@@ -288,36 +290,36 @@ void write_request_params(
  * same name in the singular.
  */
 struct step_request_params {
-    at::Tensor temperatures;  // fp32 [request_ids]
-    at::Tensor top_p;  // fp32 [request_ids]
-    at::Tensor top_k;  // int64 [request_ids]
-    at::Tensor seeds;  // int64 [request_ids]
-    at::Tensor prefill_end_positions;  // int64 [request_ids]
-    at::Tensor max_generated_tokens;  // int64 [request_ids]
-    at::Tensor cycle_tokens;  // int64 [request_ids]
-    at::Tensor mass_tokens;  // int64 [request_ids]
-    at::Tensor min_samples;  // int64 [request_ids]
-    at::Tensor threshold_quantiles;  // fp64 [request_ids]
-    at::Tensor attention_mass_decays;  // fp64 [request_ids]
-    at::Tensor sink_pages;  // int32 [request_ids]
-    at::Tensor working_pages;  // int32 [request_ids]
-    at::Tensor capacity_pages;  // int32 [request_ids]
+    at::Tensor temperatures;  // fp32 [request_slots]
+    at::Tensor top_p;  // fp32 [request_slots]
+    at::Tensor top_k;  // int64 [request_slots]
+    at::Tensor seeds;  // int64 [request_slots]
+    at::Tensor prefill_end_positions;  // int64 [request_slots]
+    at::Tensor max_generated_tokens;  // int64 [request_slots]
+    at::Tensor cycle_tokens;  // int64 [request_slots]
+    at::Tensor mass_tokens;  // int64 [request_slots]
+    at::Tensor min_samples;  // int64 [request_slots]
+    at::Tensor threshold_quantiles;  // fp64 [request_slots]
+    at::Tensor attention_mass_decays;  // fp64 [request_slots]
+    at::Tensor sink_pages;  // int32 [request_slots]
+    at::Tensor working_pages;  // int32 [request_slots]
+    at::Tensor capacity_pages;  // int32 [request_slots]
 };
 
 /*!
- * @brief Queues one kernel on stream that reads table.params of each request of request_ids.
+ * @brief Queues one kernel on stream that reads table.params of each request slot of request_slots.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
- * Each tensor of the result has one value for each value of request_ids, in the order of request_ids. A seed has the
- * same bits in its int64 value.
+ * Each tensor of the result has one value for each value of request_slots, in the order of request_slots. A seed has
+ * the same bits in its int64 value.
  *
- * @param request_ids int32 on the GPU of table. Every value is less than or equal to shape.max_running_requests of
+ * @param request_slots int32 on the GPU of table. Every value is less than or equal to shape.max_running_requests of
  * table.
  * @pre No value of table.params that the call reads, other than a seed, is above the largest value of the dtype of
  * its tensor.
  */
 step_request_params
-gather_request_params(const request_table& table, const at::Tensor& request_ids, c10::cuda::CUDAStream stream);
+gather_request_params(const request_table& table, const at::Tensor& request_slots, c10::cuda::CUDAStream stream);
 
 }  // namespace pulsarlm::core

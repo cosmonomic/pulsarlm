@@ -32,7 +32,7 @@ namespace {
 [[maybe_unused]] const bool eager_module_loading = setenv("CUDA_MODULE_LOADING", "EAGER", 1) == 0;
 
 constexpr std::int64_t page_size = 4;
-constexpr std::int32_t scratch_request_id = 3;
+constexpr std::int32_t scratch_request_slot = 3;
 constexpr double infinity = std::numeric_limits<double>::infinity();
 
 const auto kv_kind = static_cast<std::uint8_t>(block_descriptor(kv_block_descriptor{}).index());
@@ -71,8 +71,8 @@ request_table make_long_table(const std::vector<block_descriptor>& descriptors) 
     return make_request_table(shape, descriptors, 0, at::kFloat, communicator(), device);
 }
 
-at::Tensor make_evicting_request_ids(const std::vector<std::int32_t>& evicting_request_ids) {
-    return at::tensor(evicting_request_ids, at::dtype(at::kInt)).to(device);
+at::Tensor make_evicting_request_slots(const std::vector<std::int32_t>& evicting_request_slots) {
+    return at::tensor(evicting_request_slots, at::dtype(at::kInt)).to(device);
 }
 
 /*!
@@ -138,7 +138,7 @@ void add_welford_sample(std::int64_t& count, double& mean, double& m2, double x)
 }
 
 /*!
- * @brief Steps A to I of the eviction of the request with the request id s on the host tables of the first
+ * @brief Steps A to I of the eviction of the request in request slot s on the host tables of the first
  * tables.size() ranks, with the params policy[s]. A rank after them contributes no page and no score.
  */
 void evict_request_on_host(
@@ -390,19 +390,19 @@ void evict_request_on_host(
 }
 
 /*!
- * @return Host copies of tables after the eviction of evicting_request_ids that the host reference computes, with the
+ * @return Host copies of tables after the eviction of evicting_request_slots that the host reference computes, with the
  * params of the first table as the policy of every table.
  */
 std::vector<request_table>
-evict_on_host(std::span<const request_table> tables, const std::vector<std::int32_t>& evicting_request_ids) {
+evict_on_host(std::span<const request_table> tables, const std::vector<std::int32_t>& evicting_request_slots) {
     const std::vector<request_params> policy = download_request_params(tables.front());
     std::vector<request_table> host_tables;
     for (const request_table& table : tables) {
         host_tables.push_back(copy_table(table, host_device));
     }
-    for (const std::int32_t request_id : evicting_request_ids) {
-        if (request_id != scratch_request_id) {
-            evict_request_on_host(host_tables, policy, request_id);
+    for (const std::int32_t request_slot : evicting_request_slots) {
+        if (request_slot != scratch_request_slot) {
+            evict_request_on_host(host_tables, policy, request_slot);
         }
     }
     return host_tables;
@@ -432,21 +432,21 @@ std::string table_mismatch(const request_table& actual, const request_table& exp
     }
     const host_layouts geometry(host);
     const auto counts = host.block_counts.accessor<std::int32_t, 2>();
-    for (std::int64_t request_id = 0; request_id < host.block_counts.size(0); request_id++) {
+    for (std::int64_t request_slot = 0; request_slot < host.block_counts.size(0); request_slot++) {
         for (std::int64_t d = 0; d < geometry.layouts(); d++) {
             const std::int64_t offset = geometry.offsets[d];
-            const std::int64_t n = counts[request_id][d];
+            const std::int64_t n = counts[request_slot][d];
             if (!at::equal(
-                    host.block_ptrs[request_id].narrow(0, offset, n),
-                    expected.block_ptrs[request_id].narrow(0, offset, n)
+                    host.block_ptrs[request_slot].narrow(0, offset, n),
+                    expected.block_ptrs[request_slot].narrow(0, offset, n)
                 )) {
-                return std::format("block_ptrs of request_id {} and layout {}", request_id, d);
+                return std::format("block_ptrs of request_slot {} and layout {}", request_slot, d);
             }
             if (!at::equal(
-                    host.block_rope_positions[request_id].narrow(0, offset, n),
-                    expected.block_rope_positions[request_id].narrow(0, offset, n)
+                    host.block_rope_positions[request_slot].narrow(0, offset, n),
+                    expected.block_rope_positions[request_slot].narrow(0, offset, n)
                 )) {
-                return std::format("block_rope_positions of request_id {} and layout {}", request_id, d);
+                return std::format("block_rope_positions of request_slot {} and layout {}", request_slot, d);
             }
         }
     }
@@ -471,39 +471,45 @@ std::vector<std::int64_t> page_range(std::int64_t first, std::int64_t end) {
     return pages;
 }
 
-std::int64_t block_ptr(std::int64_t request_id, std::int64_t layout, std::int64_t page) {
-    return 1'000'000 * (request_id + 1) + 1'000 * (layout + 1) + page;
+std::int64_t block_ptr(std::int64_t request_slot, std::int64_t layout, std::int64_t page) {
+    return 1'000'000 * (request_slot + 1) + 1'000 * (layout + 1) + page;
 }
 
 /*!
- * @brief Gives layout d of the request request_id one block for each page of pages, in that order.
+ * @brief Gives layout d of the request in the request slot request_slot one block for each page of pages, in that
+ * order.
  */
-void set_blocks(request_table& table, std::int64_t request_id, std::int64_t d, const std::vector<std::int64_t>& pages) {
+void set_blocks(
+    request_table& table,
+    std::int64_t request_slot,
+    std::int64_t d,
+    const std::vector<std::int64_t>& pages
+) {
     const host_layouts geometry(table);
     std::vector<std::int64_t> ptrs;
     std::vector<std::int32_t> positions;
     for (const std::int64_t page : pages) {
-        ptrs.push_back(block_ptr(request_id, d, page));
+        ptrs.push_back(block_ptr(request_slot, d, page));
         positions.push_back(static_cast<std::int32_t>(page * page_size));
     }
     const auto n = static_cast<std::int64_t>(pages.size());
-    assign(table.block_ptrs[request_id].narrow(0, geometry.offsets[d], n), ptrs);
-    assign(table.block_rope_positions[request_id].narrow(0, geometry.offsets[d], n), positions);
-    table.block_counts[request_id][d].fill_(static_cast<std::int32_t>(n));
+    assign(table.block_ptrs[request_slot].narrow(0, geometry.offsets[d], n), ptrs);
+    assign(table.block_rope_positions[request_slot].narrow(0, geometry.offsets[d], n), positions);
+    table.block_counts[request_slot][d].fill_(static_cast<std::int32_t>(n));
 }
 
 /*!
- * @brief Sets the history of the request request_id to history_pages full pages, so that its RoPE position follows the
- * last of them.
+ * @brief Sets the history of the request in the request slot request_slot to history_pages full pages, so that its RoPE
+ * position follows the last of them.
  */
-void set_history(request_table& table, std::int64_t request_id, std::int64_t history_pages) {
-    table.history_positions[request_id].fill_(history_pages * page_size);
-    table.rope_positions[request_id].fill_(history_pages * page_size);
+void set_history(request_table& table, std::int64_t request_slot, std::int64_t history_pages) {
+    table.history_positions[request_slot].fill_(history_pages * page_size);
+    table.rope_positions[request_slot].fill_(history_pages * page_size);
 }
 
 void set_policy(
     request_table& table,
-    std::uint32_t request_id,
+    std::uint32_t request_slot,
     std::uint64_t cycle_tokens,
     std::uint32_t sink_pages,
     std::uint32_t working_pages,
@@ -513,7 +519,7 @@ void set_policy(
 ) {
     upload_request_params(
         table,
-        request_id,
+        request_slot,
         request_params{
             .temperature = 0.0F,
             .top_p = 0.0F,
@@ -533,19 +539,19 @@ void set_policy(
     );
 }
 
-void set_capacity_pages(request_table& table, std::uint32_t request_id, std::uint32_t capacity_pages) {
-    request_params params = download_request_params(table)[request_id];
+void set_capacity_pages(request_table& table, std::uint32_t request_slot, std::uint32_t capacity_pages) {
+    request_params params = download_request_params(table)[request_slot];
     params.capacity_pages = capacity_pages;
-    upload_request_params(table, request_id, params);
+    upload_request_params(table, request_slot, params);
 }
 
 /*!
- * @brief Sets the accumulated mass of the blocks of kv layout d of the request request_id, so that block i has the norm
- * norms[i] and the density densities[i][q] in query head q.
+ * @brief Sets the accumulated mass of the blocks of kv layout d of the request in the request slot request_slot, so
+ * that block i has the norm norms[i] and the density densities[i][q] in query head q.
  */
 void set_mass(
     request_table& table,
-    std::int64_t request_id,
+    std::int64_t request_slot,
     std::int64_t d,
     const density_rows& densities,
     const std::vector<float>& norms
@@ -559,15 +565,15 @@ void set_mass(
         }
     }
     const auto n = static_cast<std::int64_t>(norms.size());
-    assign(table.mass_sums[request_id].narrow(0, geometry.mass_offsets[2 * d], n * heads), sums);
-    assign(table.mass_norms[request_id].narrow(0, geometry.mass_offsets[2 * d + 1], n), norms);
+    assign(table.mass_sums[request_slot].narrow(0, geometry.mass_offsets[2 * d], n * heads), sums);
+    assign(table.mass_norms[request_slot].narrow(0, geometry.mass_offsets[2 * d + 1], n), norms);
 }
 
-void set_zero_norm(request_table& table, std::int64_t request_id, std::int64_t d, std::int64_t block) {
+void set_zero_norm(request_table& table, std::int64_t request_slot, std::int64_t d, std::int64_t block) {
     const host_layouts geometry(table);
     const std::int64_t heads = geometry.heads(d);
-    table.mass_sums[request_id].narrow(0, geometry.mass_offsets[2 * d] + block * heads, heads).zero_();
-    table.mass_norms[request_id][geometry.mass_offsets[2 * d + 1] + block].fill_(0.0F);
+    table.mass_sums[request_slot].narrow(0, geometry.mass_offsets[2 * d] + block * heads, heads).zero_();
+    table.mass_norms[request_slot][geometry.mass_offsets[2 * d + 1] + block].fill_(0.0F);
 }
 
 density_rows random_densities(std::int64_t blocks, std::int64_t heads, std::mt19937& generator) {
@@ -603,55 +609,55 @@ density_rows low_densities_at(std::int64_t blocks, const std::set<std::int64_t>&
 }
 
 /*!
- * @brief Gives kv layout d of the request request_id density moments of mean 1 and standard deviation 1 in each query
- * head, and score moments of mean 0 and standard deviation 1, each from 101 samples.
+ * @brief Gives kv layout d of the request in the request slot request_slot density moments of mean 1 and standard
+ * deviation 1 in each query head, and score moments of mean 0 and standard deviation 1, each from 101 samples.
  */
-void set_unit_moments(request_table& table, std::int64_t request_id, std::int64_t d) {
+void set_unit_moments(request_table& table, std::int64_t request_slot, std::int64_t d) {
     const host_layouts geometry(table);
     const std::int64_t k = geometry.kv_index(d);
-    table.density_counts[request_id][k].fill_(101);
-    table.density_means[request_id].narrow(0, geometry.head_offsets[d], geometry.heads(d)).fill_(1.0);
-    table.density_m2s[request_id].narrow(0, geometry.head_offsets[d], geometry.heads(d)).fill_(100.0);
-    table.score_counts[request_id][k].fill_(101);
-    table.score_means[request_id][k].fill_(0.0);
-    table.score_m2s[request_id][k].fill_(100.0);
+    table.density_counts[request_slot][k].fill_(101);
+    table.density_means[request_slot].narrow(0, geometry.head_offsets[d], geometry.heads(d)).fill_(1.0);
+    table.density_m2s[request_slot].narrow(0, geometry.head_offsets[d], geometry.heads(d)).fill_(100.0);
+    table.score_counts[request_slot][k].fill_(101);
+    table.score_means[request_slot][k].fill_(0.0);
+    table.score_m2s[request_slot][k].fill_(100.0);
 }
 
-std::vector<std::int64_t> list_pages(const request_table& table, std::int64_t request_id, std::int64_t d) {
+std::vector<std::int64_t> list_pages(const request_table& table, std::int64_t request_slot, std::int64_t d) {
     const host_layouts geometry(table);
-    const std::int64_t n = table.block_counts[request_id][d].item<std::int32_t>();
+    const std::int64_t n = table.block_counts[request_slot][d].item<std::int32_t>();
     std::vector<std::int64_t> pages;
     for (const std::int32_t position :
-         host_copy<std::int32_t>(table.block_rope_positions[request_id].narrow(0, geometry.offsets[d], n))) {
+         host_copy<std::int32_t>(table.block_rope_positions[request_slot].narrow(0, geometry.offsets[d], n))) {
         pages.push_back(position / page_size);
     }
     return pages;
 }
 
-std::vector<std::int64_t> list_ptrs(const request_table& table, std::int64_t request_id, std::int64_t d) {
+std::vector<std::int64_t> list_ptrs(const request_table& table, std::int64_t request_slot, std::int64_t d) {
     const host_layouts geometry(table);
-    const std::int64_t n = table.block_counts[request_id][d].item<std::int32_t>();
-    return host_copy<std::int64_t>(table.block_ptrs[request_id].narrow(0, geometry.offsets[d], n));
+    const std::int64_t n = table.block_counts[request_slot][d].item<std::int32_t>();
+    return host_copy<std::int64_t>(table.block_ptrs[request_slot].narrow(0, geometry.offsets[d], n));
 }
 
 std::vector<std::int64_t>
-block_ptrs_of_pages(std::int64_t request_id, std::int64_t d, const std::vector<std::int64_t>& pages) {
+block_ptrs_of_pages(std::int64_t request_slot, std::int64_t d, const std::vector<std::int64_t>& pages) {
     std::vector<std::int64_t> ptrs;
     for (const std::int64_t page : pages) {
-        ptrs.push_back(block_ptr(request_id, d, page));
+        ptrs.push_back(block_ptr(request_slot, d, page));
     }
     return ptrs;
 }
 
 /*!
- * @brief Runs evict_pages on table for evicting_request_ids on the current stream and returns the host reference of the
- * same eviction, computed from table before the call.
+ * @brief Runs evict_pages on table for evicting_request_slots on the current stream and returns the host reference of
+ * the same eviction, computed from table before the call.
  */
-request_table evict_and_expect(request_table& table, const std::vector<std::int32_t>& evicting_request_ids) {
-    std::vector<request_table> expected = evict_on_host(std::span(&table, 1), evicting_request_ids);
+request_table evict_and_expect(request_table& table, const std::vector<std::int32_t>& evicting_request_slots) {
+    std::vector<request_table> expected = evict_on_host(std::span(&table, 1), evicting_request_slots);
     evict_pages(
         table,
-        make_evicting_request_ids(evicting_request_ids),
+        make_evicting_request_slots(evicting_request_slots),
         communicator(),
         c10::cuda::getCurrentCUDAStream()
     );
@@ -674,17 +680,17 @@ std::vector<request_table> make_rank_tables(
 }
 
 /*!
- * @brief Runs evict_pages on every rank for evicting_request_ids, each rank on its own thread.
+ * @brief Runs evict_pages on every rank for evicting_request_slots, each rank on its own thread.
  */
 void evict_on_ranks(
     std::vector<request_table>& tables,
     const std::vector<communicator>& communicators,
-    const std::vector<std::int32_t>& evicting_request_ids
+    const std::vector<std::int32_t>& evicting_request_slots
 ) {
-    const at::Tensor request_ids = make_evicting_request_ids(evicting_request_ids);
+    const at::Tensor request_slots = make_evicting_request_slots(evicting_request_slots);
     c10::cuda::device_synchronize();
     run_on_ranks(tables.size(), [&](std::size_t rank) {
-        evict_pages(tables[rank], request_ids, communicators[rank], c10::cuda::getCurrentCUDAStream());
+        evict_pages(tables[rank], request_slots, communicators[rank], c10::cuda::getCurrentCUDAStream());
     });
 }
 
@@ -745,7 +751,7 @@ TEST_CASE("an eviction that names no request leaves the table unchanged") {
 
     evict_pages(
         table,
-        make_evicting_request_ids({scratch_request_id, scratch_request_id}),
+        make_evicting_request_slots({scratch_request_slot, scratch_request_slot}),
         communicator(),
         c10::cuda::getCurrentCUDAStream()
     );
@@ -765,7 +771,7 @@ TEST_CASE("sampling over two consecutive cycle ends adds the pages before the la
     set_blocks(table, 0, 0, page_range(0, 4));
     set_mass(table, 0, 0, random_densities(4, 2, generator), random_norms(4, generator));
 
-    const request_table first_expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table first_expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, first_expected) == "");
     REQUIRE(table.density_counts[0][0].item<std::int64_t>() == 0);
@@ -780,7 +786,7 @@ TEST_CASE("sampling over two consecutive cycle ends adds the pages before the la
     const std::vector<float> sums = host_copy<float>(table.mass_sums[0]);
     const std::vector<float> norms = host_copy<float>(table.mass_norms[0]);
 
-    const request_table second_expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table second_expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, second_expected) == "");
     REQUIRE(table.density_counts[0][0].item<std::int64_t>() == 2);
@@ -807,7 +813,7 @@ TEST_CASE("a layout samples no score before its density moments warm up and evic
     set_mass(table, 0, 0, random_densities(9, 2, generator), random_norms(9, generator));
     set_zero_norm(table, 0, 0, 2);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     REQUIRE(table.density_counts[0][0].item<std::int64_t>() == 3);
@@ -838,7 +844,7 @@ TEST_CASE("after the warm-up a kv layout evicts the pages below the threshold an
     }
     table.density_m2s[0][2].fill_(0.0);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     const std::vector<std::int64_t> first_ptrs = list_ptrs(table, 0, 0);
@@ -861,11 +867,11 @@ TEST_CASE("an infinite quantile evicts every unprotected page with a score, and 
     const std::vector<block_descriptor> descriptors = one_kv_layout();
     request_table table = make_table(descriptors, communicator());
     std::mt19937 generator(17);
-    for (const std::int64_t request_id : {0, 1}) {
-        set_history(table, request_id, 10);
-        set_blocks(table, request_id, 0, page_range(0, 10));
-        set_mass(table, request_id, 0, random_densities(10, 2, generator), random_norms(10, generator));
-        set_unit_moments(table, request_id, 0);
+    for (const std::int64_t request_slot : {0, 1}) {
+        set_history(table, request_slot, 10);
+        set_blocks(table, request_slot, 0, page_range(0, 10));
+        set_mass(table, request_slot, 0, random_densities(10, 2, generator), random_norms(10, generator));
+        set_unit_moments(table, request_slot, 0);
     }
     set_policy(table, 0, 8, 1, 3, 0, infinity, 2);
     set_policy(table, 1, 8, 1, 3, 0, -infinity, 2);
@@ -896,7 +902,7 @@ TEST_CASE("a page that one of two kv layouts keeps keeps its position, and a pag
     request_table table = make_table(descriptors, communicator());
     set_two_evicting_kv_layouts(table, descriptors);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     REQUIRE((list_ptrs(table, 0, 0) == block_ptrs_of_pages(0, 0, {0, 1, 4, 5, 6, 7, 8, 9})));
@@ -920,7 +926,7 @@ TEST_CASE("a follower keeps a block while a layout that it follows keeps the pag
     request_table table = make_table(descriptors, communicator());
     set_two_evicting_kv_layouts(table, descriptors);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     REQUIRE((list_ptrs(table, 0, 2) == block_ptrs_of_pages(0, 2, {0, 1, 2, 4, 5, 6, 7, 8, 9})));
@@ -944,7 +950,7 @@ TEST_CASE("a sliding window layout loses no block and a recurrent state layout s
     set_two_evicting_kv_layouts(table, descriptors);
     const std::vector<std::int64_t> recurrent_ptrs = host_copy<std::int64_t>(table.block_ptrs[0].narrow(0, 19, 3));
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     REQUIRE((list_ptrs(table, 0, 0) == block_ptrs_of_pages(0, 0, {0, 1, 4, 5, 6, 7, 8, 9})));
@@ -969,7 +975,7 @@ TEST_CASE(
     set_blocks(table, 0, 1, page_range(2, 10));
     set_capacity_pages(table, 0, 10);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     REQUIRE((list_ptrs(table, 0, 0) == block_ptrs_of_pages(0, 0, {0, 4, 5, 6, 7, 8, 9})));
@@ -1010,7 +1016,7 @@ TEST_CASE("the capacity evicts the oldest unprotected pages until the pages of o
         set_two_evicting_kv_layouts(one_head_table, one_head);
         set_capacity_pages(one_head_table, 0, 9);
 
-        const request_table expected = evict_and_expect(one_head_table, {0, scratch_request_id});
+        const request_table expected = evict_and_expect(one_head_table, {0, scratch_request_slot});
 
         REQUIRE(table_mismatch(one_head_table, expected) == "");
         REQUIRE((list_ptrs(one_head_table, 0, 0) == block_ptrs_of_pages(0, 0, {0, 4, 5, 6, 7, 8, 9})));
@@ -1040,7 +1046,7 @@ TEST_CASE("the compaction moves the remaining blocks up with their mass and clea
     const std::vector<float> sums = host_copy<float>(table.mass_sums[0]);
     const std::vector<float> norms = host_copy<float>(table.mass_norms[0]);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     const std::vector<std::int64_t> kept_pages{0, 1, 4, 5, 6, 7, 8, 9};
@@ -1057,29 +1063,29 @@ TEST_CASE("the compaction moves the remaining blocks up with their mass and clea
     REQUIRE((host_copy<float>(table.mass_norms[0]) == expected_norms));
 }
 
-TEST_CASE("one call evicts two requests with different policies and changes no other row") {
+TEST_CASE("one call evicts two requests with different policies and changes no other request slot") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::vector<block_descriptor> descriptors = one_kv_layout();
     request_table table = make_table(descriptors, communicator());
     std::mt19937 generator(29);
-    for (const std::int64_t request_id : {0, 1, 2}) {
-        set_history(table, request_id, 10);
-        set_blocks(table, request_id, 0, page_range(0, 10));
-        set_mass(table, request_id, 0, random_densities(10, 2, generator), random_norms(10, generator));
-        set_unit_moments(table, request_id, 0);
+    for (const std::int64_t request_slot : {0, 1, 2}) {
+        set_history(table, request_slot, 10);
+        set_blocks(table, request_slot, 0, page_range(0, 10));
+        set_mass(table, request_slot, 0, random_densities(10, 2, generator), random_norms(10, generator));
+        set_unit_moments(table, request_slot, 0);
     }
     set_policy(table, 0, 8, 1, 3, 0, 0.0, 2);
     set_policy(table, 1, 8, 2, 2, 0, 0.0, 2);
     set_policy(table, 2, 4, 0, 2, 7, -1.0, 3);
     const request_table before = copy_table(table, host_device);
-    const std::vector<std::int32_t> evicting_request_ids{2, 0, scratch_request_id};
+    const std::vector<std::int32_t> evicting_request_slots{2, 0, scratch_request_slot};
 
-    std::vector<request_table> expected = evict_on_host(std::span(&table, 1), evicting_request_ids);
+    std::vector<request_table> expected = evict_on_host(std::span(&table, 1), evicting_request_slots);
     evict_pages(
         table,
-        make_evicting_request_ids(evicting_request_ids),
+        make_evicting_request_slots(evicting_request_slots),
         communicator(),
         c10::cuda::getCurrentCUDAStream()
     );
@@ -1099,8 +1105,8 @@ TEST_CASE("one call evicts two requests with different policies and changes no o
             );
             REQUIRE(
                 at::equal(
-                    fields[field][scratch_request_id].cpu().contiguous().flatten().view(at::kByte),
-                    fields_before[field][scratch_request_id].contiguous().flatten().view(at::kByte)
+                    fields[field][scratch_request_slot].cpu().contiguous().flatten().view(at::kByte),
+                    fields_before[field][scratch_request_slot].contiguous().flatten().view(at::kByte)
                 )
             );
         }
@@ -1127,10 +1133,10 @@ TEST_CASE("two ranks with a replica of one kv layout evict the same pages by the
         set_mass(table, 0, 0, densities, norms);
         set_unit_moments(table, 0, 0);
     }
-    const std::vector<std::int32_t> evicting_request_ids{0, scratch_request_id};
-    const std::vector<request_table> expected = evict_on_host(tables, evicting_request_ids);
+    const std::vector<std::int32_t> evicting_request_slots{0, scratch_request_slot};
+    const std::vector<request_table> expected = evict_on_host(tables, evicting_request_slots);
 
-    evict_on_ranks(tables, communicators, evicting_request_ids);
+    evict_on_ranks(tables, communicators, evicting_request_slots);
 
     REQUIRE(table_mismatch(tables[0], expected[0]) == "");
     REQUIRE(table_mismatch(tables[1], expected[1]) == "");
@@ -1161,10 +1167,10 @@ TEST_CASE("two ranks without a shared kv layout keep a page that either of them 
         set_mass(table, 0, 0, low_densities_at(10, low_pages[rank]), std::vector<float>(10, 1.0F));
         set_unit_moments(table, 0, 0);
     }
-    const std::vector<std::int32_t> evicting_request_ids{0, scratch_request_id};
-    const std::vector<request_table> expected = evict_on_host(tables, evicting_request_ids);
+    const std::vector<std::int32_t> evicting_request_slots{0, scratch_request_slot};
+    const std::vector<request_table> expected = evict_on_host(tables, evicting_request_slots);
 
-    evict_on_ranks(tables, communicators, evicting_request_ids);
+    evict_on_ranks(tables, communicators, evicting_request_slots);
 
     REQUIRE(table_mismatch(tables[0], expected[0]) == "");
     REQUIRE(table_mismatch(tables[1], expected[1]) == "");
@@ -1189,18 +1195,18 @@ TEST_CASE("two evictions of equal tables give bitwise equal tables") {
     for (std::size_t run = 0; run < 2; run++) {
         request_table& table = tables.emplace_back(make_table(descriptors, communicator()));
         std::mt19937 generator(37);
-        for (const std::int64_t request_id : {0, 2}) {
-            set_policy(table, request_id, 8, 1, 3, 13, 0.5, 2);
-            set_history(table, request_id, 16);
+        for (const std::int64_t request_slot : {0, 2}) {
+            set_policy(table, request_slot, 8, 1, 3, 13, 0.5, 2);
+            set_history(table, request_slot, 16);
             for (const std::int64_t d : {0, 1, 2}) {
-                set_blocks(table, request_id, d, page_range(0, 16));
+                set_blocks(table, request_slot, d, page_range(0, 16));
             }
-            set_mass(table, request_id, 0, random_densities(16, 3, generator), random_norms(16, generator));
-            set_mass(table, request_id, 1, random_densities(16, 2, generator), random_norms(16, generator));
-            set_unit_moments(table, request_id, 0);
-            set_unit_moments(table, request_id, 1);
+            set_mass(table, request_slot, 0, random_densities(16, 3, generator), random_norms(16, generator));
+            set_mass(table, request_slot, 1, random_densities(16, 2, generator), random_norms(16, generator));
+            set_unit_moments(table, request_slot, 0);
+            set_unit_moments(table, request_slot, 1);
         }
-        evict_pages(table, make_evicting_request_ids({2, 0}), communicator(), c10::cuda::getCurrentCUDAStream());
+        evict_pages(table, make_evicting_request_slots({2, 0}), communicator(), c10::cuda::getCurrentCUDAStream());
     }
 
     REQUIRE(list_ptrs(tables[0], 0, 0).size() < 16);
@@ -1220,19 +1226,19 @@ TEST_CASE("an eviction of two ranks that a CUDA graph captures and replays equal
     std::mt19937 generator(41);
     for (std::size_t rank = 0; rank < 2; rank++) {
         request_table& table = eager_tables[rank];
-        for (const std::int64_t request_id : {0, 1}) {
-            set_policy(table, request_id, 8, 1, 3, request_id == 0 ? 0 : 7, 0.0, 2);
-            set_history(table, request_id, 12);
+        for (const std::int64_t request_slot : {0, 1}) {
+            set_policy(table, request_slot, 8, 1, 3, request_slot == 0 ? 0 : 7, 0.0, 2);
+            set_history(table, request_slot, 12);
             for (const std::int64_t d : {0, 1}) {
-                set_blocks(table, request_id, d, page_range(0, 12));
+                set_blocks(table, request_slot, d, page_range(0, 12));
                 set_mass(
                     table,
-                    request_id,
+                    request_slot,
                     d,
                     random_densities(12, host_layouts(table).heads(d), generator),
                     random_norms(12, generator)
                 );
-                set_unit_moments(table, request_id, d);
+                set_unit_moments(table, request_slot, d);
             }
         }
     }
@@ -1240,15 +1246,15 @@ TEST_CASE("an eviction of two ranks that a CUDA graph captures and replays equal
     for (std::size_t rank = 0; rank < 2; rank++) {
         replayed_tables.push_back(copy_table(eager_tables[rank], device));
     }
-    const at::Tensor evicting_request_ids = make_evicting_request_ids({1, 0});
+    const at::Tensor evicting_request_slots = make_evicting_request_slots({1, 0});
     c10::cuda::device_synchronize();
 
     run_on_ranks(2, [&](std::size_t rank) {
         const c10::cuda::CUDAStream stream = c10::cuda::getCurrentCUDAStream();
-        evict_pages(eager_tables[rank], evicting_request_ids, communicators[rank], stream);
+        evict_pages(eager_tables[rank], evicting_request_slots, communicators[rank], stream);
         at::cuda::CUDAGraph graph;
         graph.capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
-        evict_pages(replayed_tables[rank], evicting_request_ids, communicators[rank], stream);
+        evict_pages(replayed_tables[rank], evicting_request_slots, communicators[rank], stream);
         graph.capture_end();
         graph.replay();
         stream.synchronize();
@@ -1281,7 +1287,7 @@ TEST_CASE("a request of 600 pages evicts the pages below the threshold over its 
     set_zero_norm(table, 0, 0, 500);
     set_unit_moments(table, 0, 0);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     const std::vector<std::int64_t> ptrs = list_ptrs(table, 0, 0);
@@ -1309,7 +1315,7 @@ TEST_CASE("a kv layout of 300 query heads samples and evicts like the reference"
     set_mass(table, 0, 0, densities, random_norms(12, generator));
     set_unit_moments(table, 0, 0);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     REQUIRE(table.density_counts[0][0].item<std::int64_t>() == 105);
@@ -1329,7 +1335,7 @@ TEST_CASE("a follower of a sliding window layout keeps a block while the sliding
     request_table table = make_table(descriptors, communicator());
     set_two_evicting_kv_layouts(table, descriptors);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     REQUIRE((list_ptrs(table, 0, 2) == block_ptrs_of_pages(0, 2, {7, 8, 9})));
@@ -1350,7 +1356,7 @@ TEST_CASE(
     set_two_evicting_kv_layouts(table, descriptors);
     set_capacity_pages(table, 0, 11);
 
-    const request_table expected = evict_and_expect(table, {0, scratch_request_id});
+    const request_table expected = evict_and_expect(table, {0, scratch_request_slot});
 
     REQUIRE(table_mismatch(table, expected) == "");
     REQUIRE((list_ptrs(table, 0, 0) == block_ptrs_of_pages(0, 0, {0, 4, 5, 6, 7, 8, 9})));
@@ -1367,7 +1373,7 @@ TEST_CASE("an engine without evicting requests evicts nothing") {
     set_two_evicting_kv_layouts(table, descriptors);
     const request_table before = copy_table(table, device);
 
-    evict_pages(table, make_evicting_request_ids({}), communicator(), c10::cuda::getCurrentCUDAStream());
+    evict_pages(table, make_evicting_request_slots({}), communicator(), c10::cuda::getCurrentCUDAStream());
 
     REQUIRE(bitwise_equal_tables(table, before));
 }
@@ -1402,10 +1408,10 @@ TEST_CASE("replicas whose scores need two gathers evict by the larger score of t
             set_unit_moments(table, 0, d);
         }
     }
-    const std::vector<std::int32_t> evicting_request_ids{0, scratch_request_id};
-    const std::vector<request_table> expected = evict_on_host(tables, evicting_request_ids);
+    const std::vector<std::int32_t> evicting_request_slots{0, scratch_request_slot};
+    const std::vector<request_table> expected = evict_on_host(tables, evicting_request_slots);
 
-    evict_on_ranks(tables, communicators, evicting_request_ids);
+    evict_on_ranks(tables, communicators, evicting_request_slots);
 
     REQUIRE(table_mismatch(tables[0], expected[0]) == "");
     REQUIRE(table_mismatch(tables[1], expected[1]) == "");
@@ -1431,15 +1437,15 @@ TEST_CASE("ranks without a shared kv layout queue no all-gather") {
     set_blocks(table, 0, 0, page_range(0, 10));
     set_mass(table, 0, 0, low_densities_at(10, {2, 3}), std::vector<float>(10, 1.0F));
     set_unit_moments(table, 0, 0);
-    const std::vector<std::int32_t> evicting_request_ids{0, scratch_request_id};
-    const std::vector<request_table> expected = evict_on_host(std::span(&table, 1), evicting_request_ids);
-    const at::Tensor request_ids = make_evicting_request_ids(evicting_request_ids);
+    const std::vector<std::int32_t> evicting_request_slots{0, scratch_request_slot};
+    const std::vector<request_table> expected = evict_on_host(std::span(&table, 1), evicting_request_slots);
+    const at::Tensor request_slots = make_evicting_request_slots(evicting_request_slots);
     c10::cuda::device_synchronize();
 
     // Rank 1 queues only the all-reduce of an empty page mask, so a gather of rank 0 would wait forever.
     run_on_ranks(2, [&](std::size_t rank) {
         if (rank == 0) {
-            evict_pages(table, request_ids, communicators[0], c10::cuda::getCurrentCUDAStream());
+            evict_pages(table, request_slots, communicators[0], c10::cuda::getCurrentCUDAStream());
         } else {
             at::Tensor no_pages = at::zeros({2, 16}, at::device(device).dtype(at::kFloat));
             communicators[1].all_reduce(no_pages);
@@ -1469,21 +1475,21 @@ TEST_CASE("two ranks evict one request of 5 pages eagerly and in a replayed CUDA
         set_mass(table, 0, 0, densities, random_norms(5, generator));
         set_unit_moments(table, 0, 0);
     }
-    const std::vector<std::int32_t> evicting_request_ids{0};
-    const std::vector<request_table> expected = evict_on_host(eager_tables, evicting_request_ids);
+    const std::vector<std::int32_t> evicting_request_slots{0};
+    const std::vector<request_table> expected = evict_on_host(eager_tables, evicting_request_slots);
     std::vector<request_table> replayed_tables;
     for (std::size_t rank = 0; rank < 2; rank++) {
         replayed_tables.push_back(copy_table(eager_tables[rank], device));
     }
-    const at::Tensor request_ids = make_evicting_request_ids(evicting_request_ids);
+    const at::Tensor request_slots = make_evicting_request_slots(evicting_request_slots);
     c10::cuda::device_synchronize();
 
     run_on_ranks(2, [&](std::size_t rank) {
         const c10::cuda::CUDAStream stream = c10::cuda::getCurrentCUDAStream();
-        evict_pages(eager_tables[rank], request_ids, communicators[rank], stream);
+        evict_pages(eager_tables[rank], request_slots, communicators[rank], stream);
         at::cuda::CUDAGraph graph;
         graph.capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
-        evict_pages(replayed_tables[rank], request_ids, communicators[rank], stream);
+        evict_pages(replayed_tables[rank], request_slots, communicators[rank], stream);
         graph.capture_end();
         graph.replay();
         stream.synchronize();

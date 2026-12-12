@@ -213,7 +213,7 @@ TEST_CASE("a context window that is a multiple of the page size has no extra pag
     REQUIRE(layout_block_capacity(kv_descriptor, shape) == 6);
 }
 
-TEST_CASE("the table has one row per request id, one scratch row and the columns of its shape") {
+TEST_CASE("the table has one request slot per running request, the scratch request slot and the columns of its shape") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -431,9 +431,9 @@ TEST_CASE("gather_request_params returns every field of the params of each reque
     upload_request_params(table, 0, first_written_params());
     upload_request_params(table, 2, second_written_params());
     const request_params scratch_params = download_request_params(table)[4];
-    const at::Tensor request_ids = at::tensor(std::vector<std::int32_t>{2, 4, 0, 2}).to(device);
+    const at::Tensor request_slots = at::tensor(std::vector<std::int32_t>{2, 4, 0, 2}).to(device);
 
-    const step_request_params gathered = gather_request_params(table, request_ids, c10::cuda::getCurrentCUDAStream());
+    const step_request_params gathered = gather_request_params(table, request_slots, c10::cuda::getCurrentCUDAStream());
 
     const std::vector<request_params> expected{
         second_written_params(),

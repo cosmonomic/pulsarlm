@@ -233,7 +233,7 @@ request_table make_request_table(
     }
 
     const std::vector<std::int64_t> gathered_ids = gather_kv_layout_ids(descriptors, comm, device);
-    const std::int64_t table_rows = static_cast<std::int64_t>(shape.max_running_requests) + 1;
+    const std::int64_t request_slot_count = static_cast<std::int64_t>(shape.max_running_requests) + 1;
     const std::int64_t request_blocks = layout_offsets.back();
     const std::int64_t layouts = static_cast<std::int64_t>(descriptors.size());
     const std::int64_t hidden_columns = static_cast<std::int64_t>(draft_hidden_dim);
@@ -241,21 +241,21 @@ request_table make_request_table(
 
     return request_table{
         .params = make_initial_params(shape.max_running_requests + 1, device),
-        .block_ptrs = at::zeros({table_rows, request_blocks}, options.dtype(at::kLong)),
-        .block_rope_positions = at::zeros({table_rows, request_blocks}, options.dtype(at::kInt)),
-        .block_counts = at::zeros({table_rows, layouts}, options.dtype(at::kInt)),
-        .tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .draft_hidden = at::zeros({table_rows, hidden_columns}, options.dtype(hidden_dtype)),
-        .history_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .rope_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .mass_sums = at::zeros({table_rows, mass_columns}, options.dtype(at::kFloat)),
-        .mass_norms = at::zeros({table_rows, kv_blocks}, options.dtype(at::kFloat)),
-        .density_counts = at::zeros({table_rows, kv_layouts}, options.dtype(at::kLong)),
-        .density_means = at::zeros({table_rows, query_heads}, options.dtype(at::kDouble)),
-        .density_m2s = at::zeros({table_rows, query_heads}, options.dtype(at::kDouble)),
-        .score_counts = at::zeros({table_rows, kv_layouts}, options.dtype(at::kLong)),
-        .score_means = at::zeros({table_rows, kv_layouts}, options.dtype(at::kDouble)),
-        .score_m2s = at::zeros({table_rows, kv_layouts}, options.dtype(at::kDouble)),
+        .block_ptrs = at::zeros({request_slot_count, request_blocks}, options.dtype(at::kLong)),
+        .block_rope_positions = at::zeros({request_slot_count, request_blocks}, options.dtype(at::kInt)),
+        .block_counts = at::zeros({request_slot_count, layouts}, options.dtype(at::kInt)),
+        .tokens = at::zeros({request_slot_count}, options.dtype(at::kLong)),
+        .draft_hidden = at::zeros({request_slot_count, hidden_columns}, options.dtype(hidden_dtype)),
+        .history_positions = at::zeros({request_slot_count}, options.dtype(at::kLong)),
+        .rope_positions = at::zeros({request_slot_count}, options.dtype(at::kLong)),
+        .mass_sums = at::zeros({request_slot_count, mass_columns}, options.dtype(at::kFloat)),
+        .mass_norms = at::zeros({request_slot_count, kv_blocks}, options.dtype(at::kFloat)),
+        .density_counts = at::zeros({request_slot_count, kv_layouts}, options.dtype(at::kLong)),
+        .density_means = at::zeros({request_slot_count, query_heads}, options.dtype(at::kDouble)),
+        .density_m2s = at::zeros({request_slot_count, query_heads}, options.dtype(at::kDouble)),
+        .score_counts = at::zeros({request_slot_count, kv_layouts}, options.dtype(at::kLong)),
+        .score_means = at::zeros({request_slot_count, kv_layouts}, options.dtype(at::kDouble)),
+        .score_m2s = at::zeros({request_slot_count, kv_layouts}, options.dtype(at::kDouble)),
         .layout_offsets = at::tensor(layout_offsets, at::dtype(at::kInt)).to(device),
         .layout_mass_widths = at::tensor(layout_mass_widths, at::dtype(at::kLong)).view({layouts, 2}).to(device),
         .layout_mass_offsets = at::tensor(layout_mass_offsets, at::dtype(at::kLong)).view({layouts + 1, 2}).to(device),
@@ -274,13 +274,13 @@ request_table make_request_table(
 
 void write_request_params(
     request_table& table,
-    std::uint32_t request_id,
+    std::uint32_t request_slot,
     const request_params& params,
     c10::cuda::CUDAStream stream
 ) {
-    assert(request_id + 1 < table.params.size());
+    assert(request_slot + 1 < table.params.size());
     C10_CUDA_CHECK(cudaMemcpyAsync(
-        &table.params[request_id],
+        &table.params[request_slot],
         &params,
         sizeof(request_params),
         cudaMemcpyHostToDevice,
