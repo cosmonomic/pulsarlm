@@ -185,6 +185,8 @@ step_output make_host_step_output(const engine_shape& shape);
  * @param stop_tokens int64 [stop tokens] on the GPU of table, the tokens after which a request accepts no more
  * tokens.
  * @param num_drafts The number of draft tokens that the step samples for each request that drafts.
+ * @param max_evicting_requests The largest number of requests whose cycle ends with the step, which is
+ * shape.max_evicting_requests.
  * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
  * @pre The step has at least one request, and every request of the step has at least one input token and has
  * generated fewer tokens than its max_generated_tokens.
@@ -193,7 +195,7 @@ step_output make_host_step_output(const engine_shape& shape);
  * @pre A prefill chunk has no input token at or after the prefill end position of its request.
  * @pre No request of the step has an input token after its next cycle end.
  * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one
- * input token. At most shape.max_evicting_requests requests of the step have such a last input token.
+ * input token. At most max_evicting_requests requests of the step have such a last input token.
  * @pre The preconditions of evict_pages.
  */
 step_output queue_step(
@@ -206,6 +208,7 @@ step_output queue_step(
     const communicator& comm,
     const at::Tensor& stop_tokens,
     std::int64_t num_drafts,
+    std::size_t max_evicting_requests,
     bool filters,
     c10::cuda::CUDAStream stream
 );

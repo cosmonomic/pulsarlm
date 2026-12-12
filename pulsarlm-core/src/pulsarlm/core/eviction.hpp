@@ -10,7 +10,7 @@ namespace pulsarlm::core {
 
 /*!
  * @brief The quantile of the standard normal distribution at probability, which is the value of
- * request_table::threshold_quantiles for an eviction threshold.
+ * request_params::threshold_quantile for an eviction threshold.
  *
  * @pre probability is at least 0 and at most 1.
  * @return Minus infinity at 0, plus infinity at 1.
