@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <deque>
 #include <unordered_map>
 #include <utility>
@@ -65,7 +66,8 @@ struct block_manager::implementation_type {
     task<std::expected<void, allocation_error>> grow_requests(
         std::span<const request_id_type> request_ids,
         std::span<const std::reference_wrapper<const block_store::lease>> leases,
-        std::span<const std::uint64_t> token_counts,
+        std::span<const std::uint64_t> history_positions,
+        std::span<const std::uint64_t> input_token_counts,
         work_type work
     );
     task<std::expected<void, block_store::block_store_io_error>>
@@ -112,12 +114,19 @@ struct block_manager::implementation_type {
          * @brief The open growths of the request, in the order in which they started.
          */
         std::deque<growth_type> open_growths;
+        /*!
+         * @brief The number of blocks that the manager removed from the front of the list of each sliding window
+         * layout and that no call of work has received in new_block_list::dropped_block_counts yet.
+         */
+        std::vector<std::uint32_t> undelivered_dropped_block_counts;  // [sliding window layouts]
     };
 
     std::vector<std::uint32_t> layout_ids;  // [layouts]
     std::vector<std::size_t> layout_block_bytes;  // [layouts]
     std::vector<std::size_t> page_layout_positions;
     std::vector<std::size_t> recurrent_state_layout_positions;
+    std::vector<std::size_t> sliding_window_layout_positions;
+    std::vector<std::size_t> sliding_windows;  // [sliding window layouts]
     std::size_t page_size;
     std::size_t draft_slots;
     block_cache cache;
@@ -153,6 +162,13 @@ struct block_manager::implementation_type {
         std::span<const std::vector<std::int64_t>> kept_block_ptrs
     );
     /*!
+     * @brief Removes from the front of the list of each sliding window layout every entry whose page ends at or before
+     * history_position minus the window of the layout, releases the block of each removed entry, releases the keys of
+     * the removed entries in lease, and adds the numbers of removed entries to
+     * request.undelivered_dropped_block_counts.
+     */
+    void drop_passed_entries(request_type& request, const block_store::lease& lease, std::uint64_t history_position);
+    /*!
      * @brief Releases every block of the request and erases the request.
      */
     void discard_request(request_id_type request_id);
@@ -171,6 +187,8 @@ block_manager::implementation_type::implementation_type(
   layout_block_bytes(),
   page_layout_positions(),
   recurrent_state_layout_positions(),
+  sliding_window_layout_positions(),
+  sliding_windows(),
   page_size(shape.page_size),
   draft_slots(shape.draft_slots),
   cache(device, descriptors, capacity_bytes),
@@ -186,6 +204,10 @@ block_manager::implementation_type::implementation_type(
             this->recurrent_state_layout_positions.push_back(position);
         } else {
             this->page_layout_positions.push_back(position);
+        }
+        if (const auto* window = std::get_if<sliding_window_block_descriptor>(&descriptors[position])) {
+            this->sliding_window_layout_positions.push_back(position);
+            this->sliding_windows.push_back(window->window);
         }
     }
 }
@@ -269,6 +291,38 @@ void block_manager::implementation_type::remove_entries(
     }
 }
 
+void block_manager::implementation_type::drop_passed_entries(
+    request_type& request,
+    const block_store::lease& lease,
+    std::uint64_t history_position
+) {
+    std::vector<block_key> released_keys;
+    for (std::size_t w = 0; w < this->sliding_window_layout_positions.size(); w++) {
+        block_list_type& list = request.lists[this->sliding_window_layout_positions[w]];
+        std::size_t dropped = 0;
+        while (dropped < list.block_ptrs.size()) {
+            assert(list.pages[dropped].has_value());
+            if ((*list.pages[dropped] + 1) * this->page_size + this->sliding_windows[w] > history_position) {
+                break;
+            }
+            this->cache.release(static_cast<ptr_type>(list.block_ptrs[dropped]));
+            if (list.block_keys[dropped].has_value()) {
+                released_keys.push_back(*list.block_keys[dropped]);
+            }
+            dropped++;
+        }
+        const auto dropped_end = static_cast<std::ptrdiff_t>(dropped);
+        list.block_ptrs.erase(list.block_ptrs.begin(), list.block_ptrs.begin() + dropped_end);
+        list.block_keys.erase(list.block_keys.begin(), list.block_keys.begin() + dropped_end);
+        list.pages.erase(list.pages.begin(), list.pages.begin() + dropped_end);
+        list.stored.erase(list.stored.begin(), list.stored.begin() + dropped_end);
+        request.undelivered_dropped_block_counts[w] += static_cast<std::uint32_t>(dropped);
+    }
+    if (!released_keys.empty()) {
+        this->store.release_blocks(lease, released_keys);
+    }
+}
+
 void block_manager::implementation_type::discard_request(request_id_type request_id) {
     for (const block_list_type& list : this->find_request(request_id).lists) {
         for (const std::int64_t block : list.block_ptrs) {
@@ -298,6 +352,10 @@ block_manager::implementation_type::add_request(
                                         .complete_pages = pages,
                                         .next_page = pages,
                                         .open_growths = {},
+                                        .undelivered_dropped_block_counts = std::vector<std::uint32_t>(
+                                            this->sliding_window_layout_positions.size(),
+                                            0
+                                        ),
                                     }
                                 )
                                 .first->second;
@@ -333,6 +391,13 @@ block_manager::implementation_type::add_request(
                 this->discard_request(request_id);
                 co_return std::unexpected(*failure);
             }
+        }
+    }
+    for (const std::size_t position : this->sliding_window_layout_positions) {
+        block_list_type& list = request.lists[position];
+        assert(list.pages.size() <= pages);
+        for (std::size_t index = 0; index < list.pages.size(); index++) {
+            list.pages[index] = pages - list.pages.size() + index;
         }
     }
     for (const std::size_t position : this->recurrent_state_layout_positions) {
@@ -382,11 +447,20 @@ block_manager::implementation_type::add_request(
 task<std::expected<void, block_manager::allocation_error>> block_manager::implementation_type::grow_requests(
     std::span<const request_id_type> request_ids,
     std::span<const std::reference_wrapper<const block_store::lease>> leases,
-    std::span<const std::uint64_t> token_counts,
+    std::span<const std::uint64_t> history_positions,
+    std::span<const std::uint64_t> input_token_counts,
     work_type work
 ) {
-    assert(request_ids.size() == token_counts.size());
+    assert(request_ids.size() == history_positions.size());
+    assert(request_ids.size() == input_token_counts.size());
     assert(request_ids.size() == leases.size());
+    for (std::size_t i = 0; i < request_ids.size(); i++) {
+        this->drop_passed_entries(this->find_request(request_ids[i]), leases[i].get(), history_positions[i]);
+    }
+    std::vector<std::uint64_t> token_counts;  // [requests]
+    for (std::size_t i = 0; i < request_ids.size(); i++) {
+        token_counts.push_back(history_positions[i] + input_token_counts[i]);
+    }
     new_block_list new_blocks{};
     std::vector<std::uint64_t> needed_pages;  // [requests]
     std::optional<allocation_error> failure;
@@ -451,6 +525,10 @@ task<std::expected<void, block_manager::allocation_error>> block_manager::implem
         request_type& request = this->find_request(request_ids[i]);
         request.next_page = std::max(request.next_page, needed_pages[i]);
         request.open_growths.emplace_back(growth_id, std::move(pending_blocks[i]));
+        for (std::uint32_t& dropped : request.undelivered_dropped_block_counts) {
+            new_blocks.dropped_block_counts.push_back(dropped);
+            dropped = 0;
+        }
     }
 
     const std::vector<request_change> changes = co_await work(new_blocks);
@@ -616,10 +694,12 @@ block_manager::add_request(
 task<std::expected<void, block_manager::allocation_error>> block_manager::grow_requests(
     std::span<const request_id_type> request_ids,
     std::span<const std::reference_wrapper<const block_store::lease>> leases,
-    std::span<const std::uint64_t> token_counts,
+    std::span<const std::uint64_t> history_positions,
+    std::span<const std::uint64_t> input_token_counts,
     work_type work
 ) {
-    return this->implementation->grow_requests(request_ids, leases, token_counts, std::move(work));
+    return this->implementation
+        ->grow_requests(request_ids, leases, history_positions, input_token_counts, std::move(work));
 }
 
 task<std::expected<void, block_store::block_store_io_error>>

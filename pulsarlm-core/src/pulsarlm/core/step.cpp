@@ -27,6 +27,35 @@ at::Tensor make_zero_buffer(std::int64_t bytes, at::Device device) {
     return at::zeros({bytes}, at::device(device).dtype(at::kByte));
 }
 
+/*!
+ * @brief Removes the first change.dropped_block_counts[r, w] blocks of the list of sliding window layout w of each
+ * request r of the step, and moves the remaining blocks of the list to its front.
+ */
+void remove_dropped_blocks(request_table& table, const step_change& change) {
+    if (change.dropped_block_counts.size(1) == 0) {
+        return;
+    }
+    const std::int64_t layouts = table.block_counts.size(1);
+    const std::int64_t slot_blocks = table.block_ptrs.size(1);
+    const at::Tensor slots = change.request_slot_ids.to(at::kLong);
+    const at::Tensor dropped_counts = change.dropped_block_counts.to(at::kLong);
+    const at::Tensor& window_layouts = table.sliding_window_layouts;
+    const at::Tensor list_starts = table.layout_offsets.index_select(0, window_layouts).to(at::kLong);
+    const at::Tensor counts = table.block_counts.index_select(0, slots).index_select(1, window_layouts).to(at::kLong);
+    const at::Tensor kept_ends = list_starts.unsqueeze(0) + counts - dropped_counts;
+
+    const at::Tensor columns = at::arange(slot_blocks, slots.options());
+    const at::Tensor moved = columns.view({1, 1, -1}).ge(list_starts.view({1, -1, 1})) &
+        columns.view({1, 1, -1}).lt(kept_ends.unsqueeze(2));
+    const at::Tensor source_columns = columns.unsqueeze(0) + (moved * dropped_counts.unsqueeze(2)).sum(1);
+    table.block_ptrs.index_copy_(0, slots, table.block_ptrs.index_select(0, slots).gather(1, source_columns));
+    table.block_rope_positions
+        .index_copy_(0, slots, table.block_rope_positions.index_select(0, slots).gather(1, source_columns));
+
+    const at::Tensor count_indices = slots.unsqueeze(1) * layouts + window_layouts.unsqueeze(0);
+    table.block_counts.view({-1}).scatter_add_(0, count_indices.view({-1}), -change.dropped_block_counts.reshape({-1}));
+}
+
 }  // namespace
 
 void apply_step_change(request_table& table, const step_change& change, c10::cuda::CUDAStream stream) {
@@ -41,20 +70,26 @@ void apply_step_change(request_table& table, const step_change& change, c10::cud
     const at::Tensor appended_slots = change.appended_block_slots.to(at::kLong);
     const at::Tensor appended_layouts = change.appended_block_layouts.to(at::kLong);
     const at::Tensor count_indices = appended_slots * layouts + appended_layouts;
-    const at::Tensor counts_before = block_counts.index_select(0, count_indices);
     const at::Tensor list_starts = appended_slots * slot_blocks +
         table.layout_offsets.index_select(0, appended_layouts);
-    const at::Tensor appended_cells = list_starts + counts_before + change.appended_block_offsets;
+    // The RoPE positions of the appended blocks come from the lists before the removal of the dropped blocks, because
+    // a removal that empties a list leaves no last block to continue from.
+    const at::Tensor counts_before_removal = block_counts.index_select(0, count_indices);
     const at::Tensor last_rope_positions = block_rope_positions.index_select(
         0,
-        list_starts + (counts_before - 1).clamp_min(0)
+        list_starts + (counts_before_removal - 1).clamp_min(0)
     );
     const auto page_size = static_cast<std::int64_t>(table.page_size);
     const at::Tensor appended_rope_positions = at::where(
-        counts_before.gt(0),
+        counts_before_removal.gt(0),
         last_rope_positions + (change.appended_block_offsets + 1) * page_size,
         change.appended_block_offsets * page_size
     );
+
+    remove_dropped_blocks(table, change);
+
+    const at::Tensor counts_before = block_counts.index_select(0, count_indices);
+    const at::Tensor appended_cells = list_starts + counts_before + change.appended_block_offsets;
     block_ptrs.scatter_(0, appended_cells, change.appended_block_ptrs);
     block_rope_positions.scatter_(0, appended_cells, appended_rope_positions.to(at::kInt));
     block_counts.scatter_add_(0, count_indices, at::ones_like(change.appended_block_slots));
@@ -76,9 +111,13 @@ step_change make_step_change(
     assert(shape.max_running_requests >= 1);
 
     std::size_t recurrent_state_layouts = 0;
+    std::size_t sliding_window_layouts = 0;
     for (const block_descriptor& descriptor : descriptors) {
         if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor)) {
             recurrent_state_layouts++;
+        }
+        if (std::holds_alternative<sliding_window_block_descriptor>(descriptor)) {
+            sliding_window_layouts++;
         }
     }
     const std::size_t paged_layouts = descriptors.size() - recurrent_state_layouts;
@@ -93,9 +132,11 @@ step_change make_step_change(
     const std::int64_t replaced_blocks = static_cast<std::int64_t>(
         2 * recurrent_state_layouts * shape.max_running_requests
     );
+    const auto window_layouts = static_cast<std::int64_t>(sliding_window_layouts);
 
     const std::int64_t used_bytes = 8 * (prefill_token_count + appended_blocks + replaced_blocks) +
-        4 * (3 * requests + evicting_requests + 3 * appended_blocks + 2 * replaced_blocks) + 3 * requests;
+        4 * (3 * requests + evicting_requests + 3 * appended_blocks + 2 * replaced_blocks + requests * window_layouts) +
+        3 * requests;
     const std::int64_t buffer_bytes = (used_bytes + 15) / 16 * 16;
     at::Tensor buffer = make_zero_buffer(buffer_bytes, device);
 
@@ -119,6 +160,7 @@ step_change make_step_change(
     at::Tensor appended_block_offsets = take_part(appended_blocks, at::kInt);
     at::Tensor replaced_block_slots = take_part(replaced_blocks, at::kInt);
     at::Tensor replaced_block_indices = take_part(replaced_blocks, at::kInt);
+    at::Tensor dropped_block_counts = take_part(requests * window_layouts, at::kInt).view({requests, window_layouts});
     at::Tensor reads_table_tokens = take_part(requests, at::kBool);
     at::Tensor drafts = take_part(requests, at::kBool);
     at::Tensor generates = take_part(requests, at::kBool);
@@ -141,6 +183,7 @@ step_change make_step_change(
         .replaced_block_slots = std::move(replaced_block_slots),
         .replaced_block_indices = std::move(replaced_block_indices),
         .replaced_block_ptrs = std::move(replaced_block_ptrs),
+        .dropped_block_counts = std::move(dropped_block_counts),
     };
 }
 

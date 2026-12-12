@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstddef>
 #include <exception>
 #include <format>
 #include <future>
@@ -678,6 +679,15 @@ void shard_state::fill_step_change(
         replaced_indices[j] = this->layout_offsets[layout] + static_cast<std::int32_t>(this->shape.draft_slots) + 1;
         replaced_ptrs[j] = new_blocks.pending_block_ptrs[j];
     }
+
+    const auto window_layouts = static_cast<std::size_t>(change.dropped_block_counts.size(1));
+    assert(new_blocks.dropped_block_counts.size() == requests * window_layouts);
+    std::int32_t* dropped_counts = change.dropped_block_counts.data_ptr<std::int32_t>();
+    for (std::size_t j = 0; j < this->shape.max_running_requests * window_layouts; j++) {
+        dropped_counts[j] = j < new_blocks.dropped_block_counts.size()
+            ? static_cast<std::int32_t>(new_blocks.dropped_block_counts[j])
+            : 0;
+    }
 }
 
 std::vector<block_manager::request_change>
@@ -786,6 +796,17 @@ void shard_state::read_cycle_end_states(
             const std::int64_t count = block_counts[row].data_ptr<std::int32_t>()[position];
             kept = host_entries<std::int64_t>(block_ptrs[row], offset, count);
             layout.rope_positions = host_entries<std::int32_t>(block_rope_positions[row], offset, count);
+            if (const auto* window = std::get_if<sliding_window_block_descriptor>(&descriptor)) {
+                const std::int64_t window_start = state.rope_position - static_cast<std::int64_t>(window->window);
+                const auto passed_end = std::ranges::find_if(
+                    layout.rope_positions,
+                    [window_start,
+                     page_size = static_cast<std::int64_t>(this->shape.page_size)](std::int32_t position) {
+                        return position + page_size > window_start;
+                    }
+                );
+                layout.rope_positions.erase(layout.rope_positions.begin(), passed_end);
+            }
             const auto* kv = std::get_if<kv_block_descriptor>(&descriptor);
             if (kv == nullptr) {
                 continue;
@@ -858,6 +879,8 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
     assert(requests >= 1 && requests <= this->shape.max_running_requests);
     assert(plan.input_token_counts.size() == requests);
     std::vector<std::uint64_t> token_counts;
+    std::vector<std::uint64_t> history_positions;
+    std::vector<std::uint64_t> input_token_counts;
     std::vector<std::reference_wrapper<const block_store::lease>> leases;
     std::vector<std::size_t> evicting_requests;
     std::size_t input_tokens = 0;
@@ -885,6 +908,8 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
         }
         filters = filters || core::filters(request.sampling);
         token_counts.push_back(request.token_count + count);
+        history_positions.push_back(request.token_count);
+        input_token_counts.push_back(count);
         leases.push_back(std::cref(*request.lease));
         input_tokens += count;
     }
@@ -898,7 +923,8 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
     const std::expected<void, allocation_error> grown = co_await this->manager.grow_requests(
         plan.request_slot_ids,
         leases,
-        token_counts,
+        history_positions,
+        input_token_counts,
         [this,
          &plan,
          &token_counts,
@@ -936,7 +962,18 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
             layout.page_digests = keyed_page_digests(keys);
             assert(
                 std::holds_alternative<recurrent_state_block_descriptor>(this->descriptors[position]) ||
-                (layout.page_digests.size() == keys.size() && keys.size() == layout.rope_positions.size())
+                layout.page_digests.size() == keys.size()
+            );
+            if (std::holds_alternative<sliding_window_block_descriptor>(this->descriptors[position])) {
+                assert(layout.page_digests.size() >= layout.rope_positions.size());
+                layout.page_digests.erase(
+                    layout.page_digests.begin(),
+                    layout.page_digests.end() - static_cast<std::ptrdiff_t>(layout.rope_positions.size())
+                );
+            }
+            assert(
+                std::holds_alternative<recurrent_state_block_descriptor>(this->descriptors[position]) ||
+                layout.page_digests.size() == layout.rope_positions.size()
             );
         }
         this->record(request_slot_id).state = std::move(state);
@@ -965,6 +1002,26 @@ state_record shard_state::make_page_end_state(shard::request_slot_id_type reques
             }
         );
         if (std::holds_alternative<recurrent_state_block_descriptor>(this->descriptors[position])) {
+            continue;
+        }
+        if (const auto* window = std::get_if<sliding_window_block_descriptor>(&this->descriptors[position])) {
+            const std::uint64_t passed_pages = token_count > window->window ? (token_count - window->window) / page_size
+                                                                            : 0;
+            const std::size_t listed_pages = std::min<std::size_t>(
+                layout.page_digests.size(),
+                token_count / page_size - passed_pages
+            );
+            layout.page_digests.erase(
+                layout.page_digests.begin(),
+                layout.page_digests.end() - static_cast<std::ptrdiff_t>(listed_pages)
+            );
+            for (std::size_t i = 0; i < listed_pages; i++) {
+                layout.rope_positions.push_back(
+                    static_cast<std::int32_t>(
+                        state.rope_position - static_cast<std::int64_t>((listed_pages - i) * page_size)
+                    )
+                );
+            }
             continue;
         }
         assert(layout.page_digests.size() >= start.rope_positions.size());
