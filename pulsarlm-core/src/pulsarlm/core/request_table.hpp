@@ -3,26 +3,98 @@
 #include <ATen/core/Tensor.h>
 #include <c10/core/Device.h>
 #include <c10/core/ScalarType.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
+#include <type_traits>
 
 #include "pulsarlm/communicator.hpp"
+#include "pulsarlm/core/device_array.hpp"
 #include "pulsarlm/engine_shape.hpp"
 #include "pulsarlm/model.hpp"
 
 namespace pulsarlm::core {
 
 /*!
- * @brief The state of the running requests on one GPU, one row per request id and one scratch row after them.
+ * @brief The values of a request that do not change after the request starts.
+ */
+struct request_params {
+    float temperature;
+    float top_p;
+    std::uint64_t top_k;
+    std::uint64_t seed;
+    /*!
+     * @brief The history position at which the request starts to generate, which is the number of tokens of its
+     * stored state plus the number of tokens that the request computes before it generates. A request whose history
+     * position is below this value takes a prefill chunk. The step that reaches this value draws the first next
+     * token.
+     */
+    std::uint64_t prefill_end_position;
+    /*!
+     * @brief The largest number of tokens that the request generates. The number of tokens that the request has
+     * generated is 0 while its history position is below prefill_end_position, and its history position minus
+     * prefill_end_position plus 1 afterwards. That number is also the index of the next token that the request
+     * generates, which selects its random numbers.
+     */
+    std::uint64_t max_generated_tokens;
+    /*!
+     * @brief The number of tokens of one eviction cycle of the request. The cycle ends of a request are the multiples
+     * of cycle_tokens in its history.
+     */
+    std::uint64_t cycle_tokens;
+    /*!
+     * @brief The number of tokens at the end of each cycle whose attention adds to the accumulated mass.
+     */
+    std::uint64_t mass_tokens;
+    /*!
+     * @brief The number of samples that the density moments of a kv layout have before the layout samples scores,
+     * and that its score moments have before the layout evicts by score. At least 2 for a running request.
+     */
+    std::uint64_t min_samples;
+    /*!
+     * @brief The quantile of the standard normal distribution at the eviction threshold of the request. A kv layout
+     * evicts a page whose score is below the mean of the scores of the layout plus this value times their standard
+     * deviation. Minus infinity for a request that evicts no page by its score, which also measures no mass.
+     */
+    double threshold_quantile;
+    /*!
+     * @brief The rate per token at which the accumulated mass decays, above 0 and at most 1 for a running request.
+     */
+    double attention_mass_decay;
+    /*!
+     * @brief The number of pages at the start of the history that the request never evicts.
+     */
+    std::uint32_t sink_pages;
+    /*!
+     * @brief The number of pages before a cycle end that the eviction at that cycle end does not evict.
+     */
+    std::uint32_t working_pages;
+    /*!
+     * @brief The largest number of pages that the request has at a cycle end before the eviction, or 0 for a request
+     * without a capacity.
+     */
+    std::uint32_t capacity_pages;
+};
+
+static_assert(std::is_trivially_copyable_v<request_params>);
+
+/*!
+ * @brief The state of the running requests on one GPU, one entry per request id and one scratch entry after them.
  *
- * Row r contains the state of the running request whose request id is r, from the start of the request until its
- * last step completes. The scratch row is the row shape.max_running_requests, which the entries of a step without a
- * request name, so that the graph of a step reads and writes them without a mask. The contents of the scratch row
- * have no meaning. The host writes the fields of the first group through the change of a step. The GPU writes the
- * fields of the second group inside the graph of a step, after the host has set them once when the request starts.
+ * Entry r of each field contains the state of the running request whose request id is r, from the start of the
+ * request until its last step completes. The scratch entry is the entry shape.max_running_requests, which the
+ * entries of a step without a request name, so that the graph of a step reads and writes them without a mask. The
+ * contents of the scratch entry have no meaning. The host writes params once when the request starts, and writes the
+ * block fields through the change of a step. The GPU writes the other fields inside the graph of a step, after the
+ * host has set them once when the request starts.
+ *
+ * A table can move and cannot be copied.
  */
 struct request_table {
+    device_array<request_params> params;  // [max_running_requests + 1]
+
     /*!
      * @brief The blocks of every layout of each request. The blocks of layout d of a request are the entries
      * [layout_offsets[d], layout_offsets[d] + block_counts[request_id, d]) of the row of the request.
@@ -33,52 +105,9 @@ struct request_table {
      */
     at::Tensor block_rope_positions;  // int32 [max_running_requests + 1, request_blocks]
     at::Tensor block_counts;  // int32 [max_running_requests + 1, layouts]
-    at::Tensor temperatures;  // fp32 [max_running_requests + 1]
-    at::Tensor top_k;  // int64 [max_running_requests + 1]
-    at::Tensor top_p;  // fp32 [max_running_requests + 1]
-    at::Tensor seeds;  // int64 [max_running_requests + 1]
-    /*!
-     * @brief The number of tokens of one eviction cycle of the request. The cycle ends of a request are the multiples
-     * of cycle_tokens in its history.
-     */
-    at::Tensor cycle_tokens;  // int64 [max_running_requests + 1]
-    /*!
-     * @brief The number of tokens at the end of each cycle whose attention adds to the accumulated mass.
-     */
-    at::Tensor mass_tokens;  // int64 [max_running_requests + 1]
-    /*!
-     * @brief The number of pages at the start of the history that the request never evicts.
-     */
-    at::Tensor sink_pages;  // int32 [max_running_requests + 1]
-    /*!
-     * @brief The number of pages before a cycle end that the eviction at that cycle end does not evict.
-     */
-    at::Tensor working_pages;  // int32 [max_running_requests + 1]
-    /*!
-     * @brief The largest number of pages that the request has at a cycle end before the eviction, or 0 for a request
-     * without a capacity.
-     */
-    at::Tensor capacity_pages;  // int32 [max_running_requests + 1]
-    /*!
-     * @brief The quantile of the standard normal distribution at the eviction threshold of the request. A kv layout
-     * evicts a page whose score is below the mean of the scores of the layout plus this value times their standard
-     * deviation. Minus infinity for a request that evicts no page by its score, which also measures no mass.
-     */
-    at::Tensor threshold_quantiles;  // fp64 [max_running_requests + 1]
-    /*!
-     * @brief The number of samples that the density moments of a kv layout have before the layout samples scores,
-     * and that its score moments have before the layout evicts by score. At least 2 for a row that a request
-     * has.
-     */
-    at::Tensor min_samples;  // int64 [max_running_requests + 1]
-    /*!
-     * @brief The rate per token at which the accumulated mass decays, above 0 and at most 1 for a row that a
-     * request has.
-     */
-    at::Tensor attention_mass_decays;  // fp64 [max_running_requests + 1]
 
     /*!
-     * @brief The next input token of the request.
+     * @brief The next input token of a request whose history position is at least its prefill end position.
      */
     at::Tensor tokens;  // int64 [max_running_requests + 1]
     /*!
@@ -95,14 +124,6 @@ struct request_table {
      * @brief The RoPE position of the next input token of the request.
      */
     at::Tensor rope_positions;  // int64 [max_running_requests + 1]
-    /*!
-     * @brief The index of the next token that the request generates, which selects its random numbers.
-     */
-    at::Tensor draw_counts;  // int64 [max_running_requests + 1]
-    /*!
-     * @brief The number of tokens that the request can still generate.
-     */
-    at::Tensor remaining_tokens;  // int64 [max_running_requests + 1]
     /*!
      * @brief The accumulated mass of every block of each kv layout, one entry for each query head of the layout. The
      * entries of block i of layout d of a request start at layout_mass_offsets[d, 0] + i x query_heads of d in the row
@@ -228,8 +249,8 @@ std::size_t layout_block_capacity(const block_descriptor& descriptor, const engi
 /*!
  * @brief Makes the table of a GPU.
  *
- * Every entry is 0, except that threshold_quantiles is minus infinity and cycle_tokens is 1, so that a row whose
- * eviction policy the host has not written measures no mass.
+ * Every entry of every tensor is 0. Every value of params is 0, except that threshold_quantile is minus infinity and
+ * cycle_tokens is 1, so that a request id whose params the host has not written measures no mass.
  *
  * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
  * @param draft_hidden_dim The number of entries of a draft hidden state, or 0 when the engine has no draft model.
@@ -247,6 +268,19 @@ request_table make_request_table(
     at::ScalarType hidden_dtype,
     const communicator& comm,
     at::Device device
+);
+
+/*!
+ * @brief Queues the copy of params to table.params[request_id] on stream.
+ *
+ * @pre request_id is less than shape.max_running_requests of table.
+ * @pre params is in pinned host memory, and stays unchanged until the copy completes.
+ */
+void write_request_params(
+    request_table& table,
+    std::uint32_t request_id,
+    const request_params& params,
+    c10::cuda::CUDAStream stream
 );
 
 }  // namespace pulsarlm::core

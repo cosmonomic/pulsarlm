@@ -37,21 +37,6 @@ struct step_change {
      */
     at::Tensor input_token_counts;  // int32 [max_running_requests]
     /*!
-     * @brief Whether the first input token of the request is its token of the request table. The input tokens after
-     * it are the draft tokens of the step. Otherwise the input tokens are a prefill chunk in prefill_tokens.
-     */
-    at::Tensor reads_table_tokens;  // bool [max_running_requests]
-    /*!
-     * @brief Whether the step drafts tokens for the request and verifies them. Such a request has reads_table_tokens
-     * set and one input token more than the step has drafts.
-     */
-    at::Tensor drafts;  // bool [max_running_requests]
-    /*!
-     * @brief Whether the step samples the next token of the request. false for a prefill chunk that does not
-     * complete the tokens that the request computes before it generates.
-     */
-    at::Tensor generates;  // bool [max_running_requests]
-    /*!
      * @brief The input tokens of the prefill chunks, each at the position of the input token in the step. The other
      * positions have undefined contents.
      */
@@ -61,12 +46,6 @@ struct step_change {
      * writes, from the block that contains the first input token of the request on.
      */
     at::Tensor written_block_counts;  // int32 [max_running_requests]
-    /*!
-     * @brief The request ids of the requests of the step whose eviction cycle ends with the step. The step keeps every
-     * input token of such a request, and the last of them is the last token before a cycle end of the request. The
-     * entries after the last such request name the scratch row.
-     */
-    at::Tensor evicting_request_ids;  // int32 [max_evicting_requests]
 
     /*!
      * @brief The blocks that the step appends to the block lists of page layouts. Entry i appends
@@ -143,10 +122,10 @@ step_change make_step_change(
  * of table have blocks together.
  *
  * The mass weight of an input token is 0 when the request evicts no page by its score, and when the history position
- * of the token is before the start of the mass window of the cycle of the request, which is table.mass_tokens before
- * the next cycle end. Otherwise input token i of a prefill chunk of n input tokens has the weight a x (1 - a)^(n - 1
- * - i), with a the entry of table.attention_mass_decays of the request, and an input token of a request that reads
- * its token of the table has the weight 1.
+ * of the token is before the start of the mass window of the cycle of the request, which is the mass_tokens of the
+ * request before the next cycle end. Otherwise input token i of a prefill chunk of n input tokens has the weight
+ * a x (1 - a)^(n - 1 - i), with a the attention_mass_decay of the request, and an input token of a request that
+ * reads its token of the table has the weight 1.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
@@ -179,21 +158,26 @@ step_output make_host_step_output(const engine_shape& shape);
  * @brief Queues one step on stream: the change of the step on the table, the draft passes, the batch, the model,
  * the head, the verification of the draft tokens, the mass of the kept tokens in the accumulated mass, the keys and
  * values of the draft model for the kept tokens, the new state of the requests of the step in the table, and the
- * eviction of the requests that change.evicting_request_ids names.
+ * eviction of the requests whose cycle ends with the step.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
- * A request that drafts has its token of the table as its first input token and the draft tokens of the step after
- * it. The step keeps the first input token and the accepted draft tokens of such a request, and its next token is
- * the token that the verification draws. A request whose input token is its token of the table without drafts keeps
- * that token. A prefill chunk keeps all of its input tokens. The verification draws the next token of every request
- * that generates. The call writes the next token of each request that generates, and for every request of the step
- * its positions, its draw count, its remaining tokens and the draft hidden state of its last kept token, to the row
- * of the request in table.
+ * The call derives the kind of each request of the step from table.history_positions and table.params before the
+ * step, with h the history position of the request and n its input token count. A request with h below its prefill
+ * end position takes a prefill chunk, whose input tokens are in change.prefill_tokens. Every other request reads its
+ * token of the table as its first input token, and drafts when n is above 1. The step draws the next token of a
+ * request when h plus n is at least its prefill end position. The cycle of a request ends with the step when the
+ * request evicts and h plus n is a multiple of its cycle_tokens.
+ *
+ * A request that drafts has the draft tokens of the step after its token of the table. The step keeps the first
+ * input token and the accepted draft tokens of such a request, and its next token is the token that the verification
+ * draws. A request that reads its token of the table without drafts keeps that token. A prefill chunk keeps all of
+ * its input tokens. The call writes the next token of each request whose next token the step draws, and for every
+ * request of the step its positions and the draft hidden state of its last kept token, to table.
  *
  * For every recurrent state layout, the call also turns the step blocks of each request of the step, so that the
- * block of the state after the last kept input token is the last step block. The call changes no other
- * block of a recurrent state layout.
+ * block of the state after the last kept input token is the last step block. The call changes no other block of a
+ * recurrent state layout.
  *
  * @param change The change of the step on the GPU of table.
  * @param drafter The draft sampler, or null when the engine has no draft model.
@@ -202,12 +186,14 @@ step_output make_host_step_output(const engine_shape& shape);
  * tokens.
  * @param num_drafts The number of draft tokens that the step samples for each request that drafts.
  * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
- * @pre The step has at least one request, and every request of the step has at least one input token and at least
- * one remaining token.
- * @pre num_drafts is at most table.max_decode_tokens minus 1, and 0 when drafter is null.
+ * @pre The step has at least one request, and every request of the step has at least one input token and has
+ * generated fewer tokens than its max_generated_tokens.
+ * @pre num_drafts is at most table.max_decode_tokens minus 1, and 0 when drafter is null. A request that drafts has
+ * num_drafts plus 1 input tokens.
+ * @pre A prefill chunk has no input token at or after the prefill end position of its request.
  * @pre No request of the step has an input token after its next cycle end.
- * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one input
- * token, and change.evicting_request_ids names its request id. change.evicting_request_ids names no other request id.
+ * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one
+ * input token. At most shape.max_evicting_requests requests of the step have such a last input token.
  * @pre The preconditions of evict_pages.
  */
 step_output queue_step(
