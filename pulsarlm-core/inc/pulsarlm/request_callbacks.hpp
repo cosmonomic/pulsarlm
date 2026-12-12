@@ -76,7 +76,8 @@ enum class request_error {
      */
     missing_state,
     /*!
-     * @brief The bytes of the stored state of the request are not a state record that this build reads.
+     * @brief The bytes of the stored state of the request are not a state record that this build reads, or the
+     * record does not fit the block layouts of the model.
      */
     invalid_state,
     /*!

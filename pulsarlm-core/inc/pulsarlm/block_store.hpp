@@ -172,11 +172,11 @@ class block_store {
      * every block that the found state names.
      *
      * @param page_digests The digests of the full pages of a history, in order.
-     * @return The record of the found state, or nothing when no digest of page_digests has a stored state. finder
-     * then references the same blocks as before the call. An error with the cause cancelled or store_error when the
-     * call did not complete the search.
+     * @return The index in page_digests of the digest of the found state, and the record of that state. Nothing
+     * when no digest of page_digests has a stored state, and finder then references the same blocks as before the
+     * call. An error with the cause cancelled or store_error when the call did not complete the search.
      */
-    virtual task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    virtual task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>>
     find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) = 0;
 
     /*!
