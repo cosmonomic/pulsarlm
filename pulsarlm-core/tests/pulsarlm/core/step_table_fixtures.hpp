@@ -99,7 +99,7 @@ inline void write_requests(
     assign(params.input_token_counts, input_token_counts);
 }
 
-inline const std::vector<std::vector<std::int64_t>> step_block_counts{{1, 4, 1}, {2, 4, 2}, {3, 4, 2}};
+inline const std::vector<std::vector<std::int64_t>> decode_block_counts{{1, 4, 1}, {2, 4, 2}, {3, 4, 2}};
 
 /*!
  * @brief The RoPE position of the first block of each kv layout of the requests in the request slots 0, 1 and 2 of
@@ -111,11 +111,11 @@ inline const std::vector<std::vector<std::int32_t>> step_first_block_rope_positi
     {24, 0, 28}
 };
 
-inline std::int64_t step_block_ptr(std::int64_t request_slot, std::int64_t layout, std::int64_t j) {
+inline std::int64_t decode_block_ptr(std::int64_t request_slot, std::int64_t layout, std::int64_t j) {
     return 1000 + 100 * request_slot + 10 * layout + j;
 }
 
-inline std::int32_t step_block_rope_position(std::int64_t request_slot, std::int64_t layout, std::int64_t j) {
+inline std::int32_t decode_block_rope_position(std::int64_t request_slot, std::int64_t layout, std::int64_t j) {
     if (std::holds_alternative<recurrent_state_block_descriptor>(make_descriptors()[layout])) {
         return static_cast<std::int32_t>(500 + 100 * request_slot + 10 * layout + j);
     }
@@ -123,7 +123,7 @@ inline std::int32_t step_block_rope_position(std::int64_t request_slot, std::int
 }
 
 /*!
- * @brief A table in which the requests in the request slots 0, 1 and 2 have step_block_counts blocks and the history
+ * @brief A table in which the requests in the request slots 0, 1 and 2 have decode_block_counts blocks and the history
  * positions 10, 20 and 30, the RoPE positions 11, 21 and 31 and the tokens of the table 100, 101 and 102.
  */
 inline request_table make_step_table() {
@@ -132,9 +132,9 @@ inline request_table make_step_table() {
         for (std::int64_t layout = 0; layout < 3; layout++) {
             std::vector<std::int64_t> ptrs;
             std::vector<std::int32_t> rope_positions;
-            for (std::int64_t j = 0; j < step_block_counts[request_slot][layout]; j++) {
-                ptrs.push_back(step_block_ptr(request_slot, layout, j));
-                rope_positions.push_back(step_block_rope_position(request_slot, layout, j));
+            for (std::int64_t j = 0; j < decode_block_counts[request_slot][layout]; j++) {
+                ptrs.push_back(decode_block_ptr(request_slot, layout, j));
+                rope_positions.push_back(decode_block_rope_position(request_slot, layout, j));
             }
             write_blocks(table, request_slot, layout, ptrs, rope_positions);
         }

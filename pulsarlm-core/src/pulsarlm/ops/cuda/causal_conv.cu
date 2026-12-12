@@ -60,7 +60,7 @@ template <typename scalar_type>
 __device__ __forceinline__ void
 load_window(const conv_params<scalar_type>& p, int r, int channel, scalar_type (&old)[max_conv_window]) {
     const bool zero = p.blocks.starts_from_zero(r);
-    const scalar_type* start = window_entries(p, p.blocks.last_step_block(r), channel);
+    const scalar_type* start = window_entries(p, p.blocks.last_decode_block(r), channel);
     for (int j = 0; j < p.window; ++j) {
         old[j] = zero ? scalar_type(0) : start[j];
     }
@@ -122,7 +122,7 @@ convolve(const conv_params<scalar_type>& p, const conv_inputs<scalar_type>& inpu
 
 /*!
  * @brief One thread per (request, channel) of the requests with between 1 and max_decode_tokens input tokens: the
- * outputs of the input tokens one after another, the input window after each input token in its step block, and the
+ * outputs of the input tokens one after another, the input window after each input token in its decode block, and the
  * input window at the page end that the input tokens cross.
  */
 template <typename scalar_type>
@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(conv_threads) conv_step(const conv_params<scal
     const int n = p.blocks.token_count(r);
     for (int t = 0; t < n; ++t) {
         p.out[static_cast<std::int64_t>(inputs.first_token + t) * p.channels + channel] = convolve(p, inputs, t);
-        store_window(p, inputs, t + 1, p.blocks.token_step_block(r, t));
+        store_window(p, inputs, t + 1, p.blocks.token_decode_block(r, t));
     }
     const int page_end = p.blocks.page_end_tokens(r);
     if (page_end > 0) {
@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(conv_threads) conv_chunk(const conv_params<sca
         return;
     }
     const conv_inputs<scalar_type> inputs{
-        .old = window_entries(p, p.blocks.last_step_block(r), channel),
+        .old = window_entries(p, p.blocks.last_decode_block(r), channel),
         .zero_window = p.blocks.starts_from_zero(r),
         .x = p.x,
         .x_row_stride = p.x_row_stride,
@@ -195,8 +195,8 @@ __global__ void __launch_bounds__(conv_threads) conv_chunk(const conv_params<sca
 
 /*!
  * @brief One thread per (request, channel) of the requests with more than max_decode_tokens input tokens: the input
- * window after the last input token in the last step block, and the input window at the page end that the input tokens
- * cross.
+ * window after the last input token in the last decode block, and the input window at the page end that the input
+ * tokens cross.
  */
 template <typename scalar_type>
 __global__ void __launch_bounds__(conv_threads) conv_chunk_windows(const conv_params<scalar_type> p) {
@@ -226,7 +226,7 @@ __global__ void __launch_bounds__(conv_threads) conv_chunk_windows(const conv_pa
     if (page_end > 0) {
         store_window(p, inputs, page_end, p.blocks.page_end_block(r));
     }
-    store_window(p, inputs, p.blocks.token_count(r), p.blocks.last_step_block(r));
+    store_window(p, inputs, p.blocks.token_count(r), p.blocks.last_decode_block(r));
 }
 
 }  // namespace kernel

@@ -327,7 +327,7 @@ void add_index_key_pages(
 }
 
 /*!
- * @brief Step block max_decode_tokens - 1 contains the state after the last token, and the block after the head page
+ * @brief Decode block max_decode_tokens - 1 contains the state after the last token, and the block after the head page
  * end block the state after token 31, the last that ends a page.
  */
 const std::array<std::pair<std::size_t, std::int64_t>, 2> state_blocks{
@@ -404,8 +404,8 @@ void check_blocks(
                         {2 * key_dim + rank * value_dim / size, 2 * key_dim + (rank + 1) * value_dim / size},
                     }
                 );
-                for (const auto& [step_block, token] : state_blocks) {
-                    const std::int64_t block_offset = blocks[step_block].first;
+                for (const auto& [decode_block, token] : state_blocks) {
+                    const std::int64_t block_offset = blocks[decode_block].first;
                     actual.push_back(stored(
                                          result,
                                          block_offset,
@@ -431,8 +431,8 @@ void check_blocks(
                 const std::array<std::size_t, 3> offsets = per_layer_embedding_offsets(model, dtype);
                 const std::int64_t window = ple_window(model);
                 const std::vector<std::int64_t>& tokens = schedule.tokens[request];
-                for (const auto& [step_block, token] : state_blocks) {
-                    const std::int64_t block_offset = blocks[step_block].first;
+                for (const auto& [decode_block, token] : state_blocks) {
+                    const std::int64_t block_offset = blocks[decode_block].first;
                     std::vector<std::int64_t> token_window;
                     for (std::int64_t position = token - (model.ngram_size - 2); position <= token; position++) {
                         token_window.push_back(

@@ -143,9 +143,9 @@ template <typename scalar_type> struct delta_rule_step_params {
 };
 
 // The input tokens of each request with between 1 and max_decode_tokens input tokens, one after another, the state
-// after each input token t written into the step block at index max_decode_tokens - n + t. One CTA per (request, value
-// head, run of value columns); step_lanes lanes keep a column, lane l of them its rows 32 i + 4 l + e, e < 4. The last
-// CTA of a (request, value head) to finish gates the head's outputs.
+// after each input token t written into the decode block at index max_decode_tokens - n + t. One CTA per (request,
+// value head, run of value columns); step_lanes lanes keep a column, lane l of them its rows 32 i + 4 l + e, e < 4.
+// The last CTA of a (request, value head) to finish gates the head's outputs.
 template <typename scalar_type, int key_dim, float (*activation_function)(float)>
 __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule_step_params<scalar_type> step) {
     wait_for_prior_kernels();
@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
 
     float state[quads][4];
     const bool zero = p.blocks.starts_from_zero(block.r);
-    const float* start = block.state(p, p.blocks.last_step_block(block.r)) + block_column;
+    const float* start = block.state(p, p.blocks.last_decode_block(block.r)) + block_column;
 #pragma unroll
     for (int quad = 0; quad < quads; quad++) {
 #pragma unroll
@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
                 state[quad][e] = state[quad][e] * gain + k[quad][e] * delta;
             }
         }
-        store(block.state(p, p.blocks.token_step_block(block.r, t)) + block_column, state);
+        store(block.state(p, p.blocks.token_decode_block(block.r, t)) + block_column, state);
         if (t + 1 == page_end) {
             store(block.state(p, p.blocks.page_end_block(block.r)) + block_column, state);
         }
@@ -397,7 +397,7 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
     };
 
     const bool zero = p.blocks.starts_from_zero(block.r);
-    const float* start = block.state(p, p.blocks.last_step_block(block.r));
+    const float* start = block.state(p, p.blocks.last_decode_block(block.r));
     for_each_index<key_dim * columns / 4, chunk_threads>([&](int i) {
         vector_at(state, 4 * i) = zero ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
                                        : *reinterpret_cast<const float4*>(start + line_index(i));
@@ -601,7 +601,7 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
         }
         chunk_first = chunk_end;
     }
-    store_state(block.state(p, p.blocks.last_step_block(block.r)));
+    store_state(block.state(p, p.blocks.last_decode_block(block.r)));
 }
 
 // The CTAs claim the work items (request, value head, run of value columns) of the requests with more than

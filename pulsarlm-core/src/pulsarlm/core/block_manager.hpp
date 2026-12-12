@@ -33,7 +33,7 @@ namespace pulsarlm::core {
  * the pages of the request in the order of the pages. The list of a sliding window layout contains the blocks of the
  * pages that an input token of the request can still attend, and the blocks that a step removed from the list of the
  * GPU until complete_step for that step. The list of a recurrent state layout contains the
- * step blocks of the request, followed by the block of the state at the end of the latest complete page when the
+ * decode blocks of the request, followed by the block of the state at the end of the latest complete page when the
  * request has a complete page. Every block of a list has one reference in the block cache, from the call that adds the
  * block until the call that removes the block from the list or remove_request. A block that the manager removes from a
  * list and that has a key remains in the block cache with its key and its content until the cache gives its memory to
@@ -63,7 +63,7 @@ class block_manager {
     };
 
     /*!
-     * @brief The blocks that one call of allocate_step_blocks allocated.
+     * @brief The blocks that one call of allocate_blocks allocated.
      */
     struct new_block_list {
         /*!
@@ -137,7 +137,7 @@ class block_manager {
     /*!
      * @brief Adds a request with the blocks of a stored state. For each key, the request gets the block of the key
      * in the block cache when there is one, and otherwise a new block with the content that the manager reads from
-     * the store. The request also gets the step blocks of every recurrent state layout.
+     * the store. The request also gets the decode blocks of every recurrent state layout.
      *
      * @param lease The lease of the request in the store.
      * @param block_keys The keys of the blocks of the stored state, one list for each layout in the order of the
@@ -177,7 +177,7 @@ class block_manager {
      * @return The new blocks, or the error of the first failed allocation. After an error no request has a new
      * block.
      */
-    std::expected<new_block_list, allocation_error> allocate_step_blocks(
+    std::expected<new_block_list, allocation_error> allocate_blocks(
         std::span<const request_id_type> request_ids,
         std::span<const std::uint64_t> history_position_bounds,
         std::span<const std::uint64_t> input_token_counts
@@ -193,11 +193,11 @@ class block_manager {
      * and releases the key of each removed block in the lease of the request. The blocks of a recurrent state layout
      * stay.
      *
-     * @pre For one request, the calls are in the order of the calls of allocate_step_blocks with the request, one
+     * @pre For one request, the calls are in the order of the calls of allocate_blocks with the request, one
      * call for each of them.
      * @pre No queued GPU work still writes a block of a page that became complete, and no queued GPU work still
      * reads a block that the call removes.
-     * @pre For a request with kept_block_ptrs, no other step of the request has blocks from allocate_step_blocks
+     * @pre For a request with kept_block_ptrs, no other step of the request has blocks from allocate_blocks
      * without its call of complete_step, and no task of store_blocks for the request is in progress.
      */
     void complete_step(const complete_step_params& params);
@@ -215,7 +215,7 @@ class block_manager {
     /*!
      * @brief Releases every block of the request.
      * @pre No task of add_request or store_blocks for the request is in progress, and every call of
-     * allocate_step_blocks with the request has its call of complete_step.
+     * allocate_blocks with the request has its call of complete_step.
      */
     void remove_request(request_id_type request_id);
 
@@ -227,7 +227,7 @@ class block_manager {
 
     /*!
      * @return The key of each block of block_ptrs(request_id, layout_id), or nothing for a block whose page is not
-     * complete and for a step block.
+     * complete and for a decode block.
      */
     std::span<const std::optional<block_key>> block_keys(request_id_type request_id, std::uint32_t layout_id) const;
 

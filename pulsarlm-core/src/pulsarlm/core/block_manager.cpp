@@ -63,7 +63,7 @@ struct block_manager::implementation_type {
         std::uint64_t token_count,
         std::stop_token cancellation
     );
-    std::expected<new_block_list, allocation_error> allocate_step_blocks(
+    std::expected<new_block_list, allocation_error> allocate_blocks(
         std::span<const request_id_type> request_ids,
         std::span<const std::uint64_t> history_position_bounds,
         std::span<const std::uint64_t> input_token_counts
@@ -100,11 +100,11 @@ struct block_manager::implementation_type {
         std::vector<block_list_type> lists;  // [layouts]
         std::uint64_t complete_pages;
         /*!
-         * @brief The page of the next block that allocate_step_blocks appends to the list of a page layout.
+         * @brief The page of the next block that allocate_blocks appends to the list of a page layout.
          */
         std::uint64_t next_page;
         /*!
-         * @brief The pending page-end blocks of each call of allocate_step_blocks with the request that has no call
+         * @brief The pending page-end blocks of each call of allocate_blocks with the request that has no call
          * of complete_step yet, in the order of the calls, one block for each recurrent state layout in the order of
          * the descriptors, or none for a call whose step cannot end a page.
          */
@@ -384,7 +384,7 @@ block_manager::implementation_type::add_request(
     }
     for (const std::size_t position : this->recurrent_state_layout_positions) {
         assert(block_keys[position].size() <= 1);
-        for (std::size_t step_block = 0; step_block < this->max_decode_tokens; step_block++) {
+        for (std::size_t decode_block = 0; decode_block < this->max_decode_tokens; decode_block++) {
             const block_cache::allocation_result block = this->cache.allocate(this->layout_ids[position]);
             if (!block.has_value()) {
                 this->discard_request(request_id);
@@ -427,7 +427,7 @@ block_manager::implementation_type::add_request(
 }
 
 std::expected<block_manager::new_block_list, block_manager::allocation_error>
-block_manager::implementation_type::allocate_step_blocks(
+block_manager::implementation_type::allocate_blocks(
     std::span<const request_id_type> request_ids,
     std::span<const std::uint64_t> history_position_bounds,
     std::span<const std::uint64_t> input_token_counts
@@ -658,12 +658,12 @@ block_manager::add_request(
     return this->implementation->add_request(request_id, lease, block_keys, token_count, std::move(cancellation));
 }
 
-std::expected<block_manager::new_block_list, block_manager::allocation_error> block_manager::allocate_step_blocks(
+std::expected<block_manager::new_block_list, block_manager::allocation_error> block_manager::allocate_blocks(
     std::span<const request_id_type> request_ids,
     std::span<const std::uint64_t> history_position_bounds,
     std::span<const std::uint64_t> input_token_counts
 ) {
-    return this->implementation->allocate_step_blocks(request_ids, history_position_bounds, input_token_counts);
+    return this->implementation->allocate_blocks(request_ids, history_position_bounds, input_token_counts);
 }
 
 void block_manager::complete_step(const complete_step_params& params) {

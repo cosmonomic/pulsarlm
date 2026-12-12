@@ -803,7 +803,7 @@ TEST_CASE("the output of a replayed step is in pinned host memory and has the sh
 }
 
 TEST_CASE(
-    "a replayed step whose draft is rejected turns the step blocks of a recurrent state layout like the eager "
+    "a replayed step whose draft is rejected turns the decode blocks of a recurrent state layout like the eager "
     "step"
 ) {
     if (c10::cuda::device_count() == 0) {

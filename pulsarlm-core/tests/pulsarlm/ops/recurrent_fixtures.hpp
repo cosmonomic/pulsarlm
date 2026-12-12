@@ -12,7 +12,7 @@
 namespace pulsarlm::ops::testing {
 
 /*!
- * @brief A batch of a recurrent op: the input tokens and the history position of each request, the step blocks of a
+ * @brief A batch of a recurrent op: the input tokens and the history position of each request, the decode blocks of a
  * request and the page size.
  */
 struct recurrent_case {
@@ -49,7 +49,7 @@ struct recurrent_case {
     }
 
     /*!
-     * @return The blocks of request in the row: the step blocks, the head page end, and the page end that the input
+     * @return The blocks of request in the row: the decode blocks, the head page end, and the page end that the input
      * tokens cross when they cross one.
      */
     std::int64_t block_count(std::size_t request) const {
@@ -65,7 +65,7 @@ inline recurrent_case decode_case(std::int64_t max_decode_tokens) {
 }
 
 /*!
- * @brief Requests of the step kernel and of the chunked kernel for 3 step blocks in one batch, with requests at
+ * @brief Requests of the step kernel and of the chunked kernel for 3 decode blocks in one batch, with requests at
  * history position 0, requests that cross one or two page ends, requests without input tokens and padding tokens.
  */
 inline recurrent_case mixed_case() {
@@ -97,7 +97,7 @@ class recurrent_blocks {
       request_offsets(int32_device(make_request_offsets(c.token_counts, c.max_running_requests()))) {}
 
     /*!
-     * @return The byte offset in memory of the content of block of request, counted from the first step block.
+     * @return The byte offset in memory of the content of block of request, counted from the first decode block.
      */
     std::int64_t content(std::size_t request, std::int64_t block) const {
         return this->lists[0][request][static_cast<std::size_t>(block)].first + this->content_offset;

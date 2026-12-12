@@ -172,7 +172,7 @@ task<bool> stored_block_contains_only(
 }
 
 /*!
- * @return The blocks of one call of allocate_step_blocks for the request id with the bound bound and input_token_count
+ * @return The blocks of one call of allocate_blocks for the request id with the bound bound and input_token_count
  * input tokens, which fits.
  */
 block_manager::new_block_list allocate_one(
@@ -184,7 +184,7 @@ block_manager::new_block_list allocate_one(
     const std::vector<block_manager::request_id_type> ids{id};
     const std::vector<std::uint64_t> bounds{bound};
     const std::vector<std::uint64_t> input_token_counts{input_token_count};
-    allocation_result_type allocated = manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    allocation_result_type allocated = manager.allocate_blocks(ids, bounds, input_token_counts);
     REQUIRE(allocated.has_value());
     return std::move(*allocated);
 }
@@ -209,9 +209,9 @@ void complete_one(
 }
 
 /*!
- * @brief Runs allocate_step_blocks and complete_step for one step of the request id at the history position
+ * @brief Runs allocate_blocks and complete_step for one step of the request id at the history position
  * history_position with input_token_count input tokens that completes the pages of digests.
- * @return The blocks of the call of allocate_step_blocks.
+ * @return The blocks of the call of allocate_blocks.
  */
 block_manager::new_block_list step_one(
     block_manager& manager,
@@ -279,11 +279,11 @@ task<void> request_without_state(manager_fixture& f) {
         REQUIRE(f.manager.block_ptrs(1, layout).empty());
         REQUIRE(f.manager.block_keys(1, layout).empty());
     }
-    const std::vector<std::int64_t> step_blocks = ptrs(f.manager, 1, recurrent_layout);
-    REQUIRE(step_blocks.size() == max_decode_tokens);
-    REQUIRE(step_blocks[0] != 0);
-    REQUIRE(step_blocks[1] != 0);
-    REQUIRE(step_blocks[0] != step_blocks[1]);
+    const std::vector<std::int64_t> decode_blocks = ptrs(f.manager, 1, recurrent_layout);
+    REQUIRE(decode_blocks.size() == max_decode_tokens);
+    REQUIRE(decode_blocks[0] != 0);
+    REQUIRE(decode_blocks[1] != 0);
+    REQUIRE(decode_blocks[0] != decode_blocks[1]);
     REQUIRE((keys(f.manager, 1, recurrent_layout) == std::vector<std::optional<block_key>>(max_decode_tokens)));
     REQUIRE(store_reads(f.front) == 0);
 }
@@ -352,7 +352,7 @@ task<void> cold_keys_read_from_store(manager_fixture& f) {
     );
 }
 
-task<void> recurrent_key_follows_step_blocks(manager_fixture& f) {
+task<void> recurrent_key_follows_decode_blocks(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     const bool written = co_await write_stored_block(f.front, a, key(7, recurrent_layout), 0x71);
     REQUIRE(written);
@@ -438,7 +438,7 @@ task<void> add_that_does_not_fit(manager_fixture& f) {
     REQUIRE(store_reads(f.front) == 0);
 }
 
-task<void> step_blocks_append_page_blocks(manager_fixture& f) {
+task<void> decode_blocks_append_page_blocks(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
     co_await add_empty(f.manager, 2, a);
@@ -446,7 +446,7 @@ task<void> step_blocks_append_page_blocks(manager_fixture& f) {
     const std::vector<block_manager::request_id_type> ids{1, 2};
     const std::vector<std::uint64_t> bounds{0, 0};
     const std::vector<std::uint64_t> input_token_counts{6, 3};
-    const allocation_result_type allocated = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    const allocation_result_type allocated = f.manager.allocate_blocks(ids, bounds, input_token_counts);
     REQUIRE(allocated.has_value());
     REQUIRE((allocated->appended_request_indices == std::vector<std::uint32_t>{0, 0, 0, 0, 0, 0, 1, 1, 1}));
     REQUIRE((allocated->appended_layout_indices == std::vector<std::uint32_t>{0, 1, 3, 0, 1, 3, 0, 1, 3}));
@@ -530,7 +530,7 @@ task<void> page_end_gets_pending_blocks(manager_fixture& f) {
     const std::vector<block_manager::request_id_type> ids{1, 2};
     const std::vector<std::uint64_t> bounds{0, 0};
     const std::vector<std::uint64_t> input_token_counts{3, 4};
-    const allocation_result_type allocated = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    const allocation_result_type allocated = f.manager.allocate_blocks(ids, bounds, input_token_counts);
     REQUIRE(allocated.has_value());
     const std::vector<std::int64_t> recurrent_list_before_completion = ptrs(f.manager, 2, recurrent_layout);
     complete_one(f.manager, 1, a, {});
@@ -589,13 +589,14 @@ task<void> completed_page_gets_keys(manager_fixture& f) {
 task<void> pending_block_becomes_state_block(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
-    const std::vector<std::int64_t> step_blocks = ptrs(f.manager, 1, recurrent_layout);
+    const std::vector<std::int64_t> decode_blocks = ptrs(f.manager, 1, recurrent_layout);
 
     const block_manager::new_block_list first = step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
     const std::int64_t first_pending = first.pending_block_ptrs.at(0);
-    REQUIRE((
-        ptrs(f.manager, 1, recurrent_layout) == std::vector<std::int64_t>{step_blocks[0], step_blocks[1], first_pending}
-    ));
+    REQUIRE(
+        (ptrs(f.manager, 1, recurrent_layout) ==
+         std::vector<std::int64_t>{decode_blocks[0], decode_blocks[1], first_pending})
+    );
     REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(1, recurrent_layout));
 
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
@@ -604,7 +605,7 @@ task<void> pending_block_becomes_state_block(manager_fixture& f) {
     REQUIRE(second_pending != first_pending);
     REQUIRE(
         (ptrs(f.manager, 1, recurrent_layout) ==
-         std::vector<std::int64_t>{step_blocks[0], step_blocks[1], second_pending})
+         std::vector<std::int64_t>{decode_blocks[0], decode_blocks[1], second_pending})
     );
     const std::vector<std::optional<block_key>> expected{std::nullopt, std::nullopt, key(2, recurrent_layout)};
     REQUIRE((keys(f.manager, 1, recurrent_layout) == expected));
@@ -633,14 +634,14 @@ task<void> allocation_that_does_not_fit(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
     co_await add_empty(f.manager, 2, a);
-    const std::vector<std::int64_t> first_step_blocks = ptrs(f.manager, 1, recurrent_layout);
-    const std::vector<std::int64_t> second_step_blocks = ptrs(f.manager, 2, recurrent_layout);
+    const std::vector<std::int64_t> first_decode_blocks = ptrs(f.manager, 1, recurrent_layout);
+    const std::vector<std::int64_t> second_decode_blocks = ptrs(f.manager, 2, recurrent_layout);
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
 
     const std::vector<block_manager::request_id_type> ids{1, 2};
     const std::vector<std::uint64_t> bounds{0, 0};
     const std::vector<std::uint64_t> input_token_counts{4, 25 * page_size};
-    const allocation_result_type failed = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    const allocation_result_type failed = f.manager.allocate_blocks(ids, bounds, input_token_counts);
     REQUIRE(!failed.has_value());
     REQUIRE(failed.error().cause == block_manager::allocation_error::cause_type::no_free_block);
     REQUIRE(f.manager.statistics().referenced_blocks == referenced_before);
@@ -648,8 +649,8 @@ task<void> allocation_that_does_not_fit(manager_fixture& f) {
         REQUIRE(f.manager.block_ptrs(1, layout).empty());
         REQUIRE(f.manager.block_ptrs(2, layout).empty());
     }
-    REQUIRE((ptrs(f.manager, 1, recurrent_layout) == first_step_blocks));
-    REQUIRE((ptrs(f.manager, 2, recurrent_layout) == second_step_blocks));
+    REQUIRE((ptrs(f.manager, 1, recurrent_layout) == first_decode_blocks));
+    REQUIRE((ptrs(f.manager, 2, recurrent_layout) == second_decode_blocks));
 
     const block_manager::new_block_list later = step_one(f.manager, 1, a, 0, 4, {});
     REQUIRE((later.appended_pages == std::vector<std::uint64_t>{0, 0, 0}));
@@ -893,9 +894,9 @@ std::vector<std::vector<std::int64_t>> kept_blocks(
 }
 
 /*!
- * @brief Runs one step of request 1 that completes the pages of digests and, after allocate_step_blocks, removes the
+ * @brief Runs one step of request 1 that completes the pages of digests and, after allocate_blocks, removes the
  * entries of removed_indices from the lists of the request.
- * @return The blocks of the call of allocate_step_blocks.
+ * @return The blocks of the call of allocate_blocks.
  */
 block_manager::new_block_list step_and_remove(
     block_manager& manager,
@@ -1001,7 +1002,7 @@ task<void> request_without_kept_blocks_is_unchanged(manager_fixture& f) {
     const std::vector<block_manager::request_id_type> ids{1, 2};
     const std::vector<std::uint64_t> bounds{8, 8};
     const std::vector<std::uint64_t> input_token_counts{1, 1};
-    const allocation_result_type allocated = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    const allocation_result_type allocated = f.manager.allocate_blocks(ids, bounds, input_token_counts);
     REQUIRE(allocated.has_value());
     const std::vector<std::vector<std::int64_t>> kept = kept_blocks(f.manager, 1, {{0}, {0}, {}, {0}});
     f.manager.complete_step({
@@ -1204,7 +1205,7 @@ std::vector<digest> completed_digests(std::uint64_t history_position, std::uint6
 /*!
  * @brief Runs one step of the request id at history_position with input_token_count input tokens, of which the request
  * keeps kept_tokens, and which removed dropped_block_counts blocks from the front of the two sliding window lists.
- * @return The blocks of the call of allocate_step_blocks.
+ * @return The blocks of the call of allocate_blocks.
  */
 block_manager::new_block_list step_window_request(
     block_manager& manager,
@@ -1412,7 +1413,7 @@ task<void> failed_allocation_leaves_window_lists(window_fixture& f) {
     const std::vector<block_manager::request_id_type> ids{1, 2};
     const std::vector<std::uint64_t> bounds{12, 0};
     const std::vector<std::uint64_t> input_token_counts{1, 300 * page_size};
-    const allocation_result_type failed = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    const allocation_result_type failed = f.manager.allocate_blocks(ids, bounds, input_token_counts);
     REQUIRE(!failed.has_value());
     REQUIRE((ptrs(f.manager, 1, short_window_layout) == short_before));
     REQUIRE((ptrs(f.manager, 1, page_window_layout) == page_before));
@@ -1482,7 +1483,7 @@ task<void> drop_and_eviction_in_one_step(window_fixture& f) {
 
 }  // namespace
 
-TEST_CASE("a request without a stored state has only its step blocks") {
+TEST_CASE("a request without a stored state has only its decode blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -1506,12 +1507,12 @@ TEST_CASE("a request added with keys that are not hot reads their blocks from th
     run(cold_keys_read_from_store(f));
 }
 
-TEST_CASE("a request added with a recurrent key gets the state block after its step blocks") {
+TEST_CASE("a request added with a recurrent key gets the state block after its decode blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     manager_fixture f;
-    run(recurrent_key_follows_step_blocks(f));
+    run(recurrent_key_follows_decode_blocks(f));
 }
 
 TEST_CASE("add_request with a failing store returns the store error and leaves no request and no referenced block") {
@@ -1530,12 +1531,12 @@ TEST_CASE("add_request that does not fit returns no_free_block and leaves no ref
     run(add_that_does_not_fit(f));
 }
 
-TEST_CASE("allocate_step_blocks appends one block per page layout for each new page and returns the blocks") {
+TEST_CASE("allocate_blocks appends one block per page layout for each new page and returns the blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     manager_fixture f;
-    run(step_blocks_append_page_blocks(f));
+    run(decode_blocks_append_page_blocks(f));
 }
 
 TEST_CASE(
@@ -1584,7 +1585,7 @@ TEST_CASE("the blocks of a page that a step completes get the keys of the page a
     run(completed_page_gets_keys(f));
 }
 
-TEST_CASE("the pending block of a completed page replaces the state block after the step blocks") {
+TEST_CASE("the pending block of a completed page replaces the state block after the decode blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }

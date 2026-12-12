@@ -390,7 +390,7 @@ void shard_state::write_request_slot(std::uint32_t request_slot, const add_reque
         std::ranges::copy(layout_blocks, block_ptrs.begin() + offset);
         if (std::holds_alternative<recurrent_state_block_descriptor>(this->descriptors[position])) {
             // The ops address the page-end block of the head page and the pending page-end block by their index after
-            // the step blocks, so the count covers both. Steps leave these two entries naming blocks that the manager
+            // the decode blocks, so the count covers both. Steps leave these two entries naming blocks that the manager
             // has released since, and no op reads or writes them unless a step replaces the pending one.
             block_counts.push_back(static_cast<std::int32_t>(this->shape.max_decode_tokens + 2));
         } else {
@@ -707,7 +707,7 @@ task<std::expected<step_output, shard_state::allocation_error>> shard_state::ste
     }
     assert(!drafts || this->drafter.has_value());
 
-    std::expected<block_manager::new_block_list, allocation_error> allocated = this->manager.allocate_step_blocks(
+    std::expected<block_manager::new_block_list, allocation_error> allocated = this->manager.allocate_blocks(
         params.request_slots,
         history_position_bounds,
         input_token_counts

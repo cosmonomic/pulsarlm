@@ -165,7 +165,7 @@ class mass_setup {
         }
         this->fill_accumulated_mass(generator);
         this->write_step_requests();
-        add_step_blocks(this->table, this->queue_params, c10::cuda::getCurrentCUDAStream());
+        add_blocks(this->table, this->queue_params, c10::cuda::getCurrentCUDAStream());
         this->b = make_batch(this->table, this->queue_params, c10::cuda::getCurrentCUDAStream());
         this->output = this->make_output(generator);
     }

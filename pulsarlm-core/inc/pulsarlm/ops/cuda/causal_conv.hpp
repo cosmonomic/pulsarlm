@@ -24,13 +24,13 @@ inline constexpr std::int64_t max_causal_conv_window = 16;
  * of an input window is the newest input, and entry j is the input window - 1 - j tokens before it.
  *
  * Output i of request r is silu(sum over j of weight[c, 0, j] × input at i - (kernel - 1 - j) × dilation) for each
- * channel c, where the inputs before input token 0 come from the input window in the step block at index
+ * channel c, where the inputs before input token 0 come from the input window in the decode block at index
  * blocks.max_decode_tokens - 1, and are zero when blocks.request_history_positions[r] is 0. The sum is in fp32 and
  * rounded to the dtype of x before the silu.
  *
  * When the request has n_r input tokens and n_r is at most blocks.max_decode_tokens, the op writes the input window
- * after input token t into the step block at index blocks.max_decode_tokens - n_r + t. When n_r is larger, the op
- * writes only the input window after the last input token, into the step block at index blocks.max_decode_tokens - 1.
+ * after input token t into the decode block at index blocks.max_decode_tokens - n_r + t. When n_r is larger, the op
+ * writes only the input window after the last input token, into the decode block at index blocks.max_decode_tokens - 1.
  * When an input token of the request ends a page, the op also writes the input window after the last such input token
  * into block e + blocks.max_decode_tokens + 1. The op never writes block e + blocks.max_decode_tokens, and writes
  * nothing for requests without input tokens.

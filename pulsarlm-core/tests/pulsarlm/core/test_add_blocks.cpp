@@ -19,7 +19,7 @@ namespace {
 
 /*!
  * @brief Applies the appended and the replaced blocks of params to the block fields of table on the host, as
- * add_step_blocks describes it.
+ * add_blocks describes it.
  */
 void add_reference_blocks(
     std::vector<std::int64_t>& block_ptrs,
@@ -88,7 +88,7 @@ void require_reference_window_blocks(request_table& table, const queue_step_para
     std::vector<std::int32_t> expected_counts = host_copy<std::int32_t>(table.block_counts);
     add_reference_blocks(expected_ptrs, expected_rope_positions, expected_counts, table, params);
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     const std::vector<std::int64_t> ptrs = host_copy<std::int64_t>(table.block_ptrs);
     const std::vector<std::int32_t> rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
@@ -123,7 +123,7 @@ TEST_CASE("an appended block goes to the end of its block list and the count gro
     const queue_step_params params = make_table_padding_params();
     write_appended_blocks(params, {1}, {0}, {0}, {102});
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     REQUIRE((first_entries<std::int64_t>(table.block_ptrs[1], 3) == std::vector<std::int64_t>{100, 101, 102}));
     REQUIRE(host_copy<std::int32_t>(table.block_rope_positions[1])[2] == 8);
@@ -140,7 +140,7 @@ TEST_CASE("two blocks appended to one list go to consecutive entries") {
     const queue_step_params params = make_table_padding_params();
     write_appended_blocks(params, {1, 1}, {0, 0}, {0, 1}, {102, 103});
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     REQUIRE((first_entries<std::int64_t>(table.block_ptrs[1], 4) == std::vector<std::int64_t>{100, 101, 102, 103}));
     REQUIRE((first_entries<std::int32_t>(table.block_rope_positions[1], 4) == std::vector<std::int32_t>{0, 4, 8, 12}));
@@ -155,7 +155,7 @@ TEST_CASE("an appended block of another layout starts at the offset of that layo
     const queue_step_params params = make_table_padding_params();
     write_appended_blocks(params, {0}, {2}, {0}, {500});
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     REQUIRE(host_copy<std::int64_t>(table.block_ptrs[0])[8] == 500);
     REQUIRE(host_copy<std::int32_t>(table.block_rope_positions[0])[8] == 0);
@@ -170,7 +170,7 @@ TEST_CASE("blocks appended to an empty list start at RoPE position 0 and are one
     const queue_step_params params = make_table_padding_params();
     write_appended_blocks(params, {2, 2, 2}, {0, 0, 0}, {0, 1, 2}, {300, 301, 302});
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     REQUIRE((first_entries<std::int64_t>(table.block_ptrs[2], 3) == std::vector<std::int64_t>{300, 301, 302}));
     REQUIRE((first_entries<std::int32_t>(table.block_rope_positions[2], 3) == std::vector<std::int32_t>{0, 4, 8}));
@@ -191,7 +191,7 @@ TEST_CASE("blocks appended after an eviction continue from the RoPE position of 
     std::vector<std::int32_t> expected_counts = host_copy<std::int32_t>(table.block_counts);
     add_reference_blocks(expected_ptrs, expected_rope_positions, expected_counts, table, params);
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     REQUIRE((first_entries<std::int32_t>(table.block_rope_positions[1], 4) == std::vector<std::int32_t>{0, 4, 8, 12}));
     REQUIRE(
@@ -212,7 +212,7 @@ TEST_CASE("blocks appended to a list whose RoPE positions do not start at 0 cont
     const queue_step_params params = make_table_padding_params();
     write_appended_blocks(params, {0, 0}, {0, 0}, {0, 1}, {102, 103});
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     REQUIRE(
         (first_entries<std::int32_t>(table.block_rope_positions[0], 4) == std::vector<std::int32_t>{20, 24, 28, 32})
@@ -242,7 +242,7 @@ TEST_CASE(
     std::vector<std::int32_t> expected_counts = host_copy<std::int32_t>(table.block_counts);
     add_reference_blocks(expected_ptrs, expected_rope_positions, expected_counts, table, params);
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     const std::vector<std::int64_t> ptrs = host_copy<std::int64_t>(table.block_ptrs);
     const std::vector<std::int32_t> rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
@@ -254,8 +254,8 @@ TEST_CASE(
         (std::vector<std::int32_t>(rope_positions.begin(), rope_positions.begin() + 3 * 12) ==
          std::vector<std::int32_t>(expected_rope_positions.begin(), expected_rope_positions.begin() + 3 * 12))
     );
-    REQUIRE(rope_positions[0 * 12 + 1] == step_block_rope_position(0, 0, 0) + 4);
-    REQUIRE(rope_positions[1 * 12 + 8 + 2] == step_block_rope_position(1, 2, 1) + 4);
+    REQUIRE(rope_positions[0 * 12 + 1] == decode_block_rope_position(0, 0, 0) + 4);
+    REQUIRE(rope_positions[1 * 12 + 8 + 2] == decode_block_rope_position(1, 2, 1) + 4);
     REQUIRE((host_copy<std::int32_t>(table.block_counts) == expected_counts));
 }
 
@@ -268,7 +268,7 @@ TEST_CASE("a replaced block goes to its index in the request slot of the request
     const queue_step_params params = make_table_padding_params();
     write_replaced_blocks(params, {2}, {6}, {99});
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     REQUIRE(
         (host_copy<std::int64_t>(table.block_ptrs[2].narrow(0, 4, 4)) == std::vector<std::int64_t>{10, 11, 99, 13})
@@ -283,12 +283,12 @@ TEST_CASE("the padding of the params of a step leaves the scratch request slot w
     request_table table = make_table();
     const queue_step_params params = make_table_padding_params();
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     REQUIRE((host_copy<std::int32_t>(table.block_counts) == std::vector<std::int32_t>(12, 0)));
 }
 
-TEST_CASE("the table after add_step_blocks equals the reference for mixed params of a step") {
+TEST_CASE("the table after add_blocks equals the reference for mixed params of a step") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -302,7 +302,7 @@ TEST_CASE("the table after add_step_blocks equals the reference for mixed params
     std::vector<std::int32_t> expected_counts = host_copy<std::int32_t>(table.block_counts);
     add_reference_blocks(expected_ptrs, expected_rope_positions, expected_counts, table, params);
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
 
     const std::vector<std::int64_t> ptrs = host_copy<std::int64_t>(table.block_ptrs);
     const std::vector<std::int32_t> rope_positions = host_copy<std::int32_t>(table.block_rope_positions);

@@ -40,7 +40,7 @@ constexpr double rms_norm_eps = 1e-6;
 
 // One of the two page sizes that the attention kernels support.
 constexpr std::int64_t page_size = 32;
-// A single step block, as without speculative decoding.
+// A single decode block, as without speculative decoding.
 constexpr std::int64_t max_decode_tokens = 1;
 // The positions before each decode token.
 constexpr std::int64_t decode_history = 4095;
@@ -300,7 +300,7 @@ void bench_routed_experts() {
     }
 }
 
-// The blocks of a recurrent layer. Each request has its step blocks and the block of its head page end, and one more
+// The blocks of a recurrent layer. Each request has its decode blocks and the block of its head page end, and one more
 // block when its input tokens cross a page end.
 struct recurrent_batch {
     at::Tensor memory;

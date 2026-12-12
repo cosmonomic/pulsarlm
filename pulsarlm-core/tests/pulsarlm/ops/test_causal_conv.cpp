@@ -161,7 +161,8 @@ void check_conv(const recurrent_case& c, at::ScalarType dtype, std::int64_t dila
 }  // namespace
 
 TEST_CASE(
-    "causal_conv continues each request from its last step block and writes the windows of its step blocks and page end"
+    "causal_conv continues each request from its last decode block and writes the windows of its decode blocks and "
+    "page end"
 ) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");

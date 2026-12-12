@@ -203,7 +203,7 @@ TEST_CASE("a sliding window layout has no more blocks than the context window ha
     );
 }
 
-TEST_CASE("a recurrent state layout has the step blocks and two page-end blocks") {
+TEST_CASE("a recurrent state layout has the decode blocks and two page-end blocks") {
     REQUIRE(layout_block_capacity(recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2}, make_shape()) == 5);
 }
 

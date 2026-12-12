@@ -120,7 +120,7 @@ std::int64_t random_token(std::mt19937_64& rng) {
 
 /*!
  * @brief The block memory of an ngram_ids batch filled with random bytes, the token history of each request with its
- * token window in the last step block of the request, and the bytes that the memory starts with.
+ * token window in the last decode block of the request, and the bytes that the memory starts with.
  *
  * Every odd request with history tokens has eos at a place of its token window that depends on the request.
  */
@@ -252,7 +252,8 @@ void check_ngram_ids(const recurrent_case& c, std::int64_t ngram_size) {
 }  // namespace
 
 TEST_CASE(
-    "ngram_ids continues each request from its last step block and writes the windows of its step blocks and page end"
+    "ngram_ids continues each request from its last decode block and writes the windows of its decode blocks and page "
+    "end"
 ) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");

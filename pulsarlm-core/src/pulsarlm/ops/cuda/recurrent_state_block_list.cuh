@@ -26,8 +26,8 @@ namespace pulsarlm::ops::cuda::kernel {
  *
  * The input tokens of request r are [request_offsets[r], request_offsets[r + 1]), and the first of them has the history
  * position history_positions[r]. The blocks of request r start at block_ptrs[sequence_offsets[r]]: the
- * max_decode_tokens step blocks, then the block of the head page end, and then the block of the page end that the input
- * tokens cross.
+ * max_decode_tokens decode blocks, then the block of the head page end, and then the block of the page end that the
+ * input tokens cross.
  */
 struct recurrent_state_block_list {
     const std::int32_t* request_offsets;  // [requests + 1]
@@ -62,32 +62,32 @@ struct recurrent_state_block_list {
     }
 
     /*!
-     * @return Whether request r starts from the zero state instead of the state in its last step block.
+     * @return Whether request r starts from the zero state instead of the state in its last decode block.
      */
     __device__ bool starts_from_zero(int r) const {
         return this->history_positions[r] == 0;
     }
 
     /*!
-     * @return The block at index among the blocks of request r, counted from the first step block.
+     * @return The block at index among the blocks of request r, counted from the first decode block.
      */
     __device__ std::int64_t block(int r, int index) const {
         return this->block_ptrs[this->sequence_offsets[r] + index];
     }
 
     /*!
-     * @return The last step block of request r, which contains the state before the input tokens and receives the state
-     * after the last input token.
+     * @return The last decode block of request r, which contains the state before the input tokens and receives the
+     * state after the last input token.
      */
-    __device__ std::int64_t last_step_block(int r) const {
+    __device__ std::int64_t last_decode_block(int r) const {
         return this->block(r, this->max_decode_tokens - 1);
     }
 
     /*!
-     * @return The step block that receives the state after input token t of request r with at most max_decode_tokens
+     * @return The decode block that receives the state after input token t of request r with at most max_decode_tokens
      * input tokens.
      */
-    __device__ std::int64_t token_step_block(int r, int t) const {
+    __device__ std::int64_t token_decode_block(int r, int t) const {
         return this->block(r, this->max_decode_tokens - this->token_count(r) + t);
     }
 

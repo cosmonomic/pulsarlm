@@ -424,7 +424,7 @@ TEST_CASE("a request at a page boundary has its first input token in the block t
     write_requests(params, {1, scratch_request_slot, scratch_request_slot}, {1, 0, 0});
     write_appended_blocks(params, {1, 1}, {0, 2}, {0, 0}, {202, 222});
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
     const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
 
     require_equal_batches(step_batch, make_reference_batch(table, params));
@@ -514,9 +514,9 @@ TEST_CASE("the batch lists the blocks of each layout and request in step order")
     std::vector<std::int32_t> expected_rope_positions;
     for (std::int64_t layout = 0; layout < 3; layout++) {
         for (const std::int64_t request_slot : {2, 0, 1}) {
-            for (std::int64_t j = 0; j < step_block_counts[request_slot][layout]; j++) {
-                expected_ptrs.push_back(step_block_ptr(request_slot, layout, j));
-                expected_rope_positions.push_back(step_block_rope_position(request_slot, layout, j));
+            for (std::int64_t j = 0; j < decode_block_counts[request_slot][layout]; j++) {
+                expected_ptrs.push_back(decode_block_ptr(request_slot, layout, j));
+                expected_rope_positions.push_back(decode_block_rope_position(request_slot, layout, j));
             }
         }
     }
@@ -544,7 +544,7 @@ TEST_CASE("a step with fewer requests than max_running_requests gives the missin
     require_equal_batches(step_batch, make_reference_batch(table, params));
 }
 
-TEST_CASE("the batch after add_step_blocks contains the appended blocks") {
+TEST_CASE("the batch after add_blocks contains the appended blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -553,7 +553,7 @@ TEST_CASE("the batch after add_step_blocks contains the appended blocks") {
     write_appended_blocks(params, {1}, {0}, {0}, {7777});
     write_requests(params, {1, scratch_request_slot, scratch_request_slot}, {1, 0, 0});
 
-    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    add_blocks(table, params, c10::cuda::getCurrentCUDAStream());
     const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
 
     const std::vector<std::int32_t> row = sequence_offsets_row(step_batch, 0);
@@ -561,7 +561,7 @@ TEST_CASE("the batch after add_step_blocks contains the appended blocks") {
     REQUIRE(row[1] == 3);
     REQUIRE(
         (first_entries<std::int64_t>(step_batch.sequence_block_ptrs, 3) ==
-         std::vector<std::int64_t>{step_block_ptr(1, 0, 0), step_block_ptr(1, 0, 1), 7777})
+         std::vector<std::int64_t>{decode_block_ptr(1, 0, 0), decode_block_ptr(1, 0, 1), 7777})
     );
     require_equal_batches(step_batch, make_reference_batch(table, params));
 }

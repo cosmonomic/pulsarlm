@@ -20,7 +20,7 @@
 
 namespace pulsarlm::core {
 
-void add_step_blocks(request_table& table, const queue_step_params& params, c10::cuda::CUDAStream stream) {
+void add_blocks(request_table& table, const queue_step_params& params, c10::cuda::CUDAStream stream) {
     c10::cuda::CUDAStreamGuard guard(stream);
     const std::int64_t scratch_request_slot = table.block_counts.size(0) - 1;
     const std::int64_t layouts = table.block_counts.size(1);
@@ -396,7 +396,7 @@ at::Tensor insert_draft_tokens(const batch& b, const at::Tensor& draft_tokens, c
     return at::where(at_draft, draft_tokens.reshape({-1}).index_select(0, draft_cells), b.request_token_ids);
 }
 
-void turn_step_blocks(
+void turn_decode_blocks(
     request_table& table,
     const at::Tensor& request_slots,
     const at::Tensor& input_token_counts,
@@ -476,7 +476,7 @@ queue_step_output queue_step(
     assert(num_drafts == 0 || drafter != nullptr);
 
     const step_request_params params = gather_request_params(table, request_slots, stream);
-    add_step_blocks(table, queue_params, stream);
+    add_blocks(table, queue_params, stream);
     const at::Tensor dropped_block_counts = remove_passed_sliding_window_blocks(table, queue_params, stream);
     batch b = make_batch(table, queue_params, stream);
 
@@ -535,7 +535,7 @@ queue_step_output queue_step(
     );
     generated_tokens.scatter_(1, accepted_counts.to(at::kLong).unsqueeze(1), verification.next_tokens.unsqueeze(1));
 
-    turn_step_blocks(table, request_slots, input_token_counts, kept_counts, max_decode_tokens);
+    turn_decode_blocks(table, request_slots, input_token_counts, kept_counts, max_decode_tokens);
 
     if (drafter != nullptr) {
         drafter->write_keys(b, output.draft_hidden, hidden_before, kept_counts, stream);

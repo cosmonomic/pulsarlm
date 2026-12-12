@@ -25,13 +25,13 @@ namespace pulsarlm::ops::cuda {
  *
  * The blocks of each request are those that blocks describes, with e = blocks.sequence_offsets[0, r]. Each block
  * contains one recurrent state, fp32 [value heads, key dim, value dim] at state_offset bytes. The op starts from the
- * state in the step block at index blocks.max_decode_tokens - 1, or from the zero state when
+ * state in the decode block at index blocks.max_decode_tokens - 1, or from the zero state when
  * blocks.request_history_positions[r] is 0.
  *
  * When the request has n_r input tokens and n_r is at most blocks.max_decode_tokens, the op writes the state after
- * input token t into the step block at index blocks.max_decode_tokens - n_r + t. When n_r is larger, the op writes only
- * the state after the last input token, into the step block at index blocks.max_decode_tokens - 1. When an input token
- * of the request ends a page, the op also writes the state after the last such input token into block e +
+ * input token t into the decode block at index blocks.max_decode_tokens - n_r + t. When n_r is larger, the op writes
+ * only the state after the last input token, into the decode block at index blocks.max_decode_tokens - 1. When an input
+ * token of the request ends a page, the op also writes the state after the last such input token into block e +
  * blocks.max_decode_tokens + 1. The op never writes block e + blocks.max_decode_tokens, and writes nothing for requests
  * without input tokens.
  *

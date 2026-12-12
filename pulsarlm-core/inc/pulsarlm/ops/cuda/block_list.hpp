@@ -54,7 +54,7 @@ struct written_block_list {
  * page_size.
  *
  * The blocks of request r are sequence_block_ptrs[e .. sequence_offsets[0, r + 1]) with e = sequence_offsets[0, r]. The
- * blocks start with the max_decode_tokens step blocks e .. e + max_decode_tokens - 1 of the request, followed by the
+ * blocks start with the max_decode_tokens decode blocks e .. e + max_decode_tokens - 1 of the request, followed by the
  * block of the head page end at e + max_decode_tokens. When the input tokens of the request cross the end of a page,
  * the block of that page end follows at e + max_decode_tokens + 1. The one row of sequence_offsets is the row of the
  * recurrent state layout of the layer.

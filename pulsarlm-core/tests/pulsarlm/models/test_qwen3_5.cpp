@@ -553,12 +553,12 @@ void check_blocks(
                     {2 * key_dim + rank * value_dim / size, 2 * key_dim + (rank + 1) * value_dim / size},
                 }
             );
-            // Step block max_decode_tokens - 1 holds the state after the last token, and the block after the head page
-            // end block holds the state after token 31, the last that ends a page.
-            for (const auto& [step_block, token] :
+            // Decode block max_decode_tokens - 1 holds the state after the last token, and the block after the head
+            // page end block holds the state after token 31, the last that ends a page.
+            for (const auto& [decode_block, token] :
                  {std::pair<std::size_t, std::int64_t>{max_decode_tokens - 1, history - 1},
                   {max_decode_tokens + 1, 31}}) {
-                const std::int64_t block_offset = blocks[step_block].first;
+                const std::int64_t block_offset = blocks[decode_block].first;
                 actual.push_back(stored(
                                      result,
                                      block_offset,

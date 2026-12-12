@@ -808,7 +808,7 @@ TEST_CASE("the draft model writes the keys of the kept tokens after the verifica
     REQUIRE((last_pass_tokens(*prefill_setup.draft_model) == std::vector<std::int64_t>{5, 6, 7}));
 }
 
-TEST_CASE("a rejected draft moves the state after the kept token to the last step block") {
+TEST_CASE("a rejected draft moves the state after the kept token to the last decode block") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -819,7 +819,7 @@ TEST_CASE("a rejected draft moves the state after the kept token to the last ste
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{701, 700, 702, 703}));
 }
 
-TEST_CASE("an accepted draft leaves the step blocks in place") {
+TEST_CASE("an accepted draft leaves the decode blocks in place") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -845,7 +845,7 @@ TEST_CASE("a prefill chunk leaves every block of a recurrent state layout in pla
     REQUIRE((setup.recurrent_blocks(0) == std::vector<std::int64_t>{700, 701, 702, 703}));
 }
 
-TEST_CASE("a rejected draft turns the step blocks and leaves the other blocks of the layout") {
+TEST_CASE("a rejected draft turns the decode blocks and leaves the other blocks of the layout") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -867,7 +867,7 @@ TEST_CASE("an accepted draft at the end of a page leaves every block of a recurr
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{700, 701, 702, 703}));
 }
 
-TEST_CASE("the step blocks of a request outside the step stay in place") {
+TEST_CASE("the decode blocks of a request outside the step stay in place") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }

@@ -209,8 +209,8 @@ struct model_schedule {
 };
 
 /*!
- * @brief The number of blocks that a request holds in a recurrent state layout: its max_decode_tokens step blocks, the
- * block of the head page end and the block of a page end that a step crosses.
+ * @brief The number of blocks that a request holds in a recurrent state layout: its max_decode_tokens decode blocks,
+ * the block of the head page end and the block of a page end that a step crosses.
  */
 inline std::int64_t recurrent_blocks(const model_schedule& schedule) {
     return schedule.max_decode_tokens + 2;
@@ -336,7 +336,7 @@ struct model_batch {
 
 /*!
  * @brief batch::request_block_offsets of a step: for each page layout the block of the first input token of each
- * request, and 0 for a recurrent state layout, whose blocks the step finds by the step blocks.
+ * request, and 0 for a recurrent state layout, whose blocks the step finds by the decode blocks.
  */
 inline at::Tensor make_request_block_offsets(
     std::span<const block_descriptor> descriptors,

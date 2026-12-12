@@ -76,7 +76,7 @@ struct queue_step_params {
  * @pre Every entry of params names a request slot of table, and every appended block fits in the capacity of its
  * layout.
  */
-void add_step_blocks(request_table& table, const queue_step_params& params, c10::cuda::CUDAStream stream);
+void add_blocks(request_table& table, const queue_step_params& params, c10::cuda::CUDAStream stream);
 
 /*!
  * @brief Queues the batch of a step from the request table and the params of the step.
@@ -97,7 +97,7 @@ void add_step_blocks(request_table& table, const queue_step_params& params, c10:
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
- * @pre add_step_blocks has queued params on stream.
+ * @pre add_blocks has queued params on stream.
  * @pre Every list of a layout with one block per page and of a sliding window layout of each request of the step
  * has the block of every page that an input token of the request is in.
  */
@@ -147,8 +147,8 @@ struct queue_step_output {
  * layout of each request of the step the blocks whose pages end at or before h minus the window of the layout, and
  * writes their number to the output.
  *
- * For every recurrent state layout, the call also turns the step blocks of each request of the step, so that the
- * block of the state after the last kept input token is the last step block. The call changes no other block of a
+ * For every recurrent state layout, the call also turns the decode blocks of each request of the step, so that the
+ * block of the state after the last kept input token is the last decode block. The call changes no other block of a
  * recurrent state layout.
  *
  * @param drafter The draft sampler, or null when the engine has no draft model.
@@ -164,7 +164,7 @@ struct queue_step_output {
  * @pre No request of the step has an input token after its next cycle end.
  * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one
  * input token.
- * @pre The preconditions of add_step_blocks and make_batch.
+ * @pre The preconditions of add_blocks and make_batch.
  */
 queue_step_output queue_step(
     request_table& table,

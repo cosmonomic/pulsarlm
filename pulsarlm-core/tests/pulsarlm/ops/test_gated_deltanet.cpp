@@ -249,7 +249,8 @@ void check_delta_rule(const recurrent_case& c, at::ScalarType dtype, std::int64_
 }  // namespace
 
 TEST_CASE(
-    "gated_delta_rule continues each request from its last step block, writes the states of its step blocks and page "
+    "gated_delta_rule continues each request from its last decode block, writes the states of its decode blocks and "
+    "page "
     "end, "
     "and gates the outputs"
 ) {

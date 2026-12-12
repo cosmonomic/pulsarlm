@@ -74,11 +74,11 @@ struct token_history {
 };
 
 /*!
- * @return The token history of request r, which starts with the token window in the last step block of the request.
+ * @return The token history of request r, which starts with the token window in the last decode block of the request.
  */
 __device__ __forceinline__ token_history request_history(const ngram_params& p, int r) {
     return token_history{
-        .old = window_entries(p, p.blocks.last_step_block(r)),
+        .old = window_entries(p, p.blocks.last_decode_block(r)),
         .eos_window = p.blocks.starts_from_zero(r),
         .eos = p.eos_token_id,
         .tokens = p.tokens,
@@ -142,13 +142,13 @@ __global__ void __launch_bounds__(ngram_threads) ngram_token_ids(const ngram_par
 }
 
 /*!
- * @brief One thread per request: the token windows of the request in its step blocks and at the page end that the input
- * tokens cross.
+ * @brief One thread per request: the token windows of the request in its decode blocks and at the page end that the
+ * input tokens cross.
  *
- * The last step block contains the token window before the input tokens and receives the last token window of the
+ * The last decode block contains the token window before the input tokens and receives the last token window of the
  * thread. Entry j of a token window after count input tokens reads entry count + j of the token window before the input
  * tokens, with count at least 1, and store_window writes the entries in increasing order. So the thread reads every
- * entry of the last step block before the thread overwrites the entry.
+ * entry of the last decode block before the thread overwrites the entry.
  */
 __global__ void __launch_bounds__(ngram_threads) ngram_windows(const ngram_params p) {
     wait_for_prior_kernels();
@@ -169,10 +169,10 @@ __global__ void __launch_bounds__(ngram_threads) ngram_windows(const ngram_param
     }
     if (p.blocks.stepped(r)) {
         for (int t = 0; t < n; ++t) {
-            store_window(p, history, t + 1, p.blocks.token_step_block(r, t));
+            store_window(p, history, t + 1, p.blocks.token_decode_block(r, t));
         }
     } else {
-        store_window(p, history, n, p.blocks.last_step_block(r));
+        store_window(p, history, n, p.blocks.last_decode_block(r));
     }
 }
 
