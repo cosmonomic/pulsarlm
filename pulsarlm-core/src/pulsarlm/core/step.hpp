@@ -127,8 +127,7 @@ struct queue_step_output {
  * @brief Queues one step on stream: the new blocks of the step on the table, the removal of the sliding window
  * blocks that the requests have passed, the draft passes, the batch, the model, the head, the verification of the
  * draft tokens, the mass of the kept tokens in the accumulated mass, the keys and values of the draft model for the
- * kept tokens, the new state of the requests of the step in the table, and the eviction of the requests whose cycle
- * ends with the step.
+ * kept tokens, and the new state of the requests of the step in the table.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
@@ -136,8 +135,7 @@ struct queue_step_output {
  * step, with h the history position of the request and n its input token count. A request with h below its prefill
  * end position takes a prefill chunk, whose input tokens are in params.prefill_tokens. Every other request reads its
  * token of the table as its first input token, and drafts when n is above 1. The step draws the next token of a
- * request when h plus n is at least its prefill end position. The cycle of a request ends with the step when the
- * request evicts and h plus n is a multiple of its cycle_tokens.
+ * request when h plus n is at least its prefill end position.
  *
  * A request that drafts has the draft tokens of the step after its token of the table. The step keeps the first
  * input token and the accepted draft tokens of such a request, and its next token is the token that the verification
@@ -154,12 +152,9 @@ struct queue_step_output {
  * recurrent state layout.
  *
  * @param drafter The draft sampler, or null when the engine has no draft model.
- * @param comm The communicator of this GPU, for evict_pages.
  * @param stop_tokens int64 [stop tokens] on the GPU of table, the tokens after which a request accepts no more
  * tokens.
  * @param num_drafts The number of draft tokens that the step samples for each request that drafts.
- * @param max_evicting_requests The largest number of requests whose cycle ends with the step, which is
- * shape.max_evicting_requests.
  * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
  * @pre The step has at least one request, and every request of the step has at least one input token and has
  * generated fewer tokens than its max_generated_tokens.
@@ -168,8 +163,8 @@ struct queue_step_output {
  * @pre A prefill chunk has no input token at or after the prefill end position of its request.
  * @pre No request of the step has an input token after its next cycle end.
  * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one
- * input token. At most max_evicting_requests requests of the step have such a last input token.
- * @pre The preconditions of add_step_blocks, make_batch and evict_pages.
+ * input token.
+ * @pre The preconditions of add_step_blocks and make_batch.
  */
 queue_step_output queue_step(
     request_table& table,
@@ -178,10 +173,8 @@ queue_step_output queue_step(
     pulsarlm::lm_head& head,
     rejection_sampler& verifier,
     draft_sampler* drafter,
-    const communicator& comm,
     const at::Tensor& stop_tokens,
     std::int64_t num_drafts,
-    std::size_t max_evicting_requests,
     bool filters,
     c10::cuda::CUDAStream stream
 );

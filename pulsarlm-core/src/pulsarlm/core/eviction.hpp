@@ -58,7 +58,7 @@ double normal_quantile(double probability) noexcept;
  * does not name, and queues nothing when evicting_request_slots has no entry. The call reads nothing on the host,
  * so a CUDA graph can capture it.
  *
- * @param evicting_request_slots int32 [shape.max_evicting_requests] on the GPU of table, the request slots of the
+ * @param evicting_request_slots int32 on the GPU of table, the request slots of the
  * requests whose eviction cycle ends. The entries after the last such request name the scratch request slot.
  * @param comm The communicator of this GPU. Every GPU of the communicator queues the call for the same requests in
  * the same order.
@@ -71,7 +71,7 @@ double normal_quantile(double probability) noexcept;
  * @pre When table.has_replica_layouts is true, comm.captures_all_gather accepts the size of two fp64 tensors with
  * one entry for each entry of evicting_request_slots and each of table.context_pages pages.
  */
-void evict_pages(
+void queue_eviction(
     request_table& table,
     const at::Tensor& evicting_request_slots,
     const communicator& comm,

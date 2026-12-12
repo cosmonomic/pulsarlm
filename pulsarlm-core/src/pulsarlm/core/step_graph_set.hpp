@@ -17,23 +17,26 @@
 namespace pulsarlm::core {
 
 /*!
- * @brief The CUDA graphs of queue_step for one GPU: one graph for every size bucket of a shape, for a step with
- * shape.max_decode_tokens - 1 drafts and for a step without drafts, and for both values of the filter flag.
+ * @brief The CUDA graphs of one GPU: one graph of queue_step for every size bucket of a shape, for a step with
+ * shape.max_decode_tokens - 1 drafts and for a step without drafts, and for both values of the filter flag, and one
+ * graph of queue_eviction for one request.
  *
- * The set has no lock and crosses no thread boundary. The order of the calls of queue is the order of the steps on
- * the stream of the set.
+ * The set has no lock and crosses no thread boundary. The order of the calls of queue_step_graph and
+ * queue_eviction_graph is the order of their work on the stream of the set.
  *
- * @pre The constructor and every call of queue run on one thread, which is the thread of the shard that owns the set.
+ * @pre The constructor and every call of queue_step_graph and queue_eviction_graph run on one thread, which is the
+ * thread of the shard that owns the set.
  */
 class step_graph_set {
   public:
     /*!
-     * @brief Captures every graph on stream, the graph of the largest size bucket first.
+     * @brief Captures every graph on stream: the graphs of queue_step, the graph of the largest size bucket first,
+     * and then the graph of queue_eviction.
      *
      * @param table The table of this GPU. Every graph reads and writes the tensors of table.
      * @param drafter The draft sampler, or null when the engine has no draft model. Without a draft sampler the set
      * contains no graph of a step with drafts.
-     * @param comm The communicator of this GPU.
+     * @param comm The communicator of this GPU, for queue_eviction.
      * @param stop_tokens int64 [stop tokens] on the GPU of table.
      * @param descriptors The descriptors of the block layouts of this GPU.
      * @param stream The compute stream of the shard.
@@ -43,7 +46,7 @@ class step_graph_set {
      * @pre shape and descriptors are those that made table.
      * @pre stream is not the default stream of the GPU.
      * @throws std::runtime_error When the capture of a graph fails, or when a CUDA graph cannot capture the
-     * collectives of evict_pages on comm for shape.
+     * collectives of queue_eviction of one request on comm for shape.
      */
     step_graph_set(
         request_table& table,
@@ -62,9 +65,9 @@ class step_graph_set {
     ~step_graph_set();
 
     /*!
-     * @brief The host data of one step. The set copies the data before queue returns.
+     * @brief The host data of one step. The set copies the data before queue_step_graph returns.
      */
-    struct queue_params {
+    struct queue_step_graph_params {
         /*!
          * @brief The request slot of each request of the step, in the order of the requests.
          */
@@ -109,7 +112,16 @@ class step_graph_set {
      * @return The output of the step in pinned host memory. The tensors have their contents once the stream has run
      * the work that the call queued.
      */
-    queue_step_output queue(const queue_params& params);
+    queue_step_output queue_step_graph(const queue_step_graph_params& params);
+
+    /*!
+     * @brief Queues the eviction at the cycle end of one request on the stream of the set. The call returns before
+     * the work runs.
+     *
+     * @pre The preconditions of queue_eviction for the request in request_slot.
+     * @pre Every GPU of the communicator queues the call for the same requests in the same order.
+     */
+    void queue_eviction_graph(std::uint32_t request_slot);
 
   private:
     struct implementation_type;
