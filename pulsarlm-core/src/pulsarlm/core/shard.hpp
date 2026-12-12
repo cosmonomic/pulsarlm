@@ -172,7 +172,8 @@ class shard {
      * request is its number of computed tokens when each of its steps that have not completed keeps all of its
      * input tokens. A request whose largest number of computed tokens plus shape.max_decode_tokens is at or after
      * its next cycle end is in no other step that has not completed, and no task of store_blocks is in progress for
-     * the request.
+     * the request. The input tokens of a request in its steps that have not completed, with this step, are at most
+     * the larger of shape.max_decode_tokens and shape.max_prefill_tokens.
      * @pre No request of the step has an input token after the next cycle end of the request. A decoding request
      * has 1 input token when its number of computed tokens plus shape.max_decode_tokens is at or after its next cycle
      * end. At most shape.max_evicting_requests requests of the step have their last input token directly before
