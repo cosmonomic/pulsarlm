@@ -1,5 +1,7 @@
 #include "pulsarlm/core/step_graph_set.hpp"
 
+#include "pulsarlm/core/eviction.hpp"
+
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -43,6 +45,8 @@ struct step_graph_set::implementation_type {
      */
     std::map<std::size_t, params_buffer> device_params;
     std::map<graph_key, captured_step> graphs;
+    at::Tensor eviction_request_slot;
+    at::cuda::CUDAGraph eviction_graph;
 
     params_buffer make_params_buffer(std::size_t size_bucket, at::TensorOptions options) const;
 };
@@ -152,29 +156,27 @@ step_graph_set::step_graph_set(
           descriptors.size() - count_recurrent_state_layouts(descriptors),
           count_recurrent_state_layouts(descriptors),
           std::map<std::size_t, implementation_type::params_buffer>(),
-          std::map<implementation_type::graph_key, implementation_type::captured_step>()
+          std::map<implementation_type::graph_key, implementation_type::captured_step>(),
+          at::empty({1}, at::device(table.tokens.device()).dtype(at::kInt))
       )
   ) {
     assert(shape.page_size >= 1);
     assert(shape.max_running_requests >= 1);
-    if (shape.max_evicting_requests > 0 && comm.size() > 1) {
-        const std::size_t page_entries = shape.max_evicting_requests * table.context_pages;
-        const std::size_t padded_page_entries = shape.max_evicting_requests * ((table.context_pages + 3) / 4 * 4);
-        if (!comm.captures_all_reduce(padded_page_entries * sizeof(float))) {
+    if (comm.size() > 1) {
+        const std::size_t padded_context_pages = (table.context_pages + 3) / 4 * 4;
+        if (!comm.captures_all_reduce(padded_context_pages * sizeof(float))) {
             throw std::runtime_error(
                 std::format(
-                    "a CUDA graph cannot capture the all-reduce of the pages of {} evicting requests and {} pages",
-                    shape.max_evicting_requests,
+                    "a CUDA graph cannot capture the all-reduce of the pages of one evicting request and {} pages",
                     table.context_pages
                 )
             );
         }
-        if (table.has_replica_layouts && !comm.captures_all_gather(2 * page_entries * sizeof(double))) {
+        if (table.has_replica_layouts && !comm.captures_all_gather(2 * table.context_pages * sizeof(double))) {
             throw std::runtime_error(
                 std::format(
-                    "a CUDA graph cannot capture the all-gather of the scores of one kv layout of {} evicting "
-                    "requests and {} pages",
-                    shape.max_evicting_requests,
+                    "a CUDA graph cannot capture the all-gather of the scores of one kv layout of one evicting "
+                    "request and {} pages",
                     table.context_pages
                 )
             );
@@ -212,10 +214,8 @@ step_graph_set::step_graph_set(
                         head,
                         verifier,
                         drafter,
-                        comm,
                         this->implementation->stop_tokens,
                         num_drafts,
-                        shape.max_evicting_requests,
                         filters,
                         stream
                     );
@@ -235,6 +235,14 @@ step_graph_set::step_graph_set(
             }
         }
     }
+    try {
+        this->implementation->eviction_graph.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
+        queue_eviction(table, this->implementation->eviction_request_slot, comm, stream);
+        this->implementation->eviction_graph.capture_end();
+    } catch (const std::exception& error) {
+        end_abandoned_capture(stream);
+        throw std::runtime_error(std::format("the capture of the eviction graph failed: {}", error.what()));
+    }
 }
 
 step_graph_set::~step_graph_set() = default;
@@ -253,7 +261,16 @@ step_graph_set::implementation_type::make_params_buffer(std::size_t size_bucket,
     return params_buffer(std::move(buffer), std::move(params));
 }
 
-queue_step_output step_graph_set::queue(const queue_params& params) {
+void step_graph_set::queue_eviction_graph(std::uint32_t request_slot) {
+    implementation_type& implementation = *this->implementation;
+    c10::cuda::CUDAStreamGuard guard(implementation.stream);
+    at::Tensor host_request_slot = at::empty({1}, at::TensorOptions().dtype(at::kInt).pinned_memory(true));
+    host_request_slot.data_ptr<std::int32_t>()[0] = static_cast<std::int32_t>(request_slot);
+    implementation.eviction_request_slot.copy_(host_request_slot, /*non_blocking=*/true);
+    implementation.eviction_graph.replay();
+}
+
+queue_step_output step_graph_set::queue_step_graph(const queue_step_graph_params& params) {
     implementation_type& implementation = *this->implementation;
     c10::cuda::CUDAStreamGuard guard(implementation.stream);
     std::size_t input_tokens = 0;

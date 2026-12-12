@@ -573,7 +573,7 @@ at::Tensor gather_scores(const at::Tensor& scores, std::int64_t group_layouts, c
 
 }  // namespace
 
-void evict_pages(
+void queue_eviction(
     request_table& table,
     const at::Tensor& evicting_request_slots,
     const communicator& comm,

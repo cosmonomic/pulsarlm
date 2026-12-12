@@ -1,6 +1,5 @@
 #include "pulsarlm/core/step.hpp"
 
-#include "pulsarlm/core/eviction.hpp"
 #include "pulsarlm/core/mass.hpp"
 
 #include "pulsarlm/ops/cuda/device.hpp"
@@ -370,39 +369,6 @@ make_step_sampling_inputs(const step_request_params& params, const at::Tensor& d
 }
 
 /*!
- * @brief The request slots of the requests of a step whose cycle ends with the step, in the order of the requests,
- * followed by the scratch request slot, as queue_step describes it.
- *
- * @param history_positions int64 [max_running_requests], the history position of each request before the step.
- * @param evicting_requests The number of request slots of the result.
- */
-at::Tensor find_evicting_request_slots(
-    const queue_step_params& queue_params,
-    const step_request_params& params,
-    const at::Tensor& history_positions,
-    std::int64_t evicting_requests,
-    std::int32_t scratch_request_slot
-) {
-    const at::Tensor end_positions = history_positions + queue_params.input_token_counts.to(at::kLong);
-    const at::Tensor evicts = params.threshold_quantiles.gt(-std::numeric_limits<double>::infinity()) |
-        params.capacity_pages.gt(0);
-    const at::Tensor evicting = queue_params.input_token_counts.gt(0) & evicts &
-        at::remainder(end_positions, params.cycle_tokens).eq(0);
-    const at::Tensor destinations = at::where(
-        evicting,
-        (at::cumsum(evicting, 0, at::kLong) - 1).clamp_max(evicting_requests),
-        evicting_requests
-    );
-    at::Tensor request_slots = at::full(
-        {evicting_requests + 1},
-        scratch_request_slot,
-        queue_params.request_slots.options()
-    );
-    request_slots.scatter_(0, destinations, queue_params.request_slots);
-    return request_slots.narrow(0, 0, evicting_requests);
-}
-
-/*!
  * @brief The draft tokens and draft logits of a step without drafts, which have no columns.
  */
 draft_output make_empty_drafts(std::int64_t requests, const pulsarlm::lm_head& head, at::Device device) {
@@ -495,10 +461,8 @@ queue_step_output queue_step(
     pulsarlm::lm_head& head,
     rejection_sampler& verifier,
     draft_sampler* drafter,
-    const communicator& comm,
     const at::Tensor& stop_tokens,
     std::int64_t num_drafts,
-    std::size_t max_evicting_requests,
     bool filters,
     c10::cuda::CUDAStream stream
 ) {
@@ -523,13 +487,6 @@ queue_step_output queue_step(
     const at::Tensor draws = inside_requests &
         (history_positions + input_token_counts.to(at::kLong)).ge(params.prefill_end_positions);
     const at::Tensor draw_counts = (history_positions - params.prefill_end_positions + 1).clamp_min(0);
-    const at::Tensor evicting_request_slots = find_evicting_request_slots(
-        queue_params,
-        params,
-        history_positions,
-        static_cast<std::int64_t>(max_evicting_requests),
-        static_cast<std::int32_t>(table.block_counts.size(0) - 1)
-    );
 
     const sampling_inputs sampling = make_step_sampling_inputs(params, draw_counts, filters);
     const at::Tensor first_tokens = table.tokens.index_select(0, request_slots);
@@ -593,7 +550,6 @@ queue_step_output queue_step(
         at::where(draws, verification.next_tokens, first_tokens),
         kept_counts
     );
-    evict_pages(table, evicting_request_slots, comm, stream);
 
     return queue_step_output{
         .generated_tokens = std::move(generated_tokens),

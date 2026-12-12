@@ -232,7 +232,7 @@ class shard_state {
         /*!
          * @brief The number of input tokens of the request in its steps that have not completed.
          */
-        std::uint64_t unfinished_input_tokens;
+        std::uint64_t unfinished_input_token_count;
         digest last_page_digest;
         /*!
          * @brief The kept tokens of the page after the last complete page.
@@ -534,7 +534,6 @@ task<shard_state::add_result_type> shard_state::add_request(
         static_cast<std::uint64_t>(policy.max_context_capacity) >=
             policy.n_sink + policy.n_working + policy.cycle_tokens
     );
-    assert(!evicts(policy) || this->shape.max_evicting_requests > 0);
     assert(!evicts(policy) || params.state.token_count % policy.cycle_tokens == 0);
     assert(params.state.layout_states.size() == this->descriptors.size());
 
@@ -564,7 +563,7 @@ task<shard_state::add_result_type> shard_state::add_request(
     this->records[request_slot] = request_record{
         .prefill_tokens = std::move(params.tokens),
         .history_position = start_token_count,
-        .unfinished_input_tokens = 0,
+        .unfinished_input_token_count = 0,
         .last_page_digest = params.last_page_digest,
         .page_tokens = {},
         .next_token = 0,
@@ -678,9 +677,11 @@ task<std::expected<step_output, shard_state::allocation_error>> shard_state::ste
         const request_record& request = this->record(params.request_slots[i]);
         const request_params& table_params = this->pinned_params(params.request_slots[i]);
         const std::uint32_t count = params.input_token_counts[i];
-        const std::uint64_t bound = request.history_position + request.unfinished_input_tokens;
+        const std::uint64_t bound = request.history_position + request.unfinished_input_token_count;
         assert(count >= 1);
-        assert(request.unfinished_input_tokens + count <= std::max(max_decode_tokens, this->shape.max_prefill_tokens));
+        assert(
+            request.unfinished_input_token_count + count <= std::max(max_decode_tokens, this->shape.max_prefill_tokens)
+        );
         if (request.prefill_tokens.empty()) {
             assert(count == 1 || count == max_decode_tokens);
             assert(generated_token_count(table_params, bound) < table_params.max_generated_tokens);
@@ -691,8 +692,8 @@ task<std::expected<step_output, shard_state::allocation_error>> shard_state::ste
         if (evicts(table_params)) {
             const std::uint64_t cycle_tokens = table_params.cycle_tokens;
             const std::uint64_t next_cycle_end = (bound / cycle_tokens + 1) * cycle_tokens;
-            assert(request.unfinished_input_tokens == 0 || bound % cycle_tokens != 0);
-            assert(request.unfinished_input_tokens == 0 || bound + max_decode_tokens < next_cycle_end);
+            assert(request.unfinished_input_token_count == 0 || bound % cycle_tokens != 0);
+            assert(request.unfinished_input_token_count == 0 || bound + max_decode_tokens < next_cycle_end);
             assert(bound + count <= next_cycle_end);
             assert(!request.prefill_tokens.empty() || count == 1 || bound + count < next_cycle_end);
             if (bound + count == next_cycle_end) {
@@ -704,7 +705,6 @@ task<std::expected<step_output, shard_state::allocation_error>> shard_state::ste
         history_position_bounds.push_back(bound);
         input_token_counts.push_back(count);
     }
-    assert(evicting_request_slots.size() <= this->shape.max_evicting_requests);
     assert(!drafts || this->drafter.has_value());
 
     std::expected<block_manager::new_block_list, allocation_error> allocated = this->manager.allocate_step_blocks(
@@ -734,7 +734,7 @@ task<std::expected<step_output, shard_state::allocation_error>> shard_state::ste
             request.prefill_tokens.erase(request.prefill_tokens.begin(), chunk_end);
             prefill_tokens.insert(prefill_tokens.end(), chunk_tokens[i].begin(), chunk_tokens[i].end());
         }
-        request.unfinished_input_tokens += count;
+        request.unfinished_input_token_count += count;
     }
 
     std::vector<std::int32_t> appended_block_request_slots;
@@ -762,8 +762,8 @@ task<std::expected<step_output, shard_state::allocation_error>> shard_state::ste
         );
     }
 
-    const queue_step_output output = this->graphs.queue(
-        step_graph_set::queue_params{
+    const queue_step_output output = this->graphs.queue_step_graph(
+        step_graph_set::queue_step_graph_params{
             .request_slots = request_slots,
             .input_token_counts = request_input_token_counts,
             .prefill_tokens = prefill_tokens,
@@ -778,6 +778,9 @@ task<std::expected<step_output, shard_state::allocation_error>> shard_state::ste
             .filters = filters,
         }
     );
+    for (const std::int64_t evicting_request_slot : evicting_request_slots) {
+        this->graphs.queue_eviction_graph(static_cast<std::uint32_t>(evicting_request_slot));
+    }
     const std::optional<request_slot_download_type> download = evicting_request_slots.empty()
         ? std::nullopt
         : std::optional<request_slot_download_type>(this->queue_request_slot_download(evicting_request_slots));
@@ -830,8 +833,8 @@ task<std::expected<step_output, shard_state::allocation_error>> shard_state::ste
             generated_token_count(table_params, request.history_position) + generated_count <=
             table_params.max_generated_tokens
         );
-        assert(request.unfinished_input_tokens >= count);
-        request.unfinished_input_tokens -= count;
+        assert(request.unfinished_input_token_count >= count);
+        request.unfinished_input_token_count -= count;
         request.history_position += kept_tokens.size();
         if (generated_count > 0) {
             request.next_token = generated[generated_count - 1];
