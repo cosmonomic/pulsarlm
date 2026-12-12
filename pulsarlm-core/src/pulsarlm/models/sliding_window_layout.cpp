@@ -30,7 +30,7 @@ sliding_window_layout::sliding_window_layout(
         sliding_window_block_descriptor{
             .bytes = offsets[2],
             .layout_id = layout_id,
-            .window = static_cast<std::size_t>(window),
+            .window_size = static_cast<std::size_t>(window),
         }
     );
 }

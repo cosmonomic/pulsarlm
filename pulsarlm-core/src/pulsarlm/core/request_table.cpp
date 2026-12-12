@@ -23,7 +23,8 @@ std::size_t layout_block_capacity(const block_descriptor& descriptor, const engi
             using kind_type = std::decay_t<decltype(kind)>;
             if constexpr (std::is_same_v<kind_type, sliding_window_block_descriptor>) {
                 const std::size_t step_tokens = std::max(shape.max_decode_tokens, shape.max_prefill_tokens);
-                const std::size_t window_pages = (kind.window + step_tokens + shape.page_size - 1) / shape.page_size;
+                const std::size_t window_pages = (kind.window_size + step_tokens + shape.page_size - 1) /
+                    shape.page_size;
                 return std::min(context_pages, window_pages + 1);
             } else if constexpr (std::is_same_v<kind_type, recurrent_state_block_descriptor>) {
                 return shape.max_decode_tokens + 2;
@@ -200,6 +201,7 @@ request_table make_request_table(
     std::vector<std::int64_t> layout_mass_widths;
     std::vector<std::int64_t> recurrent_layout_offsets;
     std::vector<std::int64_t> sliding_window_layouts;
+    std::vector<std::int64_t> sliding_window_sizes;
     std::vector<std::int64_t> layout_mass_offsets{0, 0};
     std::vector<std::int64_t> layout_head_offsets{0};
     std::int64_t mass_columns = 0;
@@ -211,8 +213,9 @@ request_table make_request_table(
         if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor)) {
             recurrent_layout_offsets.push_back(layout_offsets.back());
         }
-        if (std::holds_alternative<sliding_window_block_descriptor>(descriptor)) {
+        if (const auto* sliding_window = std::get_if<sliding_window_block_descriptor>(&descriptor)) {
             sliding_window_layouts.push_back(static_cast<std::int64_t>(layout_offsets.size() - 1));
+            sliding_window_sizes.push_back(static_cast<std::int64_t>(sliding_window->window_size));
         }
         layout_offsets.push_back(layout_offsets.back() + static_cast<std::int32_t>(capacity));
         if (const auto* kv = std::get_if<kv_block_descriptor>(&descriptor)) {
@@ -262,6 +265,7 @@ request_table make_request_table(
         .layout_head_offsets = at::tensor(layout_head_offsets, at::dtype(at::kLong)).to(device),
         .recurrent_layout_offsets = at::tensor(recurrent_layout_offsets, at::dtype(at::kLong)).to(device),
         .sliding_window_layouts = at::tensor(sliding_window_layouts, at::dtype(at::kLong)).to(device),
+        .sliding_window_sizes = at::tensor(sliding_window_sizes, at::dtype(at::kLong)).to(device),
         .layout_kinds = make_layout_kinds(descriptors, device),
         .followed_layouts = make_followed_layouts(descriptors, device),
         .replica_layout_indices = make_replica_layout_indices(gathered_ids, kv_layouts, comm, device),

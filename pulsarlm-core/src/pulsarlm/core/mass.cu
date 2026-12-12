@@ -104,18 +104,18 @@ __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const acc
 
 void accumulate_mass(
     request_table& table,
-    const step_change& change,
+    const queue_step_params& params,
     const batch& b,
     const model_output& output,
     const at::Tensor& kept_counts,
     c10::cuda::CUDAStream stream
 ) {
     assert(kept_counts.scalar_type() == at::kInt && kept_counts.is_contiguous());
-    assert(kept_counts.size(0) == change.request_slots.size(0));
+    assert(kept_counts.size(0) == params.request_slots.size(0));
     c10::cuda::CUDAStreamGuard guard(stream);
     const std::int64_t mass_columns = table.mass_sums.size(1);
     const std::int64_t kv_blocks = table.mass_norms.size(1);
-    const std::int64_t requests = change.request_slots.size(0);
+    const std::int64_t requests = params.request_slots.size(0);
     const std::int64_t layouts = table.block_counts.size(1);
     if (mass_columns + kv_blocks == 0) {
         return;
@@ -132,8 +132,8 @@ void accumulate_mass(
             .layout_mass_widths = table.layout_mass_widths.const_data_ptr<std::int64_t>(),
             .history_positions = table.history_positions.const_data_ptr<std::int64_t>(),
             .params = table.params.data(),
-            .request_slots = change.request_slots.const_data_ptr<std::int32_t>(),
-            .input_token_counts = change.input_token_counts.const_data_ptr<std::int32_t>(),
+            .request_slots = params.request_slots.const_data_ptr<std::int32_t>(),
+            .input_token_counts = params.input_token_counts.const_data_ptr<std::int32_t>(),
             .kept_counts = kept_counts.const_data_ptr<std::int32_t>(),
             .sequence_offsets = b.sequence_offsets.const_data_ptr<std::int32_t>(),
             .sequence_mass_offsets = b.sequence_mass_offsets.const_data_ptr<std::int64_t>(),

@@ -63,13 +63,12 @@ struct block_manager::implementation_type {
         std::uint64_t token_count,
         std::stop_token cancellation
     );
-    task<std::expected<void, allocation_error>> grow_requests(
+    std::expected<new_block_list, allocation_error> allocate_step_blocks(
         std::span<const request_id_type> request_ids,
-        std::span<const std::reference_wrapper<const block_store::lease>> leases,
-        std::span<const std::uint64_t> history_positions,
-        std::span<const std::uint64_t> input_token_counts,
-        work_type work
+        std::span<const std::uint64_t> history_position_bounds,
+        std::span<const std::uint64_t> input_token_counts
     );
+    void complete_step(const complete_step_params& params);
     task<std::expected<void, block_store::block_store_io_error>>
     store_blocks(request_id_type request_id, const block_store::lease& lease, std::stop_token cancellation);
     void remove_request(request_id_type request_id);
@@ -79,12 +78,6 @@ struct block_manager::implementation_type {
 
   private:
     using ptr_type = block_cache::ptr_type;
-    using growth_id_type = std::uint64_t;
-    /*!
-     * @brief The id of an open growth, and the pending page-end blocks of the growth for one request, one for each
-     * recurrent state layout in the order of the descriptors, or none.
-     */
-    using growth_type = std::pair<growth_id_type, std::vector<ptr_type>>;
     /*!
      * @brief The position of a layout in the descriptors, and the index of an entry in the list of that layout.
      */
@@ -107,18 +100,15 @@ struct block_manager::implementation_type {
         std::vector<block_list_type> lists;  // [layouts]
         std::uint64_t complete_pages;
         /*!
-         * @brief The page of the next block that a growth appends to the list of a page layout.
+         * @brief The page of the next block that allocate_step_blocks appends to the list of a page layout.
          */
         std::uint64_t next_page;
         /*!
-         * @brief The open growths of the request, in the order in which they started.
+         * @brief The pending page-end blocks of each call of allocate_step_blocks with the request that has no call
+         * of complete_step yet, in the order of the calls, one block for each recurrent state layout in the order of
+         * the descriptors, or none for a call whose step cannot end a page.
          */
-        std::deque<growth_type> open_growths;
-        /*!
-         * @brief The number of blocks that the manager removed from the front of the list of each sliding window
-         * layout and that no call of work has received in new_block_list::dropped_block_counts yet.
-         */
-        std::vector<std::uint32_t> undelivered_dropped_block_counts;  // [sliding window layouts]
+        std::deque<std::vector<ptr_type>> open_steps;
     };
 
     std::vector<std::uint32_t> layout_ids;  // [layouts]
@@ -134,7 +124,6 @@ struct block_manager::implementation_type {
     c10::cuda::CUDAStream copy_stream;
     retry_policy store_retry_policy;
     std::unordered_map<request_id_type, request_type> requests;
-    growth_id_type next_growth_id;
 
     std::size_t layout_position(std::uint32_t layout_id) const;
     request_type& find_request(request_id_type request_id);
@@ -162,12 +151,14 @@ struct block_manager::implementation_type {
         std::span<const std::vector<std::int64_t>> kept_block_ptrs
     );
     /*!
-     * @brief Removes from the front of the list of each sliding window layout every entry whose page ends at or before
-     * history_position minus the window of the layout, releases the block of each removed entry, releases the keys of
-     * the removed entries in lease, and adds the numbers of removed entries to
-     * request.undelivered_dropped_block_counts.
+     * @brief Removes the first dropped_block_counts[w] entries from the list of each sliding window layout w,
+     * releases the block of each removed entry, and releases the keys of the removed entries in lease.
      */
-    void drop_passed_entries(request_type& request, const block_store::lease& lease, std::uint64_t history_position);
+    void remove_front_entries(
+        request_type& request,
+        const block_store::lease& lease,
+        std::span<const std::uint32_t> dropped_block_counts
+    );
     /*!
      * @brief Releases every block of the request and erases the request.
      */
@@ -195,8 +186,7 @@ block_manager::implementation_type::implementation_type(
   store(store),
   copy_stream(copy_stream),
   store_retry_policy(store_retry_policy),
-  requests(),
-  next_growth_id(0) {
+  requests() {
     for (std::size_t position = 0; position < descriptors.size(); position++) {
         this->layout_ids.push_back(descriptor_layout_id(descriptors[position]));
         this->layout_block_bytes.push_back(descriptor_bytes(descriptors[position]));
@@ -207,7 +197,7 @@ block_manager::implementation_type::implementation_type(
         }
         if (const auto* window = std::get_if<sliding_window_block_descriptor>(&descriptors[position])) {
             this->sliding_window_layout_positions.push_back(position);
-            this->sliding_windows.push_back(window->window);
+            this->sliding_windows.push_back(window->window_size);
         }
     }
 }
@@ -291,32 +281,28 @@ void block_manager::implementation_type::remove_entries(
     }
 }
 
-void block_manager::implementation_type::drop_passed_entries(
+void block_manager::implementation_type::remove_front_entries(
     request_type& request,
     const block_store::lease& lease,
-    std::uint64_t history_position
+    std::span<const std::uint32_t> dropped_block_counts
 ) {
+    assert(dropped_block_counts.size() == this->sliding_window_layout_positions.size());
     std::vector<block_key> released_keys;
     for (std::size_t w = 0; w < this->sliding_window_layout_positions.size(); w++) {
         block_list_type& list = request.lists[this->sliding_window_layout_positions[w]];
-        std::size_t dropped = 0;
-        while (dropped < list.block_ptrs.size()) {
-            assert(list.pages[dropped].has_value());
-            if ((*list.pages[dropped] + 1) * this->page_size + this->sliding_windows[w] > history_position) {
-                break;
+        const std::size_t dropped = dropped_block_counts[w];
+        assert(dropped <= list.block_ptrs.size());
+        for (std::size_t index = 0; index < dropped; index++) {
+            this->cache.release(static_cast<ptr_type>(list.block_ptrs[index]));
+            if (list.block_keys[index].has_value()) {
+                released_keys.push_back(*list.block_keys[index]);
             }
-            this->cache.release(static_cast<ptr_type>(list.block_ptrs[dropped]));
-            if (list.block_keys[dropped].has_value()) {
-                released_keys.push_back(*list.block_keys[dropped]);
-            }
-            dropped++;
         }
         const auto dropped_end = static_cast<std::ptrdiff_t>(dropped);
         list.block_ptrs.erase(list.block_ptrs.begin(), list.block_ptrs.begin() + dropped_end);
         list.block_keys.erase(list.block_keys.begin(), list.block_keys.begin() + dropped_end);
         list.pages.erase(list.pages.begin(), list.pages.begin() + dropped_end);
         list.stored.erase(list.stored.begin(), list.stored.begin() + dropped_end);
-        request.undelivered_dropped_block_counts[w] += static_cast<std::uint32_t>(dropped);
     }
     if (!released_keys.empty()) {
         this->store.release_blocks(lease, released_keys);
@@ -351,11 +337,7 @@ block_manager::implementation_type::add_request(
                                         .lists = std::vector<block_list_type>(this->layout_ids.size()),
                                         .complete_pages = pages,
                                         .next_page = pages,
-                                        .open_growths = {},
-                                        .undelivered_dropped_block_counts = std::vector<std::uint32_t>(
-                                            this->sliding_window_layout_positions.size(),
-                                            0
-                                        ),
+                                        .open_steps = {},
                                     }
                                 )
                                 .first->second;
@@ -444,29 +426,21 @@ block_manager::implementation_type::add_request(
     co_return {};
 }
 
-task<std::expected<void, block_manager::allocation_error>> block_manager::implementation_type::grow_requests(
+std::expected<block_manager::new_block_list, block_manager::allocation_error>
+block_manager::implementation_type::allocate_step_blocks(
     std::span<const request_id_type> request_ids,
-    std::span<const std::reference_wrapper<const block_store::lease>> leases,
-    std::span<const std::uint64_t> history_positions,
-    std::span<const std::uint64_t> input_token_counts,
-    work_type work
+    std::span<const std::uint64_t> history_position_bounds,
+    std::span<const std::uint64_t> input_token_counts
 ) {
-    assert(request_ids.size() == history_positions.size());
+    assert(request_ids.size() == history_position_bounds.size());
     assert(request_ids.size() == input_token_counts.size());
-    assert(request_ids.size() == leases.size());
-    for (std::size_t i = 0; i < request_ids.size(); i++) {
-        this->drop_passed_entries(this->find_request(request_ids[i]), leases[i].get(), history_positions[i]);
-    }
-    std::vector<std::uint64_t> token_counts;  // [requests]
-    for (std::size_t i = 0; i < request_ids.size(); i++) {
-        token_counts.push_back(history_positions[i] + input_token_counts[i]);
-    }
     new_block_list new_blocks{};
     std::vector<std::uint64_t> needed_pages;  // [requests]
     std::optional<allocation_error> failure;
     for (std::size_t i = 0; i < request_ids.size() && !failure.has_value(); i++) {
         const request_type& request = this->find_request(request_ids[i]);
-        needed_pages.push_back((token_counts[i] + this->page_size - 1) / this->page_size);
+        const std::uint64_t token_count = history_position_bounds[i] + input_token_counts[i];
+        needed_pages.push_back((token_count + this->page_size - 1) / this->page_size);
         for (std::uint64_t page = request.next_page; page < needed_pages[i] && !failure.has_value(); page++) {
             for (const std::size_t position : this->page_layout_positions) {
                 const block_cache::allocation_result block = this->cache.allocate(this->layout_ids[position]);
@@ -483,8 +457,8 @@ task<std::expected<void, block_manager::allocation_error>> block_manager::implem
     }
     std::vector<std::vector<ptr_type>> pending_blocks(request_ids.size());  // [requests]
     for (std::size_t i = 0; i < request_ids.size() && !failure.has_value(); i++) {
-        const request_type& request = this->find_request(request_ids[i]);
-        if (token_counts[i] / this->page_size <= request.complete_pages) {
+        const std::uint64_t token_count = history_position_bounds[i] + input_token_counts[i];
+        if (token_count / this->page_size <= this->find_request(request_ids[i]).complete_pages) {
             continue;
         }
         for (const std::size_t position : this->recurrent_state_layout_positions) {
@@ -506,7 +480,7 @@ task<std::expected<void, block_manager::allocation_error>> block_manager::implem
         for (const std::int64_t block : new_blocks.pending_block_ptrs) {
             this->cache.release(static_cast<ptr_type>(block));
         }
-        co_return std::unexpected(*failure);
+        return std::unexpected(*failure);
     }
 
     for (std::size_t j = 0; j < new_blocks.appended_block_ptrs.size(); j++) {
@@ -519,70 +493,59 @@ task<std::expected<void, block_manager::allocation_error>> block_manager::implem
             false
         );
     }
-    const growth_id_type growth_id = this->next_growth_id;
-    this->next_growth_id++;
     for (std::size_t i = 0; i < request_ids.size(); i++) {
         request_type& request = this->find_request(request_ids[i]);
         request.next_page = std::max(request.next_page, needed_pages[i]);
-        request.open_growths.emplace_back(growth_id, std::move(pending_blocks[i]));
-        for (std::uint32_t& dropped : request.undelivered_dropped_block_counts) {
-            new_blocks.dropped_block_counts.push_back(dropped);
-            dropped = 0;
+        request.open_steps.push_back(std::move(pending_blocks[i]));
+    }
+    return new_blocks;
+}
+
+void block_manager::implementation_type::complete_step(const complete_step_params& params) {
+    request_type& request = this->find_request(params.request_id);
+    assert(!request.open_steps.empty());
+    const std::span<const digest> page_digests = params.completed_page_digests;
+    assert(request.complete_pages + page_digests.size() <= request.next_page);
+    for (std::size_t j = 0; j < page_digests.size(); j++) {
+        const std::uint64_t page = request.complete_pages + j;
+        for (const std::size_t position : this->page_layout_positions) {
+            block_list_type& list = request.lists[position];
+            std::size_t index = list.pages.size();
+            while (index > 0 && list.pages[index - 1] != page) {
+                index--;
+            }
+            assert(index > 0);
+            this->set_key(list, index - 1, block_key{page_digests[j], this->layout_ids[position]});
         }
     }
+    request.complete_pages += page_digests.size();
 
-    const std::vector<request_change> changes = co_await work(new_blocks);
-
-    assert(changes.size() == request_ids.size());
-    for (std::size_t i = 0; i < request_ids.size(); i++) {
-        request_type& request = this->find_request(request_ids[i]);
-        assert(!request.open_growths.empty() && request.open_growths.front().first == growth_id);
-        const std::vector<digest>& page_digests = changes[i].completed_page_digests;
-        assert(request.complete_pages + page_digests.size() <= needed_pages[i]);
-        for (std::size_t j = 0; j < page_digests.size(); j++) {
-            const std::uint64_t page = request.complete_pages + j;
-            for (const std::size_t position : this->page_layout_positions) {
-                block_list_type& list = request.lists[position];
-                std::size_t index = list.pages.size();
-                while (index > 0 && list.pages[index - 1] != page) {
-                    index--;
-                }
-                assert(index > 0);
-                this->set_key(list, index - 1, block_key{page_digests[j], this->layout_ids[position]});
-            }
+    const std::vector<ptr_type>& step_pending_blocks = request.open_steps.front();
+    if (page_digests.empty()) {
+        for (const ptr_type block : step_pending_blocks) {
+            this->cache.release(block);
         }
-        request.complete_pages += page_digests.size();
-
-        const std::vector<ptr_type>& growth_pending_blocks = request.open_growths.front().second;
-        if (page_digests.empty()) {
-            for (const ptr_type block : growth_pending_blocks) {
-                this->cache.release(block);
+    } else {
+        assert(step_pending_blocks.size() == this->recurrent_state_layout_positions.size());
+        for (std::size_t r = 0; r < step_pending_blocks.size(); r++) {
+            const std::size_t position = this->recurrent_state_layout_positions[r];
+            block_list_type& list = request.lists[position];
+            if (list.block_ptrs.size() > this->max_decode_tokens) {
+                this->cache.release(static_cast<ptr_type>(list.block_ptrs[this->max_decode_tokens]));
+                list.block_ptrs[this->max_decode_tokens] = static_cast<std::int64_t>(step_pending_blocks[r]);
+                list.pages[this->max_decode_tokens] = std::nullopt;
+            } else {
+                this->append_entry(list, step_pending_blocks[r], std::nullopt, std::nullopt, false);
             }
-        } else {
-            assert(growth_pending_blocks.size() == this->recurrent_state_layout_positions.size());
-            for (std::size_t r = 0; r < growth_pending_blocks.size(); r++) {
-                const std::size_t position = this->recurrent_state_layout_positions[r];
-                block_list_type& list = request.lists[position];
-                if (list.block_ptrs.size() > this->max_decode_tokens) {
-                    this->cache.release(static_cast<ptr_type>(list.block_ptrs[this->max_decode_tokens]));
-                    list.block_ptrs[this->max_decode_tokens] = static_cast<std::int64_t>(growth_pending_blocks[r]);
-                    list.pages[this->max_decode_tokens] = std::nullopt;
-                } else {
-                    this->append_entry(list, growth_pending_blocks[r], std::nullopt, std::nullopt, false);
-                }
-                this->set_key(
-                    list,
-                    this->max_decode_tokens,
-                    block_key{page_digests.back(), this->layout_ids[position]}
-                );
-            }
+            this->set_key(list, this->max_decode_tokens, block_key{page_digests.back(), this->layout_ids[position]});
         }
-        if (!changes[i].kept_block_ptrs.empty()) {
-            this->remove_entries(request, leases[i].get(), changes[i].kept_block_ptrs);
-        }
-        request.open_growths.pop_front();
     }
-    co_return {};
+    request.open_steps.pop_front();
+
+    this->remove_front_entries(request, params.lease, params.dropped_block_counts);
+    if (!params.kept_block_ptrs.empty()) {
+        this->remove_entries(request, params.lease, params.kept_block_ptrs);
+    }
 }
 
 task<std::expected<void, block_store::block_store_io_error>> block_manager::implementation_type::store_blocks(
@@ -650,7 +613,7 @@ task<std::expected<void, block_store::block_store_io_error>> block_manager::impl
 }
 
 void block_manager::implementation_type::remove_request(request_id_type request_id) {
-    assert(this->find_request(request_id).open_growths.empty());
+    assert(this->find_request(request_id).open_steps.empty());
     this->discard_request(request_id);
 }
 
@@ -695,15 +658,16 @@ block_manager::add_request(
     return this->implementation->add_request(request_id, lease, block_keys, token_count, std::move(cancellation));
 }
 
-task<std::expected<void, block_manager::allocation_error>> block_manager::grow_requests(
+std::expected<block_manager::new_block_list, block_manager::allocation_error> block_manager::allocate_step_blocks(
     std::span<const request_id_type> request_ids,
-    std::span<const std::reference_wrapper<const block_store::lease>> leases,
-    std::span<const std::uint64_t> history_positions,
-    std::span<const std::uint64_t> input_token_counts,
-    work_type work
+    std::span<const std::uint64_t> history_position_bounds,
+    std::span<const std::uint64_t> input_token_counts
 ) {
-    return this->implementation
-        ->grow_requests(request_ids, leases, history_positions, input_token_counts, std::move(work));
+    return this->implementation->allocate_step_blocks(request_ids, history_position_bounds, input_token_counts);
+}
+
+void block_manager::complete_step(const complete_step_params& params) {
+    this->implementation->complete_step(params);
 }
 
 task<std::expected<void, block_store::block_store_io_error>>

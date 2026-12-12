@@ -21,7 +21,6 @@
 #include <format>
 #include <future>
 #include <limits>
-#include <map>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -212,7 +211,7 @@ class shard_state {
         const block_store::lease& lease,
         std::stop_token cancellation
     );
-    task<std::expected<step_result, allocation_error>> step(step_plan plan);
+    task<std::expected<step_output, allocation_error>> step(step_params params);
     task<store_result_type> store_blocks(std::uint32_t request_slot);
     task<void> remove_request(std::uint32_t request_slot);
     block_cache::statistics_type statistics() const;
@@ -223,13 +222,17 @@ class shard_state {
      */
     struct request_record {
         /*!
-         * @brief The tokens that the request still computes before it generates.
+         * @brief The tokens that the request still computes before it generates and that no step has taken yet.
          */
         std::vector<std::int64_t> prefill_tokens;
         /*!
-         * @brief The number of tokens that the steps computed and kept, with the tokens of the stored state.
+         * @brief The number of tokens that the completed steps computed and kept, with the tokens of the stored state.
          */
-        std::uint64_t token_count;
+        std::uint64_t history_position;
+        /*!
+         * @brief The number of input tokens of the request in its steps that have not completed.
+         */
+        std::uint64_t unfinished_input_tokens;
         digest last_page_digest;
         /*!
          * @brief The kept tokens of the page after the last complete page.
@@ -252,8 +255,6 @@ class shard_state {
         std::stop_token cancellation;
     };
 
-    using step_buffer_type = std::pair<step_change, step_output>;
-
     at::Device device;
     engine_shape shape;
     c10::cuda::CUDAStream compute_stream;
@@ -270,11 +271,6 @@ class shard_state {
     at::Tensor stop_tokens;
     block_manager manager;
     step_graph_set graphs;
-    std::vector<std::size_t> size_buckets;
-    /*!
-     * @brief The pinned host buffers of no step in progress, by size bucket.
-     */
-    std::map<std::size_t, std::vector<step_buffer_type>> free_step_buffers;
     std::vector<std::optional<request_record>> records;  // [max_running_requests]
     /*!
      * @brief The params of the request in each request slot, which write_request_params copies to the table.
@@ -287,51 +283,29 @@ class shard_state {
     request_params make_request_params(const add_request_params& params) const;
     void write_eviction_state(std::int64_t request_slot, const state_record& state);
     void copy_resumed_state(std::uint32_t request_slot);
-    step_buffer_type take_step_buffers(std::size_t size_bucket);
-    void fill_step_change(
-        step_change& change,
-        const step_plan& plan,
-        std::span<const std::uint64_t> token_counts,
-        const block_manager::new_block_list& new_blocks
-    );
-    std::vector<block_manager::request_change>
-    keep_step_tokens(const step_plan& plan, const step_output& output, step_result& result);
     /*!
      * @brief The values of block_ptrs, block_rope_positions, block_counts, rope_positions, mass_sums, mass_norms,
      * density_counts, density_means, density_m2s, score_counts, score_means and score_m2s in some request slots of the
      * table, in pinned host memory, in this order.
      */
     using request_slot_download_type = std::array<at::Tensor, 12>;
+    /*!
+     * @brief The state of a request at a cycle end without page digests, and the blocks of the request after the
+     * eviction, one list for each layout in the order of the descriptors.
+     */
+    using cycle_end_type = std::pair<state_record, std::vector<std::vector<std::int64_t>>>;
 
     /*!
-     * @brief Queues the download of the request slots of the requests of the plan at the indices evicting_requests on
-     * the compute stream.
+     * @brief Queues the download of request_slots on the compute stream.
      */
-    request_slot_download_type
-    queue_request_slot_download(const step_plan& plan, std::span<const std::size_t> evicting_requests);
+    request_slot_download_type queue_request_slot_download(std::span<const std::int64_t> request_slots);
     /*!
-     * @brief Sets the kept blocks of the changes of the requests at the indices evicting_requests, and their entries
-     * of cycle_end_states to their states without page digests.
-     * @pre The download is complete, and keep_step_tokens has counted the tokens of the step.
+     * @brief Reads the state at the cycle end of the request in request_slot from entry row of download.
+     * @pre The download is complete, and the history position of the request includes the tokens of the step that
+     * ended the cycle.
      */
-    void read_cycle_end_states(
-        const step_plan& plan,
-        std::span<const std::size_t> evicting_requests,
-        const request_slot_download_type& download,
-        std::vector<block_manager::request_change>& changes,
-        std::vector<std::optional<state_record>>& cycle_end_states
-    );
-    task<std::vector<block_manager::request_change>> run_step(
-        const step_plan& plan,
-        std::span<const std::uint64_t> token_counts,
-        std::span<const std::size_t> evicting_requests,
-        const block_manager::new_block_list& new_blocks,
-        std::size_t size_bucket,
-        bool drafts,
-        bool filters,
-        step_result& result,
-        std::vector<std::optional<state_record>>& cycle_end_states
-    );
+    cycle_end_type
+    read_cycle_end(std::uint32_t request_slot, const request_slot_download_type& download, std::int64_t row);
     state_record make_page_end_state(std::uint32_t request_slot) const;
 };
 
@@ -374,8 +348,6 @@ shard_state::shard_state(
       this->descriptors,
       compute_stream
   ),
-  size_buckets(make_input_size_buckets(shape)),
-  free_step_buffers(),
   records(shape.max_running_requests),
   params_buffer(
       at::empty(
@@ -571,7 +543,7 @@ task<shard_state::add_result_type> shard_state::add_request(
         const layout_state& layout = params.state.layout_states[position];
         assert(layout.layout_id == descriptor_layout_id(this->descriptors[position]));
         if (const auto* window = std::get_if<sliding_window_block_descriptor>(&this->descriptors[position])) {
-            assert(policy.n_working >= window->window);
+            assert(policy.n_working >= window->window_size);
         }
         std::vector<block_key>& layout_keys = block_keys.emplace_back();
         for (const digest& page_digest : layout.page_digests) {
@@ -591,7 +563,8 @@ task<shard_state::add_result_type> shard_state::add_request(
     const std::uint64_t start_token_count = params.state.token_count;
     this->records[request_slot] = request_record{
         .prefill_tokens = std::move(params.tokens),
-        .token_count = start_token_count,
+        .history_position = start_token_count,
+        .unfinished_input_tokens = 0,
         .last_page_digest = params.last_page_digest,
         .page_tokens = {},
         .next_token = 0,
@@ -603,163 +576,8 @@ task<shard_state::add_result_type> shard_state::add_request(
     co_return {};
 }
 
-shard_state::step_buffer_type shard_state::take_step_buffers(std::size_t size_bucket) {
-    std::vector<step_buffer_type>& free_buffers = this->free_step_buffers[size_bucket];
-    if (free_buffers.empty()) {
-        return step_buffer_type(
-            make_step_change(this->shape, this->descriptors, size_bucket, at::Device(at::kCPU)),
-            make_host_step_output(this->shape)
-        );
-    }
-    step_buffer_type buffers = std::move(free_buffers.back());
-    free_buffers.pop_back();
-    return buffers;
-}
-
-void shard_state::fill_step_change(
-    step_change& change,
-    const step_plan& plan,
-    std::span<const std::uint64_t> token_counts,
-    const block_manager::new_block_list& new_blocks
-) {
-    const auto scratch_request_slot = static_cast<std::int32_t>(this->shape.max_running_requests);
-    const std::size_t page_size = this->shape.page_size;
-    const std::size_t requests = plan.request_slots.size();
-
-    std::int32_t* request_slots = change.request_slots.data_ptr<std::int32_t>();
-    std::int32_t* input_token_counts = change.input_token_counts.data_ptr<std::int32_t>();
-    std::int32_t* written_block_counts = change.written_block_counts.data_ptr<std::int32_t>();
-    std::int64_t* prefill_tokens = change.prefill_tokens.data_ptr<std::int64_t>();
-    change.prefill_tokens.zero_();
-    std::size_t token_offset = 0;
-    for (std::size_t i = 0; i < this->shape.max_running_requests; i++) {
-        if (i >= requests) {
-            request_slots[i] = scratch_request_slot;
-            input_token_counts[i] = 0;
-            written_block_counts[i] = 0;
-            continue;
-        }
-        const request_record& request = this->record(plan.request_slots[i]);
-        const std::uint32_t count = plan.input_token_counts[i];
-        const bool decodes = request.prefill_tokens.empty();
-        request_slots[i] = static_cast<std::int32_t>(plan.request_slots[i]);
-        input_token_counts[i] = static_cast<std::int32_t>(count);
-        const std::uint64_t pages = (token_counts[i] + page_size - 1) / page_size;
-        written_block_counts[i] = static_cast<std::int32_t>(pages - request.token_count / page_size);
-        if (!decodes) {
-            std::copy_n(request.prefill_tokens.begin(), count, prefill_tokens + token_offset);
-        }
-        token_offset += count;
-    }
-
-    const std::size_t appended_capacity = static_cast<std::size_t>(change.appended_block_request_slots.size(0));
-    assert(new_blocks.appended_block_ptrs.size() <= appended_capacity);
-    std::int32_t* appended_request_slots = change.appended_block_request_slots.data_ptr<std::int32_t>();
-    std::int32_t* appended_layouts = change.appended_block_layouts.data_ptr<std::int32_t>();
-    std::int32_t* appended_offsets = change.appended_block_offsets.data_ptr<std::int32_t>();
-    std::int64_t* appended_ptrs = change.appended_block_ptrs.data_ptr<std::int64_t>();
-    std::vector<std::int32_t> list_offsets(requests * this->descriptors.size(), 0);
-    for (std::size_t j = 0; j < appended_capacity; j++) {
-        if (j >= new_blocks.appended_block_ptrs.size()) {
-            appended_request_slots[j] = scratch_request_slot;
-            appended_layouts[j] = 0;
-            appended_offsets[j] = 0;
-            appended_ptrs[j] = 0;
-            continue;
-        }
-        const std::uint32_t request_index = new_blocks.appended_request_indices[j];
-        const std::uint32_t layout = new_blocks.appended_layout_indices[j];
-        std::int32_t& list_offset = list_offsets[request_index * this->descriptors.size() + layout];
-        appended_request_slots[j] = static_cast<std::int32_t>(plan.request_slots[request_index]);
-        appended_layouts[j] = static_cast<std::int32_t>(layout);
-        appended_offsets[j] = list_offset;
-        appended_ptrs[j] = new_blocks.appended_block_ptrs[j];
-        list_offset++;
-    }
-
-    const std::size_t replaced_capacity = static_cast<std::size_t>(change.replaced_block_request_slots.size(0));
-    assert(new_blocks.pending_block_ptrs.size() <= replaced_capacity);
-    std::int32_t* replaced_request_slots = change.replaced_block_request_slots.data_ptr<std::int32_t>();
-    std::int32_t* replaced_indices = change.replaced_block_indices.data_ptr<std::int32_t>();
-    std::int64_t* replaced_ptrs = change.replaced_block_ptrs.data_ptr<std::int64_t>();
-    for (std::size_t j = 0; j < replaced_capacity; j++) {
-        if (j >= new_blocks.pending_block_ptrs.size()) {
-            replaced_request_slots[j] = scratch_request_slot;
-            replaced_indices[j] = 0;
-            replaced_ptrs[j] = 0;
-            continue;
-        }
-        const std::uint32_t layout = new_blocks.pending_layout_indices[j];
-        replaced_request_slots[j] = static_cast<std::int32_t>(
-            plan.request_slots[new_blocks.pending_request_indices[j]]
-        );
-        replaced_indices[j] = this->layout_offsets[layout] + static_cast<std::int32_t>(this->shape.max_decode_tokens) +
-            1;
-        replaced_ptrs[j] = new_blocks.pending_block_ptrs[j];
-    }
-
-    const auto window_layouts = static_cast<std::size_t>(change.dropped_block_counts.size(1));
-    assert(new_blocks.dropped_block_counts.size() == requests * window_layouts);
-    std::int32_t* dropped_counts = change.dropped_block_counts.data_ptr<std::int32_t>();
-    for (std::size_t j = 0; j < this->shape.max_running_requests * window_layouts; j++) {
-        dropped_counts[j] = j < new_blocks.dropped_block_counts.size()
-            ? static_cast<std::int32_t>(new_blocks.dropped_block_counts[j])
-            : 0;
-    }
-}
-
-std::vector<block_manager::request_change>
-shard_state::keep_step_tokens(const step_plan& plan, const step_output& output, step_result& result) {
-    const std::size_t page_size = this->shape.page_size;
-    const std::size_t max_decode_tokens = this->shape.max_decode_tokens;
-    const std::int32_t* generated_counts = output.generated_counts.data_ptr<std::int32_t>();
-    const std::int64_t* generated_tokens = output.generated_tokens.data_ptr<std::int64_t>();
-    std::vector<block_manager::request_change> changes(plan.request_slots.size());
-    for (std::size_t i = 0; i < plan.request_slots.size(); i++) {
-        request_record& request = this->record(plan.request_slots[i]);
-        const auto generated_count = static_cast<std::size_t>(generated_counts[i]);
-        const std::int64_t* generated = generated_tokens + i * max_decode_tokens;
-        assert(generated_count <= max_decode_tokens);
-
-        std::vector<std::int64_t> kept_tokens;
-        if (request.prefill_tokens.empty()) {
-            assert(generated_count >= 1);
-            kept_tokens.push_back(request.next_token);
-            kept_tokens.insert(kept_tokens.end(), generated, generated + generated_count - 1);
-        } else {
-            const auto chunk_end = request.prefill_tokens.begin() + plan.input_token_counts[i];
-            kept_tokens.assign(request.prefill_tokens.begin(), chunk_end);
-            request.prefill_tokens.erase(request.prefill_tokens.begin(), chunk_end);
-            assert(generated_count == (request.prefill_tokens.empty() ? 1 : 0));
-        }
-
-        for (const std::int64_t token : kept_tokens) {
-            request.page_tokens.push_back(token);
-            if (request.page_tokens.size() == page_size) {
-                request.last_page_digest = make_digest(request.last_page_digest, request.page_tokens);
-                changes[i].completed_page_digests.push_back(request.last_page_digest);
-                request.page_tokens.clear();
-            }
-        }
-        assert(
-            generated_token_count(this->pinned_params(plan.request_slots[i]), request.token_count) + generated_count <=
-            this->pinned_params(plan.request_slots[i]).max_generated_tokens
-        );
-        request.token_count += kept_tokens.size();
-        if (generated_count > 0) {
-            request.next_token = generated[generated_count - 1];
-        }
-        result.generated_tokens[i].assign(generated, generated + generated_count);
-    }
-    return changes;
-}
-
 shard_state::request_slot_download_type
-shard_state::queue_request_slot_download(const step_plan& plan, std::span<const std::size_t> evicting_requests) {
-    std::vector<std::int64_t> request_slots;
-    for (const std::size_t i : evicting_requests) {
-        request_slots.push_back(static_cast<std::int64_t>(plan.request_slots[i]));
-    }
+shard_state::queue_request_slot_download(std::span<const std::int64_t> request_slots) {
     c10::cuda::CUDAStreamGuard guard(this->compute_stream);
     return request_slot_download_type{
         download_request_slots(this->table.block_ptrs, request_slots),
@@ -777,106 +595,192 @@ shard_state::queue_request_slot_download(const step_plan& plan, std::span<const 
     };
 }
 
-void shard_state::read_cycle_end_states(
-    const step_plan& plan,
-    std::span<const std::size_t> evicting_requests,
-    const request_slot_download_type& download,
-    std::vector<block_manager::request_change>& changes,
-    std::vector<std::optional<state_record>>& cycle_end_states
-) {
+shard_state::cycle_end_type
+shard_state::read_cycle_end(std::uint32_t request_slot, const request_slot_download_type& download, std::int64_t row) {
     const auto& [block_ptrs, block_rope_positions, block_counts, rope_positions, mass_sums, mass_norms, density_counts, density_means, density_m2s, score_counts, score_means, score_m2s] =
         download;
-    for (std::size_t k = 0; k < evicting_requests.size(); k++) {
-        const std::size_t i = evicting_requests[k];
-        const request_record& request = this->record(plan.request_slots[i]);
-        const auto row = static_cast<std::int64_t>(k);
-        const bool measures = measures_mass(this->pinned_params(plan.request_slots[i]));
-        state_record state{
-            .token_count = request.token_count,
-            .rope_position = rope_positions[row].item<std::int64_t>(),
-            .layout_states = {},
-        };
-        std::vector<std::vector<std::int64_t>> kept_block_ptrs;
-        std::size_t kv_index = 0;
-        for (std::size_t position = 0; position < this->descriptors.size(); position++) {
-            const block_descriptor& descriptor = this->descriptors[position];
-            layout_state& layout = state.layout_states.emplace_back(
-                layout_state{
-                    .layout_id = descriptor_layout_id(descriptor),
-                    .page_digests = {},
-                    .rope_positions = {},
-                    .eviction = std::nullopt,
+    const request_record& request = this->record(request_slot);
+    const bool measures = measures_mass(this->pinned_params(request_slot));
+    state_record state{
+        .token_count = request.history_position,
+        .rope_position = rope_positions[row].item<std::int64_t>(),
+        .layout_states = {},
+    };
+    std::vector<std::vector<std::int64_t>> kept_block_ptrs;
+    std::size_t kv_index = 0;
+    for (std::size_t position = 0; position < this->descriptors.size(); position++) {
+        const block_descriptor& descriptor = this->descriptors[position];
+        layout_state& layout = state.layout_states.emplace_back(
+            layout_state{
+                .layout_id = descriptor_layout_id(descriptor),
+                .page_digests = {},
+                .rope_positions = {},
+                .eviction = std::nullopt,
+            }
+        );
+        std::vector<std::int64_t>& kept = kept_block_ptrs.emplace_back();
+        if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor)) {
+            continue;
+        }
+        const std::int64_t offset = this->layout_offsets[position];
+        const std::int64_t count = block_counts[row].data_ptr<std::int32_t>()[position];
+        kept = host_entries<std::int64_t>(block_ptrs[row], offset, count);
+        layout.rope_positions = host_entries<std::int32_t>(block_rope_positions[row], offset, count);
+        if (const auto* window = std::get_if<sliding_window_block_descriptor>(&descriptor)) {
+            const std::int64_t window_start = state.rope_position - static_cast<std::int64_t>(window->window_size);
+            const auto passed_end = std::ranges::find_if(
+                layout.rope_positions,
+                [window_start, page_size = static_cast<std::int64_t>(this->shape.page_size)](std::int32_t position) {
+                    return position + page_size > window_start;
                 }
             );
-            std::vector<std::int64_t>& kept = kept_block_ptrs.emplace_back();
-            if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor)) {
-                continue;
-            }
-            const std::int64_t offset = this->layout_offsets[position];
-            const std::int64_t count = block_counts[row].data_ptr<std::int32_t>()[position];
-            kept = host_entries<std::int64_t>(block_ptrs[row], offset, count);
-            layout.rope_positions = host_entries<std::int32_t>(block_rope_positions[row], offset, count);
-            if (const auto* window = std::get_if<sliding_window_block_descriptor>(&descriptor)) {
-                const std::int64_t window_start = state.rope_position - static_cast<std::int64_t>(window->window);
-                const auto passed_end = std::ranges::find_if(
-                    layout.rope_positions,
-                    [window_start,
-                     page_size = static_cast<std::int64_t>(this->shape.page_size)](std::int32_t position) {
-                        return position + page_size > window_start;
-                    }
-                );
-                layout.rope_positions.erase(layout.rope_positions.begin(), passed_end);
-            }
-            const auto* kv = std::get_if<kv_block_descriptor>(&descriptor);
-            if (kv == nullptr) {
-                continue;
-            }
-            if (measures) {
-                const auto query_heads = static_cast<std::int64_t>(kv->query_heads);
-                const std::int64_t head_offset = this->layout_head_offsets[position];
-                layout.eviction = eviction_state{
-                    .mass_sums = host_entries<float>(
-                        mass_sums[row],
-                        this->layout_mass_offsets[2 * position],
-                        count * query_heads
-                    ),
-                    .mass_norms = host_entries<float>(
-                        mass_norms[row],
-                        this->layout_mass_offsets[2 * position + 1],
-                        count
-                    ),
-                    .density_count = static_cast<std::uint64_t>(density_counts[row].data_ptr<std::int64_t>()[kv_index]),
-                    .density_means = host_entries<double>(density_means[row], head_offset, query_heads),
-                    .density_m2s = host_entries<double>(density_m2s[row], head_offset, query_heads),
-                    .score_count = static_cast<std::uint64_t>(score_counts[row].data_ptr<std::int64_t>()[kv_index]),
-                    .score_mean = score_means[row].data_ptr<double>()[kv_index],
-                    .score_m2 = score_m2s[row].data_ptr<double>()[kv_index],
-                };
-            }
-            kv_index++;
+            layout.rope_positions.erase(layout.rope_positions.begin(), passed_end);
         }
-        changes[i].kept_block_ptrs = std::move(kept_block_ptrs);
-        cycle_end_states[i] = std::move(state);
+        const auto* kv = std::get_if<kv_block_descriptor>(&descriptor);
+        if (kv == nullptr) {
+            continue;
+        }
+        if (measures) {
+            const auto query_heads = static_cast<std::int64_t>(kv->query_heads);
+            const std::int64_t head_offset = this->layout_head_offsets[position];
+            layout.eviction = eviction_state{
+                .mass_sums = host_entries<float>(
+                    mass_sums[row],
+                    this->layout_mass_offsets[2 * position],
+                    count * query_heads
+                ),
+                .mass_norms = host_entries<float>(mass_norms[row], this->layout_mass_offsets[2 * position + 1], count),
+                .density_count = static_cast<std::uint64_t>(density_counts[row].data_ptr<std::int64_t>()[kv_index]),
+                .density_means = host_entries<double>(density_means[row], head_offset, query_heads),
+                .density_m2s = host_entries<double>(density_m2s[row], head_offset, query_heads),
+                .score_count = static_cast<std::uint64_t>(score_counts[row].data_ptr<std::int64_t>()[kv_index]),
+                .score_mean = score_means[row].data_ptr<double>()[kv_index],
+                .score_m2 = score_m2s[row].data_ptr<double>()[kv_index],
+            };
+        }
+        kv_index++;
     }
+    return cycle_end_type(std::move(state), std::move(kept_block_ptrs));
 }
 
-task<std::vector<block_manager::request_change>> shard_state::run_step(
-    const step_plan& plan,
-    std::span<const std::uint64_t> token_counts,
-    std::span<const std::size_t> evicting_requests,
-    const block_manager::new_block_list& new_blocks,
-    std::size_t size_bucket,
-    bool drafts,
-    bool filters,
-    step_result& result,
-    std::vector<std::optional<state_record>>& cycle_end_states
-) {
-    step_buffer_type buffers = this->take_step_buffers(size_bucket);
-    this->fill_step_change(buffers.first, plan, token_counts, new_blocks);
-    this->graphs.queue(buffers.first, drafts, filters, buffers.second);
-    const std::optional<request_slot_download_type> download = evicting_requests.empty()
+task<std::expected<step_output, shard_state::allocation_error>> shard_state::step(step_params params) {
+    const std::size_t requests = params.request_slots.size();
+    const std::size_t max_decode_tokens = this->shape.max_decode_tokens;
+    assert(requests >= 1 && requests <= this->shape.max_running_requests);
+    assert(params.input_token_counts.size() == requests);
+    std::vector<std::uint64_t> history_position_bounds;
+    std::vector<std::uint64_t> input_token_counts;
+    std::vector<std::int64_t> evicting_request_slots;
+    std::vector<std::optional<std::int64_t>> download_rows(requests);
+    bool drafts = false;
+    bool filters = false;
+    for (std::size_t i = 0; i < requests; i++) {
+        const request_record& request = this->record(params.request_slots[i]);
+        const request_params& table_params = this->pinned_params(params.request_slots[i]);
+        const std::uint32_t count = params.input_token_counts[i];
+        const std::uint64_t bound = request.history_position + request.unfinished_input_tokens;
+        assert(count >= 1);
+        assert(request.unfinished_input_tokens + count <= std::max(max_decode_tokens, this->shape.max_prefill_tokens));
+        if (request.prefill_tokens.empty()) {
+            assert(count == 1 || count == max_decode_tokens);
+            assert(generated_token_count(table_params, bound) < table_params.max_generated_tokens);
+            drafts = drafts || (count == max_decode_tokens && max_decode_tokens > 1);
+        } else {
+            assert(count <= request.prefill_tokens.size());
+        }
+        if (evicts(table_params)) {
+            const std::uint64_t cycle_tokens = table_params.cycle_tokens;
+            const std::uint64_t next_cycle_end = (bound / cycle_tokens + 1) * cycle_tokens;
+            assert(request.unfinished_input_tokens == 0 || bound % cycle_tokens != 0);
+            assert(request.unfinished_input_tokens == 0 || bound + max_decode_tokens < next_cycle_end);
+            assert(bound + count <= next_cycle_end);
+            assert(!request.prefill_tokens.empty() || count == 1 || bound + count < next_cycle_end);
+            if (bound + count == next_cycle_end) {
+                download_rows[i] = static_cast<std::int64_t>(evicting_request_slots.size());
+                evicting_request_slots.push_back(static_cast<std::int64_t>(params.request_slots[i]));
+            }
+        }
+        filters = filters || filters_vocabulary(table_params);
+        history_position_bounds.push_back(bound);
+        input_token_counts.push_back(count);
+    }
+    assert(evicting_request_slots.size() <= this->shape.max_evicting_requests);
+    assert(!drafts || this->drafter.has_value());
+
+    std::expected<block_manager::new_block_list, allocation_error> allocated = this->manager.allocate_step_blocks(
+        params.request_slots,
+        history_position_bounds,
+        input_token_counts
+    );
+    if (!allocated.has_value()) {
+        co_return std::unexpected(allocated.error());
+    }
+    const block_manager::new_block_list& new_blocks = *allocated;
+
+    std::vector<std::int32_t> request_slots;
+    std::vector<std::int32_t> request_input_token_counts;
+    std::vector<std::int64_t> prefill_tokens;
+    std::vector<std::vector<std::int64_t>> chunk_tokens(requests);
+    for (std::size_t i = 0; i < requests; i++) {
+        request_record& request = this->record(params.request_slots[i]);
+        const std::uint32_t count = params.input_token_counts[i];
+        request_slots.push_back(static_cast<std::int32_t>(params.request_slots[i]));
+        request_input_token_counts.push_back(static_cast<std::int32_t>(count));
+        if (request.prefill_tokens.empty()) {
+            prefill_tokens.insert(prefill_tokens.end(), count, std::int64_t{0});
+        } else {
+            const auto chunk_end = request.prefill_tokens.begin() + count;
+            chunk_tokens[i].assign(request.prefill_tokens.begin(), chunk_end);
+            request.prefill_tokens.erase(request.prefill_tokens.begin(), chunk_end);
+            prefill_tokens.insert(prefill_tokens.end(), chunk_tokens[i].begin(), chunk_tokens[i].end());
+        }
+        request.unfinished_input_tokens += count;
+    }
+
+    std::vector<std::int32_t> appended_block_request_slots;
+    std::vector<std::int32_t> appended_block_layouts;
+    std::vector<std::int32_t> appended_block_offsets;
+    std::vector<std::int32_t> list_ends(requests * this->descriptors.size(), 0);
+    for (std::size_t j = 0; j < new_blocks.appended_block_ptrs.size(); j++) {
+        const std::uint32_t request_index = new_blocks.appended_request_indices[j];
+        const std::uint32_t layout = new_blocks.appended_layout_indices[j];
+        std::int32_t& list_end = list_ends[request_index * this->descriptors.size() + layout];
+        appended_block_request_slots.push_back(static_cast<std::int32_t>(params.request_slots[request_index]));
+        appended_block_layouts.push_back(static_cast<std::int32_t>(layout));
+        appended_block_offsets.push_back(list_end);
+        list_end++;
+    }
+    std::vector<std::int32_t> replaced_block_request_slots;
+    std::vector<std::int32_t> replaced_block_indices;
+    for (std::size_t j = 0; j < new_blocks.pending_block_ptrs.size(); j++) {
+        const std::uint32_t layout = new_blocks.pending_layout_indices[j];
+        replaced_block_request_slots.push_back(
+            static_cast<std::int32_t>(params.request_slots[new_blocks.pending_request_indices[j]])
+        );
+        replaced_block_indices.push_back(
+            this->layout_offsets[layout] + static_cast<std::int32_t>(max_decode_tokens) + 1
+        );
+    }
+
+    const queue_step_output output = this->graphs.queue(
+        step_graph_set::queue_params{
+            .request_slots = request_slots,
+            .input_token_counts = request_input_token_counts,
+            .prefill_tokens = prefill_tokens,
+            .appended_block_request_slots = appended_block_request_slots,
+            .appended_block_layouts = appended_block_layouts,
+            .appended_block_offsets = appended_block_offsets,
+            .appended_block_ptrs = new_blocks.appended_block_ptrs,
+            .replaced_block_request_slots = replaced_block_request_slots,
+            .replaced_block_indices = replaced_block_indices,
+            .replaced_block_ptrs = new_blocks.pending_block_ptrs,
+            .drafts = drafts,
+            .filters = filters,
+        }
+    );
+    const std::optional<request_slot_download_type> download = evicting_request_slots.empty()
         ? std::nullopt
-        : std::optional<request_slot_download_type>(this->queue_request_slot_download(plan, evicting_requests));
+        : std::optional<request_slot_download_type>(this->queue_request_slot_download(evicting_request_slots));
     const std::expected<void, cudaError_t> synchronized = co_await synchronize(this->compute_stream.stream());
     if (!synchronized.has_value()) {
         throw std::runtime_error(
@@ -886,94 +790,75 @@ task<std::vector<block_manager::request_change>> shard_state::run_step(
             )
         );
     }
-    std::vector<block_manager::request_change> changes = this->keep_step_tokens(plan, buffers.second, result);
-    this->free_step_buffers[size_bucket].push_back(std::move(buffers));
-    if (download.has_value()) {
-        this->read_cycle_end_states(plan, evicting_requests, *download, changes, cycle_end_states);
-    }
-    co_return changes;
-}
 
-task<std::expected<step_result, shard_state::allocation_error>> shard_state::step(step_plan plan) {
-    const std::size_t requests = plan.request_slots.size();
-    assert(requests >= 1 && requests <= this->shape.max_running_requests);
-    assert(plan.input_token_counts.size() == requests);
-    std::vector<std::uint64_t> token_counts;
-    std::vector<std::uint64_t> history_positions;
-    std::vector<std::uint64_t> input_token_counts;
-    std::vector<std::reference_wrapper<const block_store::lease>> leases;
-    std::vector<std::size_t> evicting_requests;
-    std::size_t input_tokens = 0;
-    bool drafts = false;
-    bool filters = false;
+    const std::size_t page_size = this->shape.page_size;
+    const std::int32_t* generated_counts = output.generated_counts.data_ptr<std::int32_t>();
+    const std::int64_t* generated_tokens = output.generated_tokens.data_ptr<std::int64_t>();
+    const std::int32_t* dropped_block_counts = output.dropped_block_counts.data_ptr<std::int32_t>();
+    const auto window_layouts = static_cast<std::size_t>(output.dropped_block_counts.size(1));
+    step_output result{.generated_tokens = std::vector<std::vector<std::int64_t>>(requests)};
     for (std::size_t i = 0; i < requests; i++) {
-        const request_record& request = this->record(plan.request_slots[i]);
-        const request_params& params = this->pinned_params(plan.request_slots[i]);
-        const std::uint32_t count = plan.input_token_counts[i];
-        assert(count >= 1);
-        if (request.prefill_tokens.empty()) {
-            assert(count == 1 || count == this->shape.max_decode_tokens);
-            assert(generated_token_count(params, request.token_count) < params.max_generated_tokens);
-            drafts = drafts || (count == this->shape.max_decode_tokens && this->shape.max_decode_tokens > 1);
-        } else {
-            assert(count <= request.prefill_tokens.size());
-        }
-        if (evicts(params)) {
-            const std::uint64_t cycle_tokens = params.cycle_tokens;
-            const std::uint64_t next_cycle_end = (request.token_count / cycle_tokens + 1) * cycle_tokens;
-            assert(request.token_count + count <= next_cycle_end);
-            assert(!request.prefill_tokens.empty() || count == 1 || request.token_count + count < next_cycle_end);
-            if (request.token_count + count == next_cycle_end) {
-                evicting_requests.push_back(i);
-            }
-        }
-        filters = filters || filters_vocabulary(params);
-        token_counts.push_back(request.token_count + count);
-        history_positions.push_back(request.token_count);
-        input_token_counts.push_back(count);
-        leases.push_back(std::cref(*request.lease));
-        input_tokens += count;
-    }
-    assert(evicting_requests.size() <= this->shape.max_evicting_requests);
-    assert(!drafts || this->drafter.has_value());
-    const auto size_bucket = std::ranges::lower_bound(this->size_buckets, input_tokens);
-    assert(size_bucket != this->size_buckets.end());
+        const std::uint32_t request_slot = params.request_slots[i];
+        request_record& request = this->record(request_slot);
+        const request_params& table_params = this->pinned_params(request_slot);
+        const std::uint32_t count = params.input_token_counts[i];
+        const auto generated_count = static_cast<std::size_t>(generated_counts[i]);
+        const std::int64_t* generated = generated_tokens + i * max_decode_tokens;
+        assert(generated_count <= max_decode_tokens);
 
-    step_result result{.generated_tokens = std::vector<std::vector<std::int64_t>>(requests)};
-    std::vector<std::optional<state_record>> cycle_end_states(requests);
-    const std::expected<void, allocation_error> grown = co_await this->manager.grow_requests(
-        plan.request_slots,
-        leases,
-        history_positions,
-        input_token_counts,
-        [this,
-         &plan,
-         &token_counts,
-         &evicting_requests,
-         &result,
-         &cycle_end_states,
-         size_bucket = *size_bucket,
-         drafts,
-         filters](const block_manager::new_block_list& new_blocks) {
-            return this->run_step(
-                plan,
-                token_counts,
-                evicting_requests,
-                new_blocks,
-                size_bucket,
-                drafts,
-                filters,
-                result,
-                cycle_end_states
+        std::vector<std::int64_t> kept_tokens;
+        if (chunk_tokens[i].empty()) {
+            assert(generated_count >= 1);
+            kept_tokens.push_back(request.next_token);
+            kept_tokens.insert(kept_tokens.end(), generated, generated + generated_count - 1);
+        } else {
+            kept_tokens = std::move(chunk_tokens[i]);
+            assert(
+                generated_count == (request.history_position + count >= table_params.prefill_end_position ? 1U : 0U)
             );
         }
-    );
-    if (!grown.has_value()) {
-        co_return std::unexpected(grown.error());
-    }
-    for (const std::size_t i : evicting_requests) {
-        const std::uint32_t request_slot = plan.request_slots[i];
-        state_record& state = *cycle_end_states[i];
+        std::vector<digest> completed_page_digests;
+        for (const std::int64_t token : kept_tokens) {
+            request.page_tokens.push_back(token);
+            if (request.page_tokens.size() == page_size) {
+                request.last_page_digest = make_digest(request.last_page_digest, request.page_tokens);
+                completed_page_digests.push_back(request.last_page_digest);
+                request.page_tokens.clear();
+            }
+        }
+        assert(
+            generated_token_count(table_params, request.history_position) + generated_count <=
+            table_params.max_generated_tokens
+        );
+        assert(request.unfinished_input_tokens >= count);
+        request.unfinished_input_tokens -= count;
+        request.history_position += kept_tokens.size();
+        if (generated_count > 0) {
+            request.next_token = generated[generated_count - 1];
+        }
+        result.generated_tokens[i].assign(generated, generated + generated_count);
+
+        std::vector<std::uint32_t> request_dropped_block_counts(
+            dropped_block_counts + i * window_layouts,
+            dropped_block_counts + (i + 1) * window_layouts
+        );
+        std::optional<cycle_end_type> cycle_end = download_rows[i].has_value()
+            ? std::optional<cycle_end_type>(this->read_cycle_end(request_slot, *download, *download_rows[i]))
+            : std::nullopt;
+        this->manager.complete_step(
+            block_manager::complete_step_params{
+                .request_id = request_slot,
+                .lease = *request.lease,
+                .completed_page_digests = completed_page_digests,
+                .dropped_block_counts = request_dropped_block_counts,
+                .kept_block_ptrs = cycle_end.has_value() ? std::span<const std::vector<std::int64_t>>(cycle_end->second)
+                                                         : std::span<const std::vector<std::int64_t>>(),
+            }
+        );
+        if (!cycle_end.has_value()) {
+            continue;
+        }
+        state_record& state = cycle_end->first;
         for (std::size_t position = 0; position < this->descriptors.size(); position++) {
             layout_state& layout = state.layout_states[position];
             const std::span<const std::optional<block_key>> keys = this->manager.block_keys(
@@ -997,7 +882,7 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
                 layout.page_digests.size() == layout.rope_positions.size()
             );
         }
-        this->record(request_slot).state = std::move(state);
+        request.state = std::move(state);
     }
     co_return result;
 }
@@ -1005,7 +890,7 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
 state_record shard_state::make_page_end_state(std::uint32_t request_slot) const {
     const std::size_t page_size = this->shape.page_size;
     const request_record& request = *this->records[request_slot];
-    const std::uint64_t token_count = request.token_count / page_size * page_size;
+    const std::uint64_t token_count = request.history_position / page_size * page_size;
     state_record state{
         .token_count = token_count,
         .rope_position = request.state.rope_position +
@@ -1026,8 +911,9 @@ state_record shard_state::make_page_end_state(std::uint32_t request_slot) const 
             continue;
         }
         if (const auto* window = std::get_if<sliding_window_block_descriptor>(&this->descriptors[position])) {
-            const std::uint64_t passed_pages = token_count > window->window ? (token_count - window->window) / page_size
-                                                                            : 0;
+            const std::uint64_t passed_pages = token_count > window->window_size
+                ? (token_count - window->window_size) / page_size
+                : 0;
             const std::size_t listed_pages = std::min<std::size_t>(
                 layout.page_digests.size(),
                 token_count / page_size - passed_pages
@@ -1190,8 +1076,8 @@ shard::add_request(
     return this->implementation->state->add_request(request_slot, std::move(params), lease, std::move(cancellation));
 }
 
-task<std::expected<step_result, block_manager::allocation_error>> shard::step(step_plan plan) {
-    return this->implementation->state->step(std::move(plan));
+task<std::expected<step_output, block_manager::allocation_error>> shard::step(step_params params) {
+    return this->implementation->state->step(std::move(params));
 }
 
 task<std::expected<std::optional<state_record>, block_store::block_store_io_error>>
