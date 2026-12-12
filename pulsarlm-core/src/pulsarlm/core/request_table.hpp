@@ -283,4 +283,37 @@ void write_request_params(
     c10::cuda::CUDAStream stream
 );
 
+/*!
+ * @brief The params of the requests of a step as tensors, in the order of the requests of the step. Each tensor has
+ * the values of the field of request_params with the same name in the singular.
+ */
+struct step_request_params {
+    at::Tensor temperatures;  // fp32 [max_running_requests]
+    at::Tensor top_p;  // fp32 [max_running_requests]
+    at::Tensor top_k;  // int64 [max_running_requests]
+    at::Tensor seeds;  // int64 [max_running_requests]
+    at::Tensor prefill_end_positions;  // int64 [max_running_requests]
+    at::Tensor max_generated_tokens;  // int64 [max_running_requests]
+    at::Tensor cycle_tokens;  // int64 [max_running_requests]
+    at::Tensor mass_tokens;  // int64 [max_running_requests]
+    at::Tensor min_samples;  // int64 [max_running_requests]
+    at::Tensor threshold_quantiles;  // fp64 [max_running_requests]
+    at::Tensor attention_mass_decays;  // fp64 [max_running_requests]
+    at::Tensor sink_pages;  // int32 [max_running_requests]
+    at::Tensor working_pages;  // int32 [max_running_requests]
+    at::Tensor capacity_pages;  // int32 [max_running_requests]
+};
+
+/*!
+ * @brief Queues one kernel on stream that reads table.params of each request of request_ids.
+ *
+ * The call reads nothing on the host, so a CUDA graph can capture it.
+ *
+ * @param request_ids int32 [max_running_requests] on the GPU of table. Every entry is a request id of table or the
+ * scratch entry.
+ * @pre No value of table.params that the call reads is above the largest value of the dtype of its tensor.
+ */
+step_request_params
+gather_request_params(const request_table& table, const at::Tensor& request_ids, c10::cuda::CUDAStream stream);
+
 }  // namespace pulsarlm::core
