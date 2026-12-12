@@ -37,7 +37,7 @@ const kv_block_descriptor kv_descriptor{.bytes = 64, .layout_id = 0, .query_head
 std::vector<block_descriptor> make_descriptors() {
     return std::vector<block_descriptor>{
         kv_descriptor,
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 40},
         recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2},
         hidden_state_block_descriptor{.bytes = 64, .layout_id = 3, .followed_layout_ids = {0}},
     };
@@ -107,7 +107,7 @@ request_params second_written_params() {
 std::vector<block_descriptor> make_two_kv_descriptors() {
     return std::vector<block_descriptor>{
         kv_descriptor,
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 40},
         kv_block_descriptor{.bytes = 64, .layout_id = 2, .query_heads = 3},
     };
 }
@@ -121,7 +121,7 @@ make_follower_descriptors(std::uint32_t first_kv_layout_id, std::uint32_t second
     return std::vector<block_descriptor>{
         kv_block_descriptor{.bytes = 64, .layout_id = first_kv_layout_id, .query_heads = 2},
         kv_block_descriptor{.bytes = 64, .layout_id = second_kv_layout_id, .query_heads = 1},
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 10, .window = 40},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 10, .window_size = 40},
         index_key_block_descriptor{
             .bytes = 64,
             .layout_id = 11,
@@ -160,19 +160,19 @@ TEST_CASE("a layout of one page per block has one block for each page of the con
 TEST_CASE("a sliding window layout has one block for each page of its window and the input tokens of a step plus one") {
     REQUIRE(
         layout_block_capacity(
-            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 40},
             make_shape()
         ) == 4
     );
     REQUIRE(
         layout_block_capacity(
-            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 5},
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 5},
             make_shape()
         ) == 2
     );
     REQUIRE(
         layout_block_capacity(
-            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 16},
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 16},
             make_shape()
         ) == 3
     );
@@ -180,7 +180,7 @@ TEST_CASE("a sliding window layout has one block for each page of its window and
     long_prefill_shape.max_prefill_tokens = 30;
     REQUIRE(
         layout_block_capacity(
-            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 40},
             long_prefill_shape
         ) == 6
     );
@@ -190,14 +190,15 @@ TEST_CASE("a sliding window layout counts max_decode_tokens when it exceeds the 
     engine_shape shape = make_shape();
     shape.max_decode_tokens = 20;
     REQUIRE(
-        layout_block_capacity(sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 16}, shape) == 4
+        layout_block_capacity(sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 16}, shape) ==
+        4
     );
 }
 
 TEST_CASE("a sliding window layout has no more blocks than the context window has pages") {
     REQUIRE(
         layout_block_capacity(
-            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 1000},
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 1000},
             make_shape()
         ) == 7
     );
@@ -278,9 +279,9 @@ TEST_CASE("the sliding window layouts are the positions of the sliding window la
     }
     const std::vector<block_descriptor> descriptors{
         kv_descriptor,
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 40},
         recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2},
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 3, .window = 8},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 3, .window_size = 8},
     };
     const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
     REQUIRE(table.sliding_window_layouts.scalar_type() == at::kLong);
@@ -293,6 +294,22 @@ TEST_CASE("the sliding window layouts are the positions of the sliding window la
     REQUIRE((layouts == std::vector<std::int64_t>{1, 3}));
 }
 
+TEST_CASE("the sliding window tokens are the windows of the sliding window layouts in their order") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors{
+        kv_descriptor,
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 40},
+        recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 3, .window_size = 8},
+    };
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
+    REQUIRE(table.sliding_window_sizes.scalar_type() == at::kLong);
+    REQUIRE(table.sliding_window_sizes.device() == device);
+    REQUIRE((host_copy<std::int64_t>(table.sliding_window_sizes) == std::vector<std::int64_t>{40, 8}));
+}
+
 TEST_CASE("a table without a sliding window layout has no sliding window layouts") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
@@ -300,6 +317,7 @@ TEST_CASE("a table without a sliding window layout has no sliding window layouts
     const std::vector<block_descriptor> descriptors{kv_descriptor};
     const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
     REQUIRE(table.sliding_window_layouts.numel() == 0);
+    REQUIRE(table.sliding_window_sizes.numel() == 0);
 }
 
 TEST_CASE("every entry of a new table is 0") {

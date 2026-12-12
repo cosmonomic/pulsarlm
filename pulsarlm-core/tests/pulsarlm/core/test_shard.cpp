@@ -38,7 +38,7 @@ using pulsarlm::testing::rethrow;
 
 using io_error_type = block_store::block_store_io_error;
 using add_result_type = std::expected<void, std::variant<block_manager::allocation_error, io_error_type>>;
-using step_result_type = std::expected<step_result, block_manager::allocation_error>;
+using step_result_type = std::expected<step_output, block_manager::allocation_error>;
 using stored_state_type = std::expected<std::optional<state_record>, io_error_type>;
 using token_lists_type = std::vector<std::vector<std::int64_t>>;
 
@@ -92,8 +92,25 @@ successor_modules(model_layouts layouts, std::optional<std::int64_t> draft_step,
     };
 }
 
-step_plan plan(std::vector<std::uint32_t> request_slots, std::vector<std::uint32_t> input_token_counts) {
-    return step_plan{.request_slots = std::move(request_slots), .input_token_counts = std::move(input_token_counts)};
+step_params plan(std::vector<std::uint32_t> request_slots, std::vector<std::uint32_t> input_token_counts) {
+    return step_params{.request_slots = std::move(request_slots), .input_token_counts = std::move(input_token_counts)};
+}
+
+/*!
+ * @brief Starts every step of steps on the loop of target before any of them completes, in the order of steps.
+ * @return The result of each step, in the order of steps.
+ */
+task<std::vector<step_result_type>> queue_steps(shard& target, std::vector<step_params> steps) {
+    std::vector<shared_task<step_result_type>> started;
+    for (step_params& params : steps) {
+        started.push_back(event_loop::current()->spawn(target.step(std::move(params))));
+    }
+    std::vector<step_result_type> results;
+    for (const shared_task<step_result_type>& each : started) {
+        const step_result_type& result = co_await each;
+        results.push_back(result);
+    }
+    co_return results;
 }
 
 template <typename value_type>
@@ -225,17 +242,33 @@ class shard_setup {
         ));
     }
 
-    step_result_type step(step_plan plan) {
-        return wait_for(run_on(this->tested_shard.loop(), this->tested_shard.step(std::move(plan))));
+    step_result_type step(step_params params) {
+        return wait_for(run_on(this->tested_shard.loop(), this->tested_shard.step(std::move(params))));
     }
 
     /*!
      * @brief Runs a step that fits, on the main thread only.
      */
-    token_lists_type generate(step_plan plan) {
-        const step_result_type result = this->step(std::move(plan));
+    token_lists_type generate(step_params params) {
+        const step_result_type result = this->step(std::move(params));
         REQUIRE(result.has_value());
         return result->generated_tokens;
+    }
+
+    /*!
+     * @brief Starts the steps of steps, each of which fits, before any of them completes, on the main thread only.
+     * @return The generated tokens of each step, in the order of steps.
+     */
+    std::vector<token_lists_type> generate_together(std::vector<step_params> steps) {
+        const std::vector<step_result_type> results = wait_for(
+            run_on(this->tested_shard.loop(), queue_steps(this->tested_shard, std::move(steps)))
+        );
+        std::vector<token_lists_type> generated;
+        for (const step_result_type& result : results) {
+            REQUIRE(result.has_value());
+            generated.push_back(result->generated_tokens);
+        }
+        return generated;
     }
 
     stored_state_type store_blocks(std::uint32_t request_slot) {
@@ -715,6 +748,56 @@ eviction_policy window_capacity_policy() {
         .eviction_warmup = 1,
         .attention_mass_decay = 0.25,
     };
+}
+
+/*!
+ * @brief Runs the request with the tokens 1 to 8 in one shard in pairs of steps that start before the first of the pair
+ * completes, and in another shard one step at a time, and requires that both generate the same tokens and store the
+ * same state. Each decoding step has 2 input tokens when the shards have a draft model, and 1 otherwise.
+ */
+void require_overlapping_steps_follow_single_steps(
+    model_layouts layouts,
+    std::optional<std::int64_t> draft_step,
+    const eviction_policy& policy
+) {
+    const std::vector<block_descriptor> descriptors = successor_descriptors(
+        layouts,
+        draft_step.has_value(),
+        successor_block_bytes
+    );
+    test_store store(descriptors);
+    shard_setup overlapped(store.store, layouts, draft_step);
+    shard_setup stepped(store.store, layouts, draft_step);
+    const block_store::lease lease = store.store.open_lease();
+    const std::uint32_t input_token_count = draft_step.has_value() ? 2 : 1;
+    for (shard_setup* setup : {&overlapped, &stepped}) {
+        REQUIRE(setup->add(0, new_request(successors(1, 8), setup->descriptors(), policy), lease).has_value());
+        REQUIRE((setup->generate(plan({0}, {8})) == token_lists_type{{9}}));
+    }
+
+    std::vector<token_lists_type> overlapped_tokens;
+    std::vector<token_lists_type> stepped_tokens;
+    for (std::size_t pair = 0; pair < 4; pair++) {
+        const std::vector<token_lists_type> pair_tokens = overlapped.generate_together(
+            {plan({0}, {input_token_count}), plan({0}, {input_token_count})}
+        );
+        overlapped_tokens.insert(overlapped_tokens.end(), pair_tokens.begin(), pair_tokens.end());
+        for (std::size_t step = 0; step < 2; step++) {
+            stepped_tokens.push_back(stepped.generate(plan({0}, {input_token_count})));
+        }
+    }
+
+    REQUIRE((overlapped_tokens == stepped_tokens));
+    REQUIRE(
+        (overlapped_tokens.front() ==
+         token_lists_type{draft_step == agreeing_draft_step ? successors(10, 2) : successors(10, 1)})
+    );
+    REQUIRE((overlapped.stored_state(0) == stepped.stored_state(0)));
+    REQUIRE((overlapped.decode(0) == stepped.decode(0)));
+    REQUIRE((overlapped.stored_state(0) == stepped.stored_state(0)));
+    overlapped.remove(0);
+    stepped.remove(0);
+    REQUIRE(overlapped.statistics().referenced_blocks == 0);
 }
 
 }  // namespace
@@ -1393,6 +1476,93 @@ TEST_CASE("the cycle-end state leaves out a sink page that the sliding window li
     setup.remove(1);
     setup.remove(0);
     REQUIRE(setup.statistics().referenced_blocks == 0);
+}
+
+TEST_CASE("a request in two steps that have not completed generates the tokens and the state of single steps") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    SECTION("without a draft model") {
+        require_overlapping_steps_follow_single_steps(model_layouts::kv, std::nullopt, policy_without_eviction());
+    }
+    SECTION("with drafts that the request accepts") {
+        require_overlapping_steps_follow_single_steps(
+            model_layouts::kv,
+            agreeing_draft_step,
+            policy_without_eviction()
+        );
+    }
+    SECTION("with drafts that the request rejects") {
+        require_overlapping_steps_follow_single_steps(
+            model_layouts::kv,
+            disagreeing_draft_step,
+            policy_without_eviction()
+        );
+    }
+    SECTION("with a recurrent state layout and drafts that the request rejects") {
+        require_overlapping_steps_follow_single_steps(
+            model_layouts::kv_and_recurrent_state,
+            disagreeing_draft_step,
+            policy_without_eviction()
+        );
+    }
+}
+
+TEST_CASE(
+    "a request with a sliding window layout in two steps that have not completed generates the tokens and the state of "
+    "single steps"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    SECTION("without a draft model") {
+        require_overlapping_steps_follow_single_steps(
+            model_layouts::kv_and_sliding_window,
+            std::nullopt,
+            window_policy_without_eviction()
+        );
+    }
+    SECTION("with drafts that the request rejects") {
+        require_overlapping_steps_follow_single_steps(
+            model_layouts::kv_and_sliding_window,
+            disagreeing_draft_step,
+            window_policy_without_eviction()
+        );
+    }
+}
+
+TEST_CASE("a prefill request and a decoding request in overlapping steps generate the tokens of single steps") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
+    shard_setup overlapped(store.store, model_layouts::kv, std::nullopt);
+    shard_setup stepped(store.store, model_layouts::kv, std::nullopt);
+    const block_store::lease lease = store.store.open_lease();
+    for (shard_setup* setup : {&overlapped, &stepped}) {
+        REQUIRE(setup->add(0, new_request(successors(10, 6), setup->descriptors()), lease).has_value());
+        REQUIRE(setup->add(1, new_request({3}, setup->descriptors()), lease).has_value());
+        REQUIRE((setup->generate(plan({1}, {1})) == token_lists_type{{4}}));
+    }
+
+    const std::vector<token_lists_type> overlapped_tokens = overlapped.generate_together(
+        {plan({0, 1}, {4, 1}), plan({1, 0}, {1, 2})}
+    );
+    const token_lists_type first_stepped_tokens = stepped.generate(plan({0, 1}, {4, 1}));
+    const token_lists_type second_stepped_tokens = stepped.generate(plan({1, 0}, {1, 2}));
+
+    REQUIRE((overlapped_tokens[0] == first_stepped_tokens));
+    REQUIRE((overlapped_tokens[1] == second_stepped_tokens));
+    REQUIRE((overlapped_tokens[0] == token_lists_type{std::vector<std::int64_t>{}, {5}}));
+    REQUIRE((overlapped_tokens[1] == token_lists_type{{6}, {16}}));
+    for (const std::uint32_t request_slot : {0U, 1U}) {
+        REQUIRE((overlapped.decode(request_slot) == stepped.decode(request_slot)));
+        REQUIRE((overlapped.stored_state(request_slot) == stepped.stored_state(request_slot)));
+    }
+    for (shard_setup* setup : {&overlapped, &stepped}) {
+        setup->remove(0);
+        setup->remove(1);
+    }
 }
 
 }  // namespace pulsarlm::core::testing

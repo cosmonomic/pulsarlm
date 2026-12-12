@@ -50,7 +50,7 @@ engine_shape make_shape(std::size_t max_context_window) {
 std::vector<block_descriptor> make_descriptors(std::size_t first_layout_query_heads) {
     return std::vector<block_descriptor>{
         kv_block_descriptor{.bytes = 64, .layout_id = 0, .query_heads = first_layout_query_heads},
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 8},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 8},
         kv_block_descriptor{.bytes = 64, .layout_id = 2, .query_heads = 3},
     };
 }
@@ -138,7 +138,7 @@ class mass_setup {
     std::vector<mass_request> requests;
     std::vector<std::int64_t> layout_query_heads;
     request_table table;
-    step_change change;
+    queue_step_params queue_params;
     batch b;
     model_output output;
     at::Tensor kept_counts;
@@ -155,7 +155,7 @@ class mass_setup {
     : requests(step_requests),
       layout_query_heads(make_layout_query_heads(descriptors)),
       table(make_request_table(shape, descriptors, 0, at::kFloat, communicator(), device)),
-      change(make_step_change(shape, descriptors, size_bucket, device)) {
+      queue_params(make_padding_params(shape, descriptors, size_bucket, device)) {
         std::mt19937 generator(seed);
         for (std::int32_t request_slot = 0; request_slot < used_request_slots; request_slot++) {
             this->write_block_counts(request_slot, idle_block_counts);
@@ -165,16 +165,16 @@ class mass_setup {
             this->write_block_counts(request.request_slot, request.block_counts);
         }
         this->fill_accumulated_mass(generator);
-        this->write_change();
-        apply_step_change(this->table, this->change, c10::cuda::getCurrentCUDAStream());
-        this->b = make_batch(this->table, this->change, c10::cuda::getCurrentCUDAStream());
+        this->write_step_requests();
+        add_step_blocks(this->table, this->queue_params, c10::cuda::getCurrentCUDAStream());
+        this->b = make_batch(this->table, this->queue_params, c10::cuda::getCurrentCUDAStream());
         this->output = this->make_output(generator);
     }
 
     void run() {
         accumulate_mass(
             this->table,
-            this->change,
+            this->queue_params,
             this->b,
             this->output,
             this->kept_counts,
@@ -326,17 +326,13 @@ class mass_setup {
         assign(this->table.mass_norms.narrow(0, 0, used_request_slots), norms);
     }
 
-    void write_change() {
-        this->change.request_slots.fill_(scratch_request_slot);
-        this->change.appended_block_request_slots.fill_(scratch_request_slot);
-        this->change.replaced_block_request_slots.fill_(scratch_request_slot);
+    void write_step_requests() {
         std::vector<std::int32_t> kept(used_request_slots, 0);
         for (std::size_t r = 0; r < this->requests.size(); r++) {
             const mass_request& request = this->requests[r];
             const auto row = static_cast<std::int64_t>(r);
-            this->change.request_slots[row].fill_(request.request_slot);
-            this->change.input_token_counts[row].fill_(request.input_tokens);
-            this->change.written_block_counts[row].fill_(1);
+            this->queue_params.request_slots[row].fill_(request.request_slot);
+            this->queue_params.input_token_counts[row].fill_(request.input_tokens);
             kept[r] = request.kept_tokens;
         }
         this->kept_counts = at::tensor(kept).to(device);

@@ -5,6 +5,7 @@
 #include "pulsarlm/core/rejection_sampler.hpp"
 #include "pulsarlm/core/request_params_fixtures.hpp"
 #include "pulsarlm/core/request_table.hpp"
+#include "pulsarlm/core/step.hpp"
 #include "pulsarlm/engine_shape.hpp"
 #include "pulsarlm/model.hpp"
 
@@ -20,6 +21,7 @@
 #include <span>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pulsarlm::core::testing {
@@ -45,7 +47,7 @@ inline std::vector<block_descriptor> make_model_descriptors(model_layouts layout
     }
     if (layouts == model_layouts::kv_and_sliding_window) {
         descriptors.push_back(
-            sliding_window_block_descriptor{.bytes = block_bytes, .layout_id = 2, .window = successor_window}
+            sliding_window_block_descriptor{.bytes = block_bytes, .layout_id = 2, .window_size = successor_window}
         );
     }
     return descriptors;
@@ -71,6 +73,9 @@ class successor_model final : public pulsarlm::model {
      */
     successor_model(model_layouts layouts, std::size_t block_bytes)
     : descriptors(make_model_descriptors(layouts, block_bytes)) {}
+
+    explicit successor_model(std::vector<block_descriptor> descriptors)
+    : descriptors(std::move(descriptors)) {}
 
     std::span<const block_descriptor> block_descriptors() const override {
         return this->descriptors;
@@ -131,8 +136,29 @@ class list_recording_model final : public pulsarlm::model {
 };
 
 /*!
- * @brief A successor_model of one kv layout whose mass in column j of every block is mass_columns[j] and whose norm
- * in column j of every block is norm_columns[j].
+ * @return bool [sequence blocks], whether each block of b is a block of a request and starts at or before the RoPE
+ * position of the last input token of that request. The other blocks are after the page of the last input token of
+ * their request, or are padding.
+ */
+inline at::Tensor blocks_up_to_last_page(const batch& b) {
+    const std::int64_t requests = b.request_offsets.size(0) - 1;
+    const std::int64_t blocks = b.sequence_block_ptrs.size(0);
+    const at::Tensor list_ends = b.sequence_offsets.to(at::kLong).narrow(1, 1, requests).reshape({-1});
+    const at::Tensor block_ids = at::arange(blocks, list_ends.options());
+    const at::Tensor block_lists = at::searchsorted(list_ends, block_ids, false, true);
+    const at::Tensor inside_lists = block_lists.lt(list_ends.size(0));
+    const at::Tensor block_requests = at::remainder(block_lists.clamp_max(list_ends.size(0) - 1), requests);
+    const at::Tensor request_offsets = b.request_offsets.to(at::kLong);
+    const at::Tensor input_counts = request_offsets.narrow(0, 1, requests) - request_offsets.narrow(0, 0, requests);
+    const at::Tensor last_rope_positions = b.request_rope_positions + (input_counts - 1).clamp_min(0);
+    return inside_lists &
+        b.sequence_rope_positions.to(at::kLong).le(last_rope_positions.index_select(0, block_requests));
+}
+
+/*!
+ * @brief A successor_model of one kv layout whose mass in column j of every block up to the page of the last input
+ * token of its request is mass_columns[j] and whose norm in column j of such a block is norm_columns[j]. A block after
+ * that page has the mass 0 and the norm 0.
  *
  * The kv layout has one query head and is the first layout, so that column j of the block at index i of its segment
  * is entry i x max_decode_tokens + j of both sequence_mass and sequence_mass_norm.
@@ -155,9 +181,9 @@ class constant_mass_model final : public pulsarlm::model {
     model_output operator()(const batch& b, c10::cuda::CUDAStream stream) override {
         c10::cuda::CUDAStreamGuard guard(stream);
         model_output output = this->successor(b, stream);
-        const std::int64_t blocks = b.sequence_block_ptrs.size(0);
-        output.sequence_mass = this->mass_columns.repeat({blocks});
-        output.sequence_mass_norm = this->norm_columns.repeat({blocks});
+        const at::Tensor kept_blocks = blocks_up_to_last_page(b).unsqueeze(1);
+        output.sequence_mass = at::where(kept_blocks, this->mass_columns.unsqueeze(0), 0.0).reshape({-1});
+        output.sequence_mass_norm = at::where(kept_blocks, this->norm_columns.unsqueeze(0), 0.0).reshape({-1});
         return output;
     }
 
@@ -171,6 +197,7 @@ class constant_mass_model final : public pulsarlm::model {
  * @brief A successor_model of one kv layout with one query head whose mass of a block for one input token is the
  * mass weight of the token times the entry of page_masses at the page of the RoPE position of the block, and whose norm
  * is the weight times the entry of page_norms at that page.
+ * A block after the page of the last input token of its request has the mass 0 and the norm 0.
  *
  * Column j of a block of a request with at most max_decode_tokens input tokens contains the mass of input token j, and
  * column 0 of a block of a request with more input tokens contains the sum of the masses of all its input tokens, as
@@ -236,7 +263,9 @@ class page_mass_model final : public pulsarlm::model {
             block_requests = at::searchsorted(sequence_offsets.narrow(0, 1, requests), block_ids, false, true)
                                  .clamp_max(requests - 1);
         const at::Tensor block_weights = request_weights.index_select(0, block_requests) *
-            block_ids.lt(sequence_offsets.select(0, requests)).unsqueeze(1).to(at::kFloat);
+            (block_ids.lt(sequence_offsets.select(0, requests)) & blocks_up_to_last_page(b))
+                .unsqueeze(1)
+                .to(at::kFloat);
         const at::Tensor block_pages = at::div(b.sequence_rope_positions.to(at::kLong), this->page_size, "floor")
                                            .clamp(0, this->page_masses.size(0) - 1);
         output.sequence_mass = (this->page_masses.index_select(0, block_pages).unsqueeze(1) * block_weights)
@@ -348,6 +377,47 @@ template <typename element_type> std::vector<element_type> host_copy(const at::T
 }
 
 /*!
+ * @return The params of a step without requests and without new blocks on target. The tensors have the sizes that
+ * step_graph_set gives the size bucket size_bucket: ceil(size_bucket / shape.page_size) +
+ * shape.max_running_requests appended blocks for each layout that is no recurrent state layout, and 2 x
+ * shape.max_running_requests replaced blocks for each recurrent state layout. Every request slot names the scratch
+ * request slot, and every other entry is 0.
+ */
+inline queue_step_params make_padding_params(
+    const engine_shape& shape,
+    std::span<const block_descriptor> descriptors,
+    std::size_t size_bucket,
+    at::Device target
+) {
+    std::int64_t recurrent_state_layouts = 0;
+    for (const block_descriptor& descriptor : descriptors) {
+        if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor)) {
+            recurrent_state_layouts++;
+        }
+    }
+    const std::int64_t page_layouts = static_cast<std::int64_t>(descriptors.size()) - recurrent_state_layouts;
+    const auto requests = static_cast<std::int64_t>(shape.max_running_requests);
+    const auto bucket_pages = static_cast<std::int64_t>((size_bucket + shape.page_size - 1) / shape.page_size);
+    const std::int64_t appended_blocks = page_layouts * (bucket_pages + requests);
+    const std::int64_t replaced_blocks = 2 * recurrent_state_layouts * requests;
+    const std::int64_t scratch_request_slot = requests;
+    const at::TensorOptions int32_options = at::device(target).dtype(at::kInt);
+    const at::TensorOptions int64_options = at::device(target).dtype(at::kLong);
+    return queue_step_params{
+        .request_slots = at::full({requests}, scratch_request_slot, int32_options),
+        .input_token_counts = at::zeros({requests}, int32_options),
+        .prefill_tokens = at::zeros({static_cast<std::int64_t>(size_bucket)}, int64_options),
+        .appended_block_request_slots = at::full({appended_blocks}, scratch_request_slot, int32_options),
+        .appended_block_layouts = at::zeros({appended_blocks}, int32_options),
+        .appended_block_offsets = at::zeros({appended_blocks}, int32_options),
+        .appended_block_ptrs = at::zeros({appended_blocks}, int64_options),
+        .replaced_block_request_slots = at::full({replaced_blocks}, scratch_request_slot, int32_options),
+        .replaced_block_indices = at::zeros({replaced_blocks}, int32_options),
+        .replaced_block_ptrs = at::zeros({replaced_blocks}, int64_options),
+    };
+}
+
+/*!
  * @return A table on target whose tensors contain the values of the tensors of table. When target is a GPU, the params
  * of the table on target contain the values of table.params. Otherwise the table on target has no params.
  */
@@ -387,6 +457,7 @@ inline request_table copy_table(const request_table& table, at::Device target) {
         .layout_head_offsets = copy(table.layout_head_offsets),
         .recurrent_layout_offsets = copy(table.recurrent_layout_offsets),
         .sliding_window_layouts = copy(table.sliding_window_layouts),
+        .sliding_window_sizes = copy(table.sliding_window_sizes),
         .layout_kinds = copy(table.layout_kinds),
         .followed_layouts = copy(table.followed_layouts),
         .replica_layout_indices = copy(table.replica_layout_indices),
@@ -423,6 +494,7 @@ inline std::vector<at::Tensor> table_fields(const request_table& table) {
         table.layout_head_offsets,
         table.recurrent_layout_offsets,
         table.sliding_window_layouts,
+        table.sliding_window_sizes,
         table.layout_kinds,
         table.followed_layouts,
         table.replica_layout_indices,

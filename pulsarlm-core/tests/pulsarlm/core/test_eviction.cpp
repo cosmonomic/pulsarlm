@@ -943,7 +943,7 @@ TEST_CASE("a sliding window layout loses no block and a recurrent state layout s
     }
     const std::vector<block_descriptor> descriptors{
         kv_layout(0, 1),
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 8},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 8},
         recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2},
     };
     request_table table = make_table(descriptors, communicator());
@@ -968,7 +968,7 @@ TEST_CASE(
     }
     const std::vector<block_descriptor> descriptors{
         kv_layout(0, 1),
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 32},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 32},
     };
     request_table table = make_table(descriptors, communicator());
     set_two_evicting_kv_layouts(table, descriptors);
@@ -1329,7 +1329,7 @@ TEST_CASE("a follower of a sliding window layout keeps a block while the sliding
     }
     const std::vector<block_descriptor> descriptors{
         kv_layout(0, 1),
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 8},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 8},
         index_key_block_descriptor{.bytes = 64, .layout_id = 2, .followed_layout_ids = {1}},
     };
     request_table table = make_table(descriptors, communicator());

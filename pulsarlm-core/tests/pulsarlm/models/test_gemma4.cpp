@@ -536,7 +536,7 @@ std::vector<expected_layout> check_descriptors(
             const std::size_t bytes = tensor_bytes(page_size * count * head_dim, dtype);
             CHECK(window->bytes == block_offsets({bytes, bytes})[2]);
             CHECK(window->layout_id == base + static_cast<std::uint32_t>((count - 1) * n_kv + first_kv_head));
-            CHECK(window->window == static_cast<std::size_t>(config.sliding_window));
+            CHECK(window->window_size == static_cast<std::size_t>(config.sliding_window));
             layouts.push_back(expected_layout{.layer = layer, .first_kv_head = first_kv_head, .kv_heads = count});
             index++;
         } else {

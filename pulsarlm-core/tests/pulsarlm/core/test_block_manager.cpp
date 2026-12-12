@@ -30,11 +30,8 @@ namespace {
 using core::block_manager;
 using io_error_type = block_store::block_store_io_error;
 using add_result_type = std::expected<void, std::variant<block_manager::allocation_error, io_error_type>>;
-using grow_result_type = std::expected<void, block_manager::allocation_error>;
+using allocation_result_type = std::expected<block_manager::new_block_list, block_manager::allocation_error>;
 using store_result_type = std::expected<void, io_error_type>;
-using digest_lists_type = std::vector<std::vector<digest>>;
-using change_list_type = std::vector<block_manager::request_change>;
-using lease_list_type = std::vector<std::reference_wrapper<const block_store::lease>>;
 
 constexpr std::size_t page_size = 4;
 constexpr std::size_t max_decode_tokens = 2;
@@ -175,31 +172,59 @@ task<bool> stored_block_contains_only(
     co_return read.has_value() && at::all(destination == value).item<bool>();
 }
 
-change_list_type changes(const digest_lists_type& digests) {
-    change_list_type result;
-    for (const std::vector<digest>& page_digests : digests) {
-        result.push_back(block_manager::request_change{.completed_page_digests = page_digests, .kept_block_ptrs = {}});
-    }
-    return result;
+/*!
+ * @return The blocks of one call of allocate_step_blocks for the request id with the bound bound and input_token_count
+ * input tokens, which fits.
+ */
+block_manager::new_block_list allocate_one(
+    block_manager& manager,
+    block_manager::request_id_type id,
+    std::uint64_t bound,
+    std::uint64_t input_token_count
+) {
+    const std::vector<block_manager::request_id_type> ids{id};
+    const std::vector<std::uint64_t> bounds{bound};
+    const std::vector<std::uint64_t> input_token_counts{input_token_count};
+    allocation_result_type allocated = manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    REQUIRE(allocated.has_value());
+    return std::move(*allocated);
 }
 
-lease_list_type same_lease(const block_store::lease& lease, std::size_t requests) {
-    return lease_list_type(requests, std::cref(lease));
+/*!
+ * @brief Calls complete_step for a step of the request id that completed the pages of digests, removed no sliding
+ * window block and evicted nothing.
+ */
+void complete_one(
+    block_manager& manager,
+    block_manager::request_id_type id,
+    const block_store::lease& lease,
+    std::span<const digest> digests
+) {
+    manager.complete_step({
+        .request_id = id,
+        .lease = lease,
+        .completed_page_digests = digests,
+        .dropped_block_counts = {},
+        .kept_block_ptrs = {},
+    });
 }
 
-block_manager::work_type completing(digest_lists_type digests) {
-    return [digests = std::move(digests)](const block_manager::new_block_list&) -> task<change_list_type> {
-        co_return changes(digests);
-    };
-}
-
-block_manager::work_type
-completing_and_recording(digest_lists_type digests, std::optional<block_manager::new_block_list>& seen) {
-    return
-        [digests = std::move(digests), &seen](const block_manager::new_block_list& blocks) -> task<change_list_type> {
-            seen = blocks;
-            co_return changes(digests);
-        };
+/*!
+ * @brief Runs allocate_step_blocks and complete_step for one step of the request id at the history position
+ * history_position with input_token_count input tokens that completes the pages of digests.
+ * @return The blocks of the call of allocate_step_blocks.
+ */
+block_manager::new_block_list step_one(
+    block_manager& manager,
+    block_manager::request_id_type id,
+    const block_store::lease& lease,
+    std::uint64_t history_position,
+    std::uint64_t input_token_count,
+    const std::vector<digest>& digests
+) {
+    block_manager::new_block_list blocks = allocate_one(manager, id, history_position, input_token_count);
+    complete_one(manager, id, lease, digests);
+    return blocks;
 }
 
 void run(task<void> body) {
@@ -248,28 +273,6 @@ task<void> add_empty(block_manager& manager, block_manager::request_id_type id, 
     REQUIRE(added.has_value());
 }
 
-task<void> grow_one(
-    block_manager& manager,
-    block_manager::request_id_type id,
-    const block_store::lease& lease,
-    std::uint64_t history_position,
-    std::uint64_t input_token_count,
-    digest_lists_type digests
-) {
-    const std::vector<block_manager::request_id_type> ids{id};
-    const lease_list_type leases = same_lease(lease, 1);
-    const std::vector<std::uint64_t> history_positions{history_position};
-    const std::vector<std::uint64_t> input_token_counts{input_token_count};
-    const grow_result_type grown = co_await manager.grow_requests(
-        ids,
-        leases,
-        history_positions,
-        input_token_counts,
-        completing(std::move(digests))
-    );
-    REQUIRE(grown.has_value());
-}
-
 task<void> request_without_state(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
@@ -289,7 +292,7 @@ task<void> request_without_state(manager_fixture& f) {
 task<void> hot_keys_read_nothing(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
-    co_await grow_one(f.manager, 1, a, 0, 4, {{page_digest(1)}});
+    step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
     const core::block_cache::statistics_type before = f.manager.statistics();
 
     const std::vector<std::vector<block_key>> lists = page_keys(1);
@@ -436,54 +439,88 @@ task<void> add_that_does_not_fit(manager_fixture& f) {
     REQUIRE(store_reads(f.front) == 0);
 }
 
-task<void> growth_appends_page_blocks(manager_fixture& f) {
+task<void> step_blocks_append_page_blocks(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
     co_await add_empty(f.manager, 2, a);
 
-    std::optional<block_manager::new_block_list> seen;
     const std::vector<block_manager::request_id_type> ids{1, 2};
-    const std::vector<std::uint64_t> history_positions{0, 0};
+    const std::vector<std::uint64_t> bounds{0, 0};
     const std::vector<std::uint64_t> input_token_counts{6, 3};
-    const grow_result_type grown = co_await f.manager.grow_requests(
-        ids,
-        same_lease(a, ids.size()),
-        history_positions,
-        input_token_counts,
-        completing_and_recording({{}, {}}, seen)
-    );
-    REQUIRE(grown.has_value());
-    REQUIRE(seen.has_value());
-    REQUIRE((seen->appended_request_indices == std::vector<std::uint32_t>{0, 0, 0, 0, 0, 0, 1, 1, 1}));
-    REQUIRE((seen->appended_layout_indices == std::vector<std::uint32_t>{0, 1, 3, 0, 1, 3, 0, 1, 3}));
-    REQUIRE((seen->appended_pages == std::vector<std::uint64_t>{0, 0, 0, 1, 1, 1, 0, 0, 0}));
-    const std::vector<std::int64_t>& appended = seen->appended_block_ptrs;
+    const allocation_result_type allocated = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    REQUIRE(allocated.has_value());
+    REQUIRE((allocated->appended_request_indices == std::vector<std::uint32_t>{0, 0, 0, 0, 0, 0, 1, 1, 1}));
+    REQUIRE((allocated->appended_layout_indices == std::vector<std::uint32_t>{0, 1, 3, 0, 1, 3, 0, 1, 3}));
+    REQUIRE((allocated->appended_pages == std::vector<std::uint64_t>{0, 0, 0, 1, 1, 1, 0, 0, 0}));
+    const std::vector<std::int64_t>& appended = allocated->appended_block_ptrs;
     REQUIRE((ptrs(f.manager, 1, kv_layout) == std::vector<std::int64_t>{appended[0], appended[3]}));
     REQUIRE((ptrs(f.manager, 1, wide_kv_layout) == std::vector<std::int64_t>{appended[1], appended[4]}));
     REQUIRE((ptrs(f.manager, 1, hidden_layout) == std::vector<std::int64_t>{appended[2], appended[5]}));
     REQUIRE((ptrs(f.manager, 2, kv_layout) == std::vector<std::int64_t>{appended[6]}));
     REQUIRE((ptrs(f.manager, 2, wide_kv_layout) == std::vector<std::int64_t>{appended[7]}));
     REQUIRE((ptrs(f.manager, 2, hidden_layout) == std::vector<std::int64_t>{appended[8]}));
+    complete_one(f.manager, 1, a, {});
+    complete_one(f.manager, 2, a, {});
     for (const std::uint32_t layout : page_layouts) {
         REQUIRE((keys(f.manager, 1, layout) == std::vector<std::optional<block_key>>(2)));
     }
 
-    std::optional<block_manager::new_block_list> second_seen;
-    const std::vector<block_manager::request_id_type> second_ids{2};
-    const std::vector<std::uint64_t> second_history_positions{3};
-    const std::vector<std::uint64_t> second_input_token_counts{1};
-    const grow_result_type second = co_await f.manager.grow_requests(
-        second_ids,
-        same_lease(a, second_ids.size()),
-        second_history_positions,
-        second_input_token_counts,
-        completing_and_recording({{}}, second_seen)
-    );
-    REQUIRE(second.has_value());
-    REQUIRE(second_seen.has_value());
-    REQUIRE(second_seen->appended_block_ptrs.empty());
-    REQUIRE(second_seen->appended_request_indices.empty());
+    const block_manager::new_block_list second = step_one(f.manager, 2, a, 3, 1, {});
+    REQUIRE(second.appended_block_ptrs.empty());
+    REQUIRE(second.appended_request_indices.empty());
     REQUIRE((ptrs(f.manager, 2, kv_layout) == std::vector<std::int64_t>{appended[6]}));
+}
+
+task<void> bound_allocates_up_to_its_last_page(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    co_await add_empty(f.manager, 1, a);
+
+    const block_manager::new_block_list first = allocate_one(f.manager, 1, 3, 2);
+    const block_manager::new_block_list second = allocate_one(f.manager, 1, 9, 2);
+    const block_manager::new_block_list third = allocate_one(f.manager, 1, 5, 2);
+
+    REQUIRE((first.appended_pages == std::vector<std::uint64_t>{0, 0, 0, 1, 1, 1}));
+    REQUIRE((second.appended_pages == std::vector<std::uint64_t>{2, 2, 2}));
+    REQUIRE(third.appended_block_ptrs.empty());
+    REQUIRE(
+        (ptrs(f.manager, 1, kv_layout) ==
+         std::vector<std::int64_t>{
+             first.appended_block_ptrs[0],
+             first.appended_block_ptrs[3],
+             second.appended_block_ptrs[0]
+         })
+    );
+    for (std::size_t step = 0; step < 3; step++) {
+        complete_one(f.manager, 1, a, {});
+    }
+    for (const std::uint32_t layout : page_layouts) {
+        REQUIRE(f.manager.block_ptrs(1, layout).size() == 3);
+        REQUIRE((keys(f.manager, 1, layout) == std::vector<std::optional<block_key>>(3)));
+    }
+}
+
+task<void> call_with_allocated_pages_allocates_no_page_block(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    co_await add_empty(f.manager, 1, a);
+    step_one(f.manager, 1, a, 0, 6, {page_digest(1)});
+    const std::vector<std::vector<std::int64_t>> lists_before{
+        ptrs(f.manager, 1, kv_layout),
+        ptrs(f.manager, 1, wide_kv_layout),
+        ptrs(f.manager, 1, hidden_layout),
+    };
+    const core::block_cache::statistics_type before = f.manager.statistics();
+
+    const block_manager::new_block_list blocks = allocate_one(f.manager, 1, 6, 1);
+
+    REQUIRE(blocks.appended_block_ptrs.empty());
+    REQUIRE(blocks.appended_pages.empty());
+    REQUIRE(f.manager.statistics().allocations[0] == before.allocations[0]);
+    REQUIRE(f.manager.statistics().allocations[1] == before.allocations[1]);
+    REQUIRE(f.manager.statistics().allocations[3] == before.allocations[3]);
+    complete_one(f.manager, 1, a, {});
+    REQUIRE((ptrs(f.manager, 1, kv_layout) == lists_before[0]));
+    REQUIRE((ptrs(f.manager, 1, wide_kv_layout) == lists_before[1]));
+    REQUIRE((ptrs(f.manager, 1, hidden_layout) == lists_before[2]));
 }
 
 task<void> page_end_gets_pending_blocks(manager_fixture& f) {
@@ -491,40 +528,52 @@ task<void> page_end_gets_pending_blocks(manager_fixture& f) {
     co_await add_empty(f.manager, 1, a);
     co_await add_empty(f.manager, 2, a);
 
-    std::optional<block_manager::new_block_list> seen;
-    std::vector<std::int64_t> recurrent_list_during_work;
-    block_manager& manager = f.manager;
     const std::vector<block_manager::request_id_type> ids{1, 2};
-    const std::vector<std::uint64_t> history_positions{0, 0};
+    const std::vector<std::uint64_t> bounds{0, 0};
     const std::vector<std::uint64_t> input_token_counts{3, 4};
-    const grow_result_type grown = co_await f.manager.grow_requests(
-        ids,
-        same_lease(a, ids.size()),
-        history_positions,
-        input_token_counts,
-        [&seen,
-         &recurrent_list_during_work,
-         &manager](const block_manager::new_block_list& blocks) -> task<change_list_type> {
-            seen = blocks;
-            recurrent_list_during_work = ptrs(manager, 2, recurrent_layout);
-            co_return changes({{}, {}});
-        }
-    );
-    REQUIRE(grown.has_value());
-    REQUIRE(seen.has_value());
-    REQUIRE((seen->pending_request_indices == std::vector<std::uint32_t>{1}));
-    REQUIRE((seen->pending_layout_indices == std::vector<std::uint32_t>{2}));
-    REQUIRE(seen->pending_block_ptrs.size() == 1);
-    REQUIRE(seen->pending_block_ptrs[0] != 0);
-    REQUIRE(recurrent_list_during_work.size() == max_decode_tokens);
-    REQUIRE(recurrent_list_during_work[0] != seen->pending_block_ptrs[0]);
-    REQUIRE(recurrent_list_during_work[1] != seen->pending_block_ptrs[0]);
+    const allocation_result_type allocated = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    REQUIRE(allocated.has_value());
+    const std::vector<std::int64_t> recurrent_list_before_completion = ptrs(f.manager, 2, recurrent_layout);
+    complete_one(f.manager, 1, a, {});
+    complete_one(f.manager, 2, a, {});
+
+    REQUIRE((allocated->pending_request_indices == std::vector<std::uint32_t>{1}));
+    REQUIRE((allocated->pending_layout_indices == std::vector<std::uint32_t>{2}));
+    REQUIRE(allocated->pending_block_ptrs.size() == 1);
+    REQUIRE(allocated->pending_block_ptrs[0] != 0);
+    REQUIRE(recurrent_list_before_completion.size() == max_decode_tokens);
+    REQUIRE(recurrent_list_before_completion[0] != allocated->pending_block_ptrs[0]);
+    REQUIRE(recurrent_list_before_completion[1] != allocated->pending_block_ptrs[0]);
+}
+
+task<void> bound_decides_pending_blocks(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    co_await add_empty(f.manager, 1, a);
+    step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
+    const core::block_cache::statistics_type before = f.manager.statistics();
+
+    const block_manager::new_block_list middle = allocate_one(f.manager, 1, 5, 2);
+    const core::block_cache::statistics_type after_middle = f.manager.statistics();
+    complete_one(f.manager, 1, a, {});
+    const block_manager::new_block_list reaching_end = allocate_one(f.manager, 1, 6, 2);
+    complete_one(f.manager, 1, a, {});
+    const block_manager::new_block_list bound_reaching_end = allocate_one(f.manager, 1, 7, 1);
+    complete_one(f.manager, 1, a, {});
+
+    REQUIRE(middle.pending_block_ptrs.empty());
+    REQUIRE(after_middle.allocations[2] == before.allocations[2]);
+    REQUIRE(after_middle.failed_allocations[2] == before.failed_allocations[2]);
+    REQUIRE(after_middle.cache_hits[2] == before.cache_hits[2]);
+    REQUIRE(after_middle.referenced_blocks == before.referenced_blocks + 3);
+    REQUIRE((reaching_end.pending_layout_indices == std::vector<std::uint32_t>{2}));
+    REQUIRE((bound_reaching_end.pending_layout_indices == std::vector<std::uint32_t>{2}));
+    REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(1, recurrent_layout));
 }
 
 task<void> completed_page_gets_keys(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
-    co_await grow_one(f.manager, 1, a, 0, 4, {{page_digest(1)}});
+    step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
     for (const std::uint32_t layout : page_layouts) {
         REQUIRE((keys(f.manager, 1, layout) == std::vector<std::optional<block_key>>{key(1, layout)}));
     }
@@ -543,37 +592,16 @@ task<void> pending_block_becomes_state_block(manager_fixture& f) {
     co_await add_empty(f.manager, 1, a);
     const std::vector<std::int64_t> step_blocks = ptrs(f.manager, 1, recurrent_layout);
 
-    std::optional<block_manager::new_block_list> first_seen;
-    const std::vector<block_manager::request_id_type> ids{1};
-    const std::vector<std::uint64_t> first_history_positions{0};
-    const std::vector<std::uint64_t> first_input_token_counts{4};
-    const grow_result_type first = co_await f.manager.grow_requests(
-        ids,
-        same_lease(a, ids.size()),
-        first_history_positions,
-        first_input_token_counts,
-        completing_and_recording({{page_digest(1)}}, first_seen)
-    );
-    REQUIRE(first.has_value());
-    const std::int64_t first_pending = first_seen->pending_block_ptrs.at(0);
+    const block_manager::new_block_list first = step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
+    const std::int64_t first_pending = first.pending_block_ptrs.at(0);
     REQUIRE((
         ptrs(f.manager, 1, recurrent_layout) == std::vector<std::int64_t>{step_blocks[0], step_blocks[1], first_pending}
     ));
     REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(1, recurrent_layout));
 
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
-    std::optional<block_manager::new_block_list> second_seen;
-    const std::vector<std::uint64_t> second_history_positions{4};
-    const std::vector<std::uint64_t> second_input_token_counts{4};
-    const grow_result_type second = co_await f.manager.grow_requests(
-        ids,
-        same_lease(a, ids.size()),
-        second_history_positions,
-        second_input_token_counts,
-        completing_and_recording({{page_digest(2)}}, second_seen)
-    );
-    REQUIRE(second.has_value());
-    const std::int64_t second_pending = second_seen->pending_block_ptrs.at(0);
+    const block_manager::new_block_list second = step_one(f.manager, 1, a, 4, 4, {page_digest(2)});
+    const std::int64_t second_pending = second.pending_block_ptrs.at(0);
     REQUIRE(second_pending != first_pending);
     REQUIRE(
         (ptrs(f.manager, 1, recurrent_layout) ==
@@ -589,23 +617,11 @@ task<void> no_digest_releases_pending_block(manager_fixture& f) {
     co_await add_empty(f.manager, 1, a);
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
 
-    std::size_t referenced_during_work = 0;
-    block_manager& manager = f.manager;
-    const std::vector<block_manager::request_id_type> ids{1};
-    const std::vector<std::uint64_t> history_positions{0};
-    const std::vector<std::uint64_t> input_token_counts{4};
-    const grow_result_type grown = co_await f.manager.grow_requests(
-        ids,
-        same_lease(a, ids.size()),
-        history_positions,
-        input_token_counts,
-        [&referenced_during_work, &manager](const block_manager::new_block_list&) -> task<change_list_type> {
-            referenced_during_work = manager.statistics().referenced_blocks;
-            co_return changes({{}});
-        }
-    );
-    REQUIRE(grown.has_value());
-    REQUIRE(referenced_during_work == referenced_before + page_layouts.size() + 1);
+    allocate_one(f.manager, 1, 0, 4);
+    const std::size_t referenced_before_completion = f.manager.statistics().referenced_blocks;
+    complete_one(f.manager, 1, a, {});
+
+    REQUIRE(referenced_before_completion == referenced_before + page_layouts.size() + 1);
     REQUIRE(f.manager.statistics().referenced_blocks == referenced_before + page_layouts.size());
     for (const std::uint32_t layout : page_layouts) {
         REQUIRE(f.manager.block_ptrs(1, layout).size() == 1);
@@ -614,7 +630,7 @@ task<void> no_digest_releases_pending_block(manager_fixture& f) {
     REQUIRE(f.manager.block_ptrs(1, recurrent_layout).size() == max_decode_tokens);
 }
 
-task<void> growth_that_does_not_fit(manager_fixture& f) {
+task<void> allocation_that_does_not_fit(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
     co_await add_empty(f.manager, 2, a);
@@ -622,23 +638,12 @@ task<void> growth_that_does_not_fit(manager_fixture& f) {
     const std::vector<std::int64_t> second_step_blocks = ptrs(f.manager, 2, recurrent_layout);
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
 
-    bool work_ran = false;
     const std::vector<block_manager::request_id_type> ids{1, 2};
-    const std::vector<std::uint64_t> history_positions{0, 0};
+    const std::vector<std::uint64_t> bounds{0, 0};
     const std::vector<std::uint64_t> input_token_counts{4, 25 * page_size};
-    const grow_result_type grown = co_await f.manager.grow_requests(
-        ids,
-        same_lease(a, ids.size()),
-        history_positions,
-        input_token_counts,
-        [&work_ran](const block_manager::new_block_list&) -> task<change_list_type> {
-            work_ran = true;
-            co_return changes({{}, {}});
-        }
-    );
-    REQUIRE(!grown.has_value());
-    REQUIRE(grown.error().cause == block_manager::allocation_error::cause_type::no_free_block);
-    REQUIRE(!work_ran);
+    const allocation_result_type failed = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    REQUIRE(!failed.has_value());
+    REQUIRE(failed.error().cause == block_manager::allocation_error::cause_type::no_free_block);
     REQUIRE(f.manager.statistics().referenced_blocks == referenced_before);
     for (const std::uint32_t layout : page_layouts) {
         REQUIRE(f.manager.block_ptrs(1, layout).empty());
@@ -647,84 +652,61 @@ task<void> growth_that_does_not_fit(manager_fixture& f) {
     REQUIRE((ptrs(f.manager, 1, recurrent_layout) == first_step_blocks));
     REQUIRE((ptrs(f.manager, 2, recurrent_layout) == second_step_blocks));
 
-    std::optional<block_manager::new_block_list> seen;
-    const std::vector<block_manager::request_id_type> later_ids{1};
-    const std::vector<std::uint64_t> later_history_positions{0};
-    const std::vector<std::uint64_t> later_input_token_counts{4};
-    const grow_result_type later = co_await f.manager.grow_requests(
-        later_ids,
-        same_lease(a, later_ids.size()),
-        later_history_positions,
-        later_input_token_counts,
-        completing_and_recording({{}}, seen)
-    );
-    REQUIRE(later.has_value());
-    REQUIRE((seen->appended_pages == std::vector<std::uint64_t>{0, 0, 0}));
+    const block_manager::new_block_list later = step_one(f.manager, 1, a, 0, 4, {});
+    REQUIRE((later.appended_pages == std::vector<std::uint64_t>{0, 0, 0}));
 }
 
-task<void> overlapping_growths_settle_in_order(manager_fixture& f) {
+task<void> overlapping_steps_complete_in_order(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
 
-    event first_release;
-    event second_release;
-    std::optional<block_manager::new_block_list> first_seen;
-    std::optional<block_manager::new_block_list> second_seen;
-    const std::vector<block_manager::request_id_type> ids{1};
-    const std::vector<std::uint64_t> first_history_positions{0};
-    const std::vector<std::uint64_t> second_history_positions{4};
-    const std::vector<std::uint64_t> input_token_counts{4};
-    const lease_list_type leases = same_lease(a, 1);
+    const block_manager::new_block_list first = allocate_one(f.manager, 1, 0, 4);
+    const block_manager::new_block_list second = allocate_one(f.manager, 1, 4, 4);
+    REQUIRE((first.appended_pages == std::vector<std::uint64_t>{0, 0, 0}));
+    REQUIRE((second.appended_pages == std::vector<std::uint64_t>{1, 1, 1}));
+    REQUIRE(first.pending_block_ptrs.size() == 1);
+    REQUIRE(second.pending_block_ptrs.size() == 1);
 
-    shared_task<grow_result_type> first = event_loop::current()->spawn(f.manager.grow_requests(
-        ids,
-        leases,
-        first_history_positions,
-        input_token_counts,
-        [&first_release, &first_seen](const block_manager::new_block_list& blocks) -> task<change_list_type> {
-            first_seen = blocks;
-            co_await first_release;
-            co_return changes({{page_digest(1)}});
-        }
-    ));
-    co_await yield();
-    shared_task<grow_result_type> second = event_loop::current()->spawn(f.manager.grow_requests(
-        ids,
-        leases,
-        second_history_positions,
-        input_token_counts,
-        [&second_release, &second_seen](const block_manager::new_block_list& blocks) -> task<change_list_type> {
-            second_seen = blocks;
-            co_await second_release;
-            co_return changes({{page_digest(2)}});
-        }
-    ));
-    co_await yield();
-
-    REQUIRE(first_seen.has_value());
-    REQUIRE(second_seen.has_value());
-    REQUIRE((first_seen->appended_pages == std::vector<std::uint64_t>{0, 0, 0}));
-    REQUIRE((second_seen->appended_pages == std::vector<std::uint64_t>{1, 1, 1}));
-    REQUIRE(first_seen->pending_block_ptrs.size() == 1);
-    REQUIRE(second_seen->pending_block_ptrs.size() == 1);
-
-    first_release.set();
-    const grow_result_type first_result = co_await first;
-    REQUIRE(first_result.has_value());
-    second_release.set();
-    const grow_result_type second_result = co_await second;
-    REQUIRE(second_result.has_value());
+    complete_one(f.manager, 1, a, std::vector<digest>{page_digest(1)});
+    complete_one(f.manager, 1, a, std::vector<digest>{page_digest(2)});
 
     for (const std::uint32_t layout : page_layouts) {
         const std::vector<std::optional<block_key>> expected{key(1, layout), key(2, layout)};
         REQUIRE((keys(f.manager, 1, layout) == expected));
     }
     REQUIRE(ptrs(f.manager, 1, recurrent_layout).size() == max_decode_tokens + 1);
-    REQUIRE(ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens] == second_seen->pending_block_ptrs[0]);
+    REQUIRE(ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens] == second.pending_block_ptrs[0]);
     REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(2, recurrent_layout));
 }
 
-task<void> fill_new_blocks(const block_manager::new_block_list& blocks, const std::vector<block_descriptor>& layouts) {
+task<void> overlapping_steps_key_or_release_their_own_pending_blocks(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    co_await add_empty(f.manager, 1, a);
+    step_one(f.manager, 1, a, 0, 2, {});
+    const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
+
+    const block_manager::new_block_list first = allocate_one(f.manager, 1, 2, 2);
+    const block_manager::new_block_list second = allocate_one(f.manager, 1, 4, 2);
+    REQUIRE(first.pending_block_ptrs.size() == 1);
+    REQUIRE(second.pending_block_ptrs.size() == 1);
+    REQUIRE(first.pending_block_ptrs[0] != second.pending_block_ptrs[0]);
+    REQUIRE(f.manager.statistics().referenced_blocks == referenced_before + page_layouts.size() + 2);
+
+    complete_one(f.manager, 1, a, {});
+    REQUIRE(f.manager.statistics().referenced_blocks == referenced_before + page_layouts.size() + 1);
+    REQUIRE(ptrs(f.manager, 1, recurrent_layout).size() == max_decode_tokens);
+    complete_one(f.manager, 1, a, std::vector<digest>{page_digest(1)});
+
+    REQUIRE(f.manager.statistics().referenced_blocks == referenced_before + page_layouts.size() + 1);
+    REQUIRE(ptrs(f.manager, 1, recurrent_layout).size() == max_decode_tokens + 1);
+    REQUIRE(ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens] == second.pending_block_ptrs[0]);
+    REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(1, recurrent_layout));
+    for (const std::uint32_t layout : page_layouts) {
+        REQUIRE((keys(f.manager, 1, layout) == std::vector<std::optional<block_key>>{key(1, layout), std::nullopt}));
+    }
+}
+
+void fill_new_blocks(const block_manager::new_block_list& blocks, const std::vector<block_descriptor>& layouts) {
     for (std::size_t i = 0; i < blocks.appended_block_ptrs.size(); i++) {
         const std::uint32_t layout_index = blocks.appended_layout_indices[i];
         const std::uint32_t layout_id = std::visit(
@@ -740,32 +722,27 @@ task<void> fill_new_blocks(const block_manager::new_block_list& blocks, const st
     for (const std::int64_t ptr : blocks.pending_block_ptrs) {
         core::testing::fill(static_cast<std::uintptr_t>(ptr), layout_bytes(recurrent_layout), 0x20 + recurrent_layout);
     }
-    co_return;
 }
 
-block_manager::work_type
-filling_and_completing(const std::vector<block_descriptor>& layouts, digest_lists_type digests) {
-    return [&layouts,
-            digests = std::move(digests)](const block_manager::new_block_list& blocks) -> task<change_list_type> {
-        co_await fill_new_blocks(blocks, layouts);
-        co_return changes(digests);
-    };
+/*!
+ * @brief Runs one step of request 1 at the history position 0 with input_token_count input tokens that fills every new
+ * block with 0x20 plus its layout id and completes the pages of digests.
+ */
+void fill_and_complete(
+    manager_fixture& f,
+    const block_store::lease& lease,
+    std::uint64_t input_token_count,
+    const std::vector<digest>& digests
+) {
+    const block_manager::new_block_list blocks = allocate_one(f.manager, 1, 0, input_token_count);
+    fill_new_blocks(blocks, f.layouts);
+    complete_one(f.manager, 1, lease, digests);
 }
 
 task<void> store_blocks_writes_each_block_once(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
-    const std::vector<block_manager::request_id_type> ids{1};
-    const std::vector<std::uint64_t> history_positions{0};
-    const std::vector<std::uint64_t> input_token_counts{6};
-    const grow_result_type grown = co_await f.manager.grow_requests(
-        ids,
-        same_lease(a, ids.size()),
-        history_positions,
-        input_token_counts,
-        filling_and_completing(f.layouts, {{page_digest(1)}})
-    );
-    REQUIRE(grown.has_value());
+    fill_and_complete(f, a, 6, {page_digest(1)});
 
     const block_store::statistics_type before = f.front.statistics();
     const store_result_type stored = co_await f.manager.store_blocks(1, a, std::stop_token{});
@@ -786,10 +763,35 @@ task<void> store_blocks_writes_each_block_once(manager_fixture& f) {
     }
 }
 
+task<void> store_and_remove_after_blocks_ahead(manager_fixture& f) {
+    const block_store::lease a = f.front.open_lease();
+    const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
+    co_await add_empty(f.manager, 1, a);
+    fill_and_complete(f, a, 4, {page_digest(1)});
+    const block_manager::new_block_list ahead = allocate_one(f.manager, 1, 4, 6);
+    fill_new_blocks(ahead, f.layouts);
+    complete_one(f.manager, 1, a, {});
+    REQUIRE((ahead.appended_pages == std::vector<std::uint64_t>{1, 1, 1, 2, 2, 2}));
+
+    const block_store::statistics_type before = f.front.statistics();
+    const store_result_type stored = co_await f.manager.store_blocks(1, a, std::stop_token{});
+    REQUIRE(stored.has_value());
+    REQUIRE(f.front.statistics().block_writes == before.block_writes + 4);
+    for (const std::uint32_t layout : page_layouts) {
+        REQUIRE(
+            (keys(f.manager, 1, layout) ==
+             std::vector<std::optional<block_key>>{key(1, layout), std::nullopt, std::nullopt})
+        );
+    }
+
+    f.manager.remove_request(1);
+    REQUIRE(f.manager.statistics().referenced_blocks == referenced_before);
+}
+
 task<void> failed_store_is_written_later(block_manager& manager, block_store& store, const block_store& front) {
     const block_store::lease a = store.open_lease();
     co_await add_empty(manager, 1, a);
-    co_await grow_one(manager, 1, a, 0, 4, {{page_digest(1)}});
+    step_one(manager, 1, a, 0, 4, {page_digest(1)});
 
     const std::uint64_t writes_before = front.statistics().block_writes;
     const store_result_type refused = co_await manager.store_blocks(1, a, std::stop_token{});
@@ -807,7 +809,7 @@ task<void> removed_request_releases_blocks(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
     co_await add_empty(f.manager, 1, a);
-    co_await grow_one(f.manager, 1, a, 0, 4, {{page_digest(1)}});
+    step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
     std::vector<std::vector<std::int64_t>> page_ptrs;
     for (const std::uint32_t layout : page_layouts) {
         page_ptrs.push_back(ptrs(f.manager, 1, layout));
@@ -833,40 +835,18 @@ task<void> same_page_in_two_requests(manager_fixture& f) {
     co_await add_empty(f.manager, 2, a);
     const core::block_cache::statistics_type before = f.manager.statistics();
 
-    std::optional<block_manager::new_block_list> first_seen;
-    std::optional<block_manager::new_block_list> second_seen;
-    const std::vector<block_manager::request_id_type> first_ids{1};
-    const std::vector<block_manager::request_id_type> second_ids{2};
-    const std::vector<std::uint64_t> history_positions{0};
-    const std::vector<std::uint64_t> input_token_counts{4};
-    const grow_result_type first = co_await f.manager.grow_requests(
-        first_ids,
-        same_lease(a, first_ids.size()),
-        history_positions,
-        input_token_counts,
-        completing_and_recording({{page_digest(1)}}, first_seen)
-    );
-    REQUIRE(first.has_value());
-    const grow_result_type second = co_await f.manager.grow_requests(
-        second_ids,
-        same_lease(a, second_ids.size()),
-        history_positions,
-        input_token_counts,
-        completing_and_recording({{page_digest(1)}}, second_seen)
-    );
-    REQUIRE(second.has_value());
+    const block_manager::new_block_list first = step_one(f.manager, 1, a, 0, 4, {page_digest(1)});
+    const block_manager::new_block_list second = step_one(f.manager, 2, a, 0, 4, {page_digest(1)});
 
     for (std::size_t i = 0; i < page_layouts.size(); i++) {
-        REQUIRE((ptrs(f.manager, 1, page_layouts[i]) == std::vector<std::int64_t>{first_seen->appended_block_ptrs[i]}));
-        REQUIRE(
-            (ptrs(f.manager, 2, page_layouts[i]) == std::vector<std::int64_t>{second_seen->appended_block_ptrs[i]})
-        );
+        REQUIRE((ptrs(f.manager, 1, page_layouts[i]) == std::vector<std::int64_t>{first.appended_block_ptrs[i]}));
+        REQUIRE((ptrs(f.manager, 2, page_layouts[i]) == std::vector<std::int64_t>{second.appended_block_ptrs[i]}));
         const std::vector<std::optional<block_key>> expected{key(1, page_layouts[i])};
         REQUIRE((keys(f.manager, 1, page_layouts[i]) == expected));
         REQUIRE((keys(f.manager, 2, page_layouts[i]) == expected));
     }
-    REQUIRE(ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens] == first_seen->pending_block_ptrs[0]);
-    REQUIRE(ptrs(f.manager, 2, recurrent_layout)[max_decode_tokens] == second_seen->pending_block_ptrs[0]);
+    REQUIRE(ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens] == first.pending_block_ptrs[0]);
+    REQUIRE(ptrs(f.manager, 2, recurrent_layout)[max_decode_tokens] == second.pending_block_ptrs[0]);
     REQUIRE(keys(f.manager, 2, recurrent_layout)[max_decode_tokens] == key(1, recurrent_layout));
 
     const core::block_cache::statistics_type after = f.manager.statistics();
@@ -881,8 +861,6 @@ task<void> same_page_in_two_requests(manager_fixture& f) {
  */
 using removed_indices_type = std::vector<std::vector<std::size_t>>;
 
-const removed_indices_type no_removal{};
-
 std::vector<std::vector<std::int64_t>> list_ptrs(const block_manager& manager, block_manager::request_id_type id) {
     std::vector<std::vector<std::int64_t>> lists;
     for (const std::uint32_t layout : all_layouts) {
@@ -892,8 +870,8 @@ std::vector<std::vector<std::int64_t>> list_ptrs(const block_manager& manager, b
 }
 
 /*!
- * @return The kept blocks of the request without the entries of removed_indices. The list of the recurrent state
- * layout is empty.
+ * @return The blocks of the request without the entries of removed_indices. The list of the recurrent state layout is
+ * empty.
  */
 std::vector<std::vector<std::int64_t>> kept_blocks(
     const block_manager& manager,
@@ -916,68 +894,42 @@ std::vector<std::vector<std::int64_t>> kept_blocks(
 }
 
 /*!
- * @brief A work that completes the pages of digests and removes the entries of removed_indices from the lists of
- * each request, at the time when work runs. A request with no_removal has no kept blocks.
+ * @brief Runs one step of request 1 that completes the pages of digests and, after allocate_step_blocks, removes the
+ * entries of removed_indices from the lists of the request.
+ * @return The blocks of the call of allocate_step_blocks.
  */
-block_manager::work_type removing(
-    const block_manager& manager,
-    std::vector<block_manager::request_id_type> ids,
-    digest_lists_type digests,
-    std::vector<removed_indices_type> removed_indices,
-    std::optional<block_manager::new_block_list>& seen
-) {
-    return [&manager,
-            ids = std::move(ids),
-            digests = std::move(digests),
-            removed_indices = std::move(removed_indices),
-            &seen](const block_manager::new_block_list& blocks) -> task<change_list_type> {
-        seen = blocks;
-        change_list_type result = changes(digests);
-        for (std::size_t i = 0; i < ids.size(); i++) {
-            if (!removed_indices[i].empty()) {
-                result[i].kept_block_ptrs = kept_blocks(manager, ids[i], removed_indices[i]);
-            }
-        }
-        co_return result;
-    };
-}
-
-task<void> grow_and_remove(
+block_manager::new_block_list step_and_remove(
     block_manager& manager,
     const block_store::lease& lease,
     std::uint64_t history_position,
     std::uint64_t input_token_count,
-    digest_lists_type digests,
-    removed_indices_type removed_indices,
-    std::optional<block_manager::new_block_list>& seen
+    const std::vector<digest>& digests,
+    const removed_indices_type& removed_indices
 ) {
-    const std::vector<block_manager::request_id_type> ids{1};
-    const lease_list_type leases = same_lease(lease, 1);
-    const std::vector<std::uint64_t> history_positions{history_position};
-    const std::vector<std::uint64_t> input_token_counts{input_token_count};
-    const grow_result_type grown = co_await manager.grow_requests(
-        ids,
-        leases,
-        history_positions,
-        input_token_counts,
-        removing(manager, ids, std::move(digests), {std::move(removed_indices)}, seen)
-    );
-    REQUIRE(grown.has_value());
+    block_manager::new_block_list blocks = allocate_one(manager, 1, history_position, input_token_count);
+    const std::vector<std::vector<std::int64_t>> kept = kept_blocks(manager, 1, removed_indices);
+    manager.complete_step({
+        .request_id = 1,
+        .lease = lease,
+        .completed_page_digests = digests,
+        .dropped_block_counts = {},
+        .kept_block_ptrs = kept,
+    });
+    return blocks;
 }
 
-const digest_lists_type four_pages{{page_digest(1), page_digest(2), page_digest(3), page_digest(4)}};
+const std::vector<digest> four_pages{page_digest(1), page_digest(2), page_digest(3), page_digest(4)};
 
 task<void> removal_from_front_and_middle(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
-    co_await grow_one(f.manager, 1, a, 0, 16, four_pages);
+    step_one(f.manager, 1, a, 0, 16, four_pages);
     const std::vector<std::vector<std::int64_t>> before = list_ptrs(f.manager, 1);
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
 
-    std::optional<block_manager::new_block_list> seen;
-    co_await grow_and_remove(f.manager, a, 16, 1, {{}}, {{0, 2}, {1}, {}, {0, 2}}, seen);
+    const block_manager::new_block_list blocks = step_and_remove(f.manager, a, 16, 1, {}, {{0, 2}, {1}, {}, {0, 2}});
 
-    const std::vector<std::int64_t>& appended = seen->appended_block_ptrs;
+    const std::vector<std::int64_t>& appended = blocks.appended_block_ptrs;
     REQUIRE(appended.size() == 3);
     REQUIRE((ptrs(f.manager, 1, kv_layout) == std::vector<std::int64_t>{before[0][1], before[0][3], appended[0]}));
     REQUIRE(
@@ -1019,11 +971,10 @@ task<void> removal_from_front_and_middle(manager_fixture& f) {
 task<void> removed_block_stays_hot(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
-    co_await grow_one(f.manager, 1, a, 0, 16, four_pages);
+    step_one(f.manager, 1, a, 0, 16, four_pages);
     const std::int64_t removed = ptrs(f.manager, 1, kv_layout)[0];
 
-    std::optional<block_manager::new_block_list> seen;
-    co_await grow_and_remove(f.manager, a, 16, 0, {{}}, {{0}, {}, {}, {}}, seen);
+    step_and_remove(f.manager, a, 16, 0, {}, {{0}, {}, {}, {}});
     REQUIRE(!std::ranges::contains(ptrs(f.manager, 1, kv_layout), removed));
     const core::block_cache::statistics_type before = f.manager.statistics();
 
@@ -1044,37 +995,27 @@ task<void> request_without_kept_blocks_is_unchanged(manager_fixture& f) {
     const block_store::lease b = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
     co_await add_empty(f.manager, 2, b);
-    co_await grow_one(f.manager, 1, a, 0, 8, {{page_digest(1), page_digest(2)}});
-    const std::vector<block_manager::request_id_type> second_ids{2};
-    const lease_list_type second_leases = same_lease(b, 1);
-    const std::vector<std::uint64_t> second_history_positions{0};
-    const std::vector<std::uint64_t> second_input_token_counts{8};
-    const grow_result_type second_grown = co_await f.manager.grow_requests(
-        second_ids,
-        second_leases,
-        second_history_positions,
-        second_input_token_counts,
-        completing({{page_digest(11), page_digest(12)}})
-    );
-    REQUIRE(second_grown.has_value());
+    step_one(f.manager, 1, a, 0, 8, {page_digest(1), page_digest(2)});
+    step_one(f.manager, 2, b, 0, 8, {page_digest(11), page_digest(12)});
     const std::vector<std::vector<std::int64_t>> second_before = list_ptrs(f.manager, 2);
 
-    std::optional<block_manager::new_block_list> seen;
     const std::vector<block_manager::request_id_type> ids{1, 2};
-    const lease_list_type leases{std::cref(a), std::cref(b)};
-    const std::vector<std::uint64_t> history_positions{8, 8};
+    const std::vector<std::uint64_t> bounds{8, 8};
     const std::vector<std::uint64_t> input_token_counts{1, 1};
-    const grow_result_type grown = co_await f.manager.grow_requests(
-        ids,
-        leases,
-        history_positions,
-        input_token_counts,
-        removing(f.manager, ids, {{}, {}}, {{{0}, {0}, {}, {0}}, no_removal}, seen)
-    );
-    REQUIRE(grown.has_value());
+    const allocation_result_type allocated = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
+    REQUIRE(allocated.has_value());
+    const std::vector<std::vector<std::int64_t>> kept = kept_blocks(f.manager, 1, {{0}, {0}, {}, {0}});
+    f.manager.complete_step({
+        .request_id = 1,
+        .lease = a,
+        .completed_page_digests = {},
+        .dropped_block_counts = {},
+        .kept_block_ptrs = kept,
+    });
+    complete_one(f.manager, 2, b, {});
 
-    REQUIRE((seen->appended_request_indices == std::vector<std::uint32_t>{0, 0, 0, 1, 1, 1}));
-    const std::vector<std::int64_t>& appended = seen->appended_block_ptrs;
+    REQUIRE((allocated->appended_request_indices == std::vector<std::uint32_t>{0, 0, 0, 1, 1, 1}));
+    const std::vector<std::int64_t>& appended = allocated->appended_block_ptrs;
     REQUIRE(
         (ptrs(f.manager, 2, kv_layout) ==
          std::vector<std::int64_t>{second_before[0][0], second_before[0][1], appended[3]})
@@ -1097,21 +1038,9 @@ task<void> request_without_kept_blocks_is_unchanged(manager_fixture& f) {
 task<void> store_blocks_after_removal(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
-    const std::vector<block_manager::request_id_type> ids{1};
-    const lease_list_type leases = same_lease(a, 1);
-    const std::vector<std::uint64_t> history_positions{0};
-    const std::vector<std::uint64_t> input_token_counts{16};
-    const grow_result_type grown = co_await f.manager.grow_requests(
-        ids,
-        leases,
-        history_positions,
-        input_token_counts,
-        filling_and_completing(f.layouts, four_pages)
-    );
-    REQUIRE(grown.has_value());
+    fill_and_complete(f, a, 16, four_pages);
 
-    std::optional<block_manager::new_block_list> seen;
-    co_await grow_and_remove(f.manager, a, 16, 0, {{}}, {{0, 1}, {}, {}, {3}}, seen);
+    step_and_remove(f.manager, a, 16, 0, {}, {{0, 1}, {}, {}, {3}});
 
     const block_store::statistics_type before = f.front.statistics();
     const store_result_type stored = co_await f.manager.store_blocks(1, a, std::stop_token{});
@@ -1129,15 +1058,14 @@ task<void>
 removal_during_store_blocks(block_manager& manager, block_store& store, const block_store& front, event& gate) {
     const block_store::lease a = store.open_lease();
     co_await add_empty(manager, 1, a);
-    co_await grow_one(manager, 1, a, 0, 16, four_pages);
+    step_one(manager, 1, a, 0, 16, four_pages);
 
     const std::uint64_t writes_before = front.statistics().block_writes;
     shared_task<store_result_type> storing = event_loop::current()->spawn(
         manager.store_blocks(1, a, std::stop_token{})
     );
     co_await yield();
-    std::optional<block_manager::new_block_list> seen;
-    co_await grow_and_remove(manager, a, 16, 0, {{}}, {{0, 1}, {0}, {}, {}}, seen);
+    step_and_remove(manager, a, 16, 0, {}, {{0, 1}, {0}, {}, {}});
     gate.set();
     const store_result_type stored = co_await storing;
     REQUIRE(stored.has_value());
@@ -1150,26 +1078,20 @@ removal_during_store_blocks(block_manager& manager, block_store& store, const bl
     REQUIRE(ptrs(manager, 1, wide_kv_layout).size() == 3);
 }
 
-task<void> growth_after_removal(manager_fixture& f) {
+task<void> step_after_removal(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
-    co_await grow_one(f.manager, 1, a, 0, 16, four_pages);
+    step_one(f.manager, 1, a, 0, 16, four_pages);
     const std::vector<std::vector<std::int64_t>> before = list_ptrs(f.manager, 1);
 
-    std::optional<block_manager::new_block_list> first_seen;
-    co_await grow_and_remove(f.manager, a, 16, 1, {{}}, {{0, 2}, {}, {}, {0, 2}}, first_seen);
-    std::optional<block_manager::new_block_list> second_seen;
-    co_await grow_and_remove(f.manager, a, 17, 7, {{page_digest(5), page_digest(6)}}, no_removal, second_seen);
+    const block_manager::new_block_list first = step_and_remove(f.manager, a, 16, 1, {}, {{0, 2}, {}, {}, {0, 2}});
+    const block_manager::new_block_list second = step_one(f.manager, 1, a, 17, 7, {page_digest(5), page_digest(6)});
 
-    REQUIRE((second_seen->appended_pages == std::vector<std::uint64_t>{5, 5, 5}));
+    REQUIRE((second.appended_pages == std::vector<std::uint64_t>{5, 5, 5}));
     REQUIRE(
         (ptrs(f.manager, 1, kv_layout) ==
-         std::vector<std::int64_t>{
-             before[0][1],
-             before[0][3],
-             first_seen->appended_block_ptrs[0],
-             second_seen->appended_block_ptrs[0]
-         })
+         std::vector<
+             std::int64_t>{before[0][1], before[0][3], first.appended_block_ptrs[0], second.appended_block_ptrs[0]})
     );
     for (const std::uint32_t layout : {kv_layout, hidden_layout}) {
         REQUIRE(
@@ -1205,14 +1127,14 @@ std::vector<block_descriptor> window_descriptors() {
     const std::size_t bytes = core::testing::slab_bytes() / 4;
     return {
         kv_block_descriptor{.bytes = bytes, .layout_id = kv_layout, .query_heads = 1},
-        sliding_window_block_descriptor{.bytes = bytes, .layout_id = short_window_layout, .window = short_window},
-        sliding_window_block_descriptor{.bytes = bytes, .layout_id = page_window_layout, .window = page_window},
+        sliding_window_block_descriptor{.bytes = bytes, .layout_id = short_window_layout, .window_size = short_window},
+        sliding_window_block_descriptor{.bytes = bytes, .layout_id = page_window_layout, .window_size = page_window},
     };
 }
 
 /*!
- * @brief The first page of a sliding window list after a growth at history_position, which is the first page that
- * ends after history_position minus window.
+ * @brief The first page of a sliding window list after a step at history_position, which is the first page that ends
+ * after history_position minus window.
  */
 std::uint64_t first_window_page(std::uint64_t history_position, std::size_t window) {
     std::uint64_t page = 0;
@@ -1220,6 +1142,14 @@ std::uint64_t first_window_page(std::uint64_t history_position, std::size_t wind
         page++;
     }
     return page;
+}
+
+/*!
+ * @return The number of blocks that the step at history_position removes from a sliding window list of window that
+ * starts at the page first_page, as queue_step describes it.
+ */
+std::uint32_t passed_blocks(std::uint64_t history_position, std::size_t window, std::uint64_t first_page) {
+    return static_cast<std::uint32_t>(first_window_page(history_position, window) - first_page);
 }
 
 class window_fixture {
@@ -1260,7 +1190,7 @@ add_empty_window_request(block_manager& manager, block_manager::request_id_type 
 }
 
 /*!
- * @brief The digests of the pages that a growth at history_position completes when the request keeps kept_tokens
+ * @brief The digests of the pages that a step at history_position completes when the request keeps kept_tokens
  * tokens. The digest of page P is page_digest(P).
  */
 std::vector<digest> completed_digests(std::uint64_t history_position, std::uint64_t kept_tokens) {
@@ -1272,46 +1202,54 @@ std::vector<digest> completed_digests(std::uint64_t history_position, std::uint6
     return digests;
 }
 
-task<grow_result_type> grow_window_request(
+/*!
+ * @brief Runs one step of the request id at history_position with input_token_count input tokens, of which the request
+ * keeps kept_tokens, and which removed dropped_block_counts blocks from the front of the two sliding window lists.
+ * @return The blocks of the call of allocate_step_blocks.
+ */
+block_manager::new_block_list step_window_request(
     block_manager& manager,
     block_manager::request_id_type id,
     const block_store::lease& lease,
     std::uint64_t history_position,
     std::uint64_t input_token_count,
     std::uint64_t kept_tokens,
-    std::optional<block_manager::new_block_list>& seen
+    const std::vector<std::uint32_t>& dropped_block_counts
 ) {
-    const std::vector<block_manager::request_id_type> ids{id};
-    const lease_list_type leases = same_lease(lease, 1);
-    const std::vector<std::uint64_t> history_positions{history_position};
-    const std::vector<std::uint64_t> input_token_counts{input_token_count};
-    co_return co_await manager.grow_requests(
-        ids,
-        leases,
-        history_positions,
-        input_token_counts,
-        completing_and_recording({completed_digests(history_position, kept_tokens)}, seen)
-    );
+    block_manager::new_block_list blocks = allocate_one(manager, id, history_position, input_token_count);
+    const std::vector<digest> digests = completed_digests(history_position, kept_tokens);
+    manager.complete_step({
+        .request_id = id,
+        .lease = lease,
+        .completed_page_digests = digests,
+        .dropped_block_counts = dropped_block_counts,
+        .kept_block_ptrs = {},
+    });
+    return blocks;
 }
 
 /*!
- * @brief The blocks of a request in the lists of the request table, which change only by the dropped block counts and
- * the appended blocks that work receives.
+ * @brief The blocks of a request in the lists of the request table, which change only by the appended blocks and the
+ * blocks that a step removes from the front of the sliding window lists.
  */
 using table_lists_type = std::vector<std::vector<std::int64_t>>;
 
-void apply_new_blocks(table_lists_type& table_lists, const block_manager::new_block_list& blocks) {
+void apply_step(
+    table_lists_type& table_lists,
+    const block_manager::new_block_list& blocks,
+    const std::vector<std::uint32_t>& dropped_block_counts
+) {
+    for (std::size_t i = 0; i < blocks.appended_block_ptrs.size(); i++) {
+        table_lists[blocks.appended_layout_indices[i]].push_back(blocks.appended_block_ptrs[i]);
+    }
     std::size_t window = 0;
     for (std::size_t position = 0; position < table_lists.size(); position++) {
         if (!std::holds_alternative<sliding_window_block_descriptor>(window_descriptors()[position])) {
             continue;
         }
-        const auto dropped = static_cast<std::ptrdiff_t>(blocks.dropped_block_counts[window]);
+        const auto dropped = static_cast<std::ptrdiff_t>(dropped_block_counts[window]);
         table_lists[position].erase(table_lists[position].begin(), table_lists[position].begin() + dropped);
         window++;
-    }
-    for (std::size_t i = 0; i < blocks.appended_block_ptrs.size(); i++) {
-        table_lists[blocks.appended_layout_indices[i]].push_back(blocks.appended_block_ptrs[i]);
     }
 }
 
@@ -1327,25 +1265,25 @@ task<void> window_lists_follow_history(window_fixture& f) {
     std::uint64_t allocated_pages = 0;
 
     for (std::uint64_t h = 0; h < 40; h++) {
-        std::optional<block_manager::new_block_list> seen;
-        const grow_result_type grown = co_await grow_window_request(f.manager, 1, a, h, max_decode_tokens, 1, seen);
-        REQUIRE(grown.has_value());
-        for (std::size_t i = 0; i < seen->appended_block_ptrs.size(); i++) {
-            page_blocks[seen->appended_layout_indices[i]][seen->appended_pages[i]] = seen->appended_block_ptrs[i];
+        const std::uint64_t short_dropped = h == 0
+            ? 0
+            : passed_blocks(h, short_window, first_window_page(h - 1, short_window));
+        const std::uint64_t page_dropped = h == 0
+            ? 0
+            : passed_blocks(h, page_window, first_window_page(h - 1, page_window));
+        const block_manager::new_block_list blocks = step_window_request(
+            f.manager,
+            1,
+            a,
+            h,
+            max_decode_tokens,
+            1,
+            {static_cast<std::uint32_t>(short_dropped), static_cast<std::uint32_t>(page_dropped)}
+        );
+        for (std::size_t i = 0; i < blocks.appended_block_ptrs.size(); i++) {
+            page_blocks[blocks.appended_layout_indices[i]][blocks.appended_pages[i]] = blocks.appended_block_ptrs[i];
         }
         allocated_pages = (h + max_decode_tokens + page_size - 1) / page_size;
-
-        const std::uint64_t short_dropped = first_window_page(h, short_window) -
-            (h == 0 ? 0 : first_window_page(h - 1, short_window));
-        const std::uint64_t page_dropped = first_window_page(h, page_window) -
-            (h == 0 ? 0 : first_window_page(h - 1, page_window));
-        REQUIRE(
-            (seen->dropped_block_counts ==
-             std::vector<std::uint32_t>{
-                 static_cast<std::uint32_t>(short_dropped),
-                 static_cast<std::uint32_t>(page_dropped)
-             })
-        );
         if (short_dropped > 0) {
             short_drop_positions.push_back(h);
         }
@@ -1375,15 +1313,12 @@ task<void> window_lists_follow_history(window_fixture& f) {
 task<void> window_lists_keep_blocks_before_window(window_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty_window_request(f.manager, 1, a);
-    std::optional<block_manager::new_block_list> first_seen;
-    const grow_result_type first = co_await grow_window_request(f.manager, 1, a, 0, 5, 5, first_seen);
-    REQUIRE(first.has_value());
-    REQUIRE((first_seen->dropped_block_counts == std::vector<std::uint32_t>{0, 0}));
+    REQUIRE(passed_blocks(0, short_window, 0) == 0);
+    REQUIRE(passed_blocks(5, short_window, 0) == 0);
+    REQUIRE(passed_blocks(5, page_window, 0) == 0);
+    step_window_request(f.manager, 1, a, 0, 5, 5, {0, 0});
 
-    std::optional<block_manager::new_block_list> second_seen;
-    const grow_result_type second = co_await grow_window_request(f.manager, 1, a, 5, 1, 1, second_seen);
-    REQUIRE(second.has_value());
-    REQUIRE((second_seen->dropped_block_counts == std::vector<std::uint32_t>{0, 0}));
+    step_window_request(f.manager, 1, a, 5, 1, 1, {0, 0});
     REQUIRE(ptrs(f.manager, 1, short_window_layout).size() == 2);
     REQUIRE(ptrs(f.manager, 1, page_window_layout).size() == 2);
     REQUIRE(f.released_keys.empty());
@@ -1393,22 +1328,11 @@ task<void> prefill_chunk_fits_window_capacity(window_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty_window_request(f.manager, 1, a);
     const engine_shape shape = manager_shape();
-    std::optional<block_manager::new_block_list> first_seen;
-    const grow_result_type first = co_await grow_window_request(f.manager, 1, a, 0, 9, 9, first_seen);
-    REQUIRE(first.has_value());
+    step_window_request(f.manager, 1, a, 0, 9, 9, {0, 0});
 
-    std::optional<block_manager::new_block_list> second_seen;
-    const grow_result_type second = co_await grow_window_request(
-        f.manager,
-        1,
-        a,
-        9,
-        shape.max_prefill_tokens,
-        shape.max_prefill_tokens,
-        second_seen
-    );
-    REQUIRE(second.has_value());
-    REQUIRE((second_seen->dropped_block_counts == std::vector<std::uint32_t>{0, 0}));
+    REQUIRE(passed_blocks(9, short_window, 0) == 0);
+    REQUIRE(passed_blocks(9, page_window, 0) == 0);
+    step_window_request(f.manager, 1, a, 9, shape.max_prefill_tokens, shape.max_prefill_tokens, {0, 0});
     REQUIRE(ptrs(f.manager, 1, short_window_layout).size() == core::layout_block_capacity(f.layouts[1], shape));
     REQUIRE(ptrs(f.manager, 1, page_window_layout).size() <= core::layout_block_capacity(f.layouts[2], shape));
     REQUIRE(core::layout_block_capacity(f.layouts[1], shape) == 19);
@@ -1417,17 +1341,14 @@ task<void> prefill_chunk_fits_window_capacity(window_fixture& f) {
 task<void> dropped_block_is_released_and_stays_hot(window_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty_window_request(f.manager, 1, a);
-    std::optional<block_manager::new_block_list> first_seen;
-    const grow_result_type first = co_await grow_window_request(f.manager, 1, a, 0, 12, 12, first_seen);
-    REQUIRE(first.has_value());
+    step_window_request(f.manager, 1, a, 0, 12, 12, {0, 0});
     const std::int64_t short_page_0 = ptrs(f.manager, 1, short_window_layout)[0];
     const std::int64_t page_window_page_0 = ptrs(f.manager, 1, page_window_layout)[0];
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
 
-    std::optional<block_manager::new_block_list> second_seen;
-    const grow_result_type second = co_await grow_window_request(f.manager, 1, a, 12, 1, 1, second_seen);
-    REQUIRE(second.has_value());
-    REQUIRE((second_seen->dropped_block_counts == std::vector<std::uint32_t>{1, 1}));
+    REQUIRE(passed_blocks(12, short_window, 0) == 1);
+    REQUIRE(passed_blocks(12, page_window, 0) == 1);
+    step_window_request(f.manager, 1, a, 12, 1, 1, {1, 1});
     REQUIRE(!std::ranges::contains(ptrs(f.manager, 1, short_window_layout), short_page_0));
     REQUIRE(!std::ranges::contains(ptrs(f.manager, 1, page_window_layout), page_window_page_0));
     REQUIRE((f.released_keys == std::vector<block_key>{key(0, short_window_layout), key(0, page_window_layout)}));
@@ -1464,104 +1385,81 @@ task<void> stored_window_list_drops_its_first_pages(window_fixture& f) {
     const std::vector<std::int64_t> short_before = ptrs(f.manager, 1, short_window_layout);
     const std::vector<std::int64_t> page_before = ptrs(f.manager, 1, page_window_layout);
 
-    std::optional<block_manager::new_block_list> seen;
-    const grow_result_type grown = co_await grow_window_request(f.manager, 1, a, 5 * page_size, 1, 1, seen);
-    REQUIRE(grown.has_value());
-    REQUIRE((seen->dropped_block_counts == std::vector<std::uint32_t>{1, 0}));
-    REQUIRE((seen->appended_pages == std::vector<std::uint64_t>{5, 5, 5}));
+    REQUIRE(passed_blocks(5 * page_size, short_window, 2) == 1);
+    REQUIRE(passed_blocks(5 * page_size, page_window, 3) == 0);
+    const block_manager::new_block_list blocks = step_window_request(f.manager, 1, a, 5 * page_size, 1, 1, {1, 0});
+    REQUIRE((blocks.appended_pages == std::vector<std::uint64_t>{5, 5, 5}));
     REQUIRE((f.released_keys == std::vector<block_key>{key(2, short_window_layout)}));
     REQUIRE(
         (ptrs(f.manager, 1, short_window_layout) ==
-         std::vector<std::int64_t>{short_before[1], short_before[2], seen->appended_block_ptrs[1]})
+         std::vector<std::int64_t>{short_before[1], short_before[2], blocks.appended_block_ptrs[1]})
     );
     REQUIRE(
         (ptrs(f.manager, 1, page_window_layout) ==
-         std::vector<std::int64_t>{page_before[0], page_before[1], seen->appended_block_ptrs[2]})
+         std::vector<std::int64_t>{page_before[0], page_before[1], blocks.appended_block_ptrs[2]})
     );
 }
 
-task<void> drops_of_failed_growth_reach_next_growth(window_fixture& f) {
+task<void> failed_allocation_leaves_window_lists(window_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty_window_request(f.manager, 1, a);
     co_await add_empty_window_request(f.manager, 2, a);
-    std::optional<block_manager::new_block_list> first_seen;
-    const grow_result_type first = co_await grow_window_request(f.manager, 1, a, 0, 12, 12, first_seen);
-    REQUIRE(first.has_value());
+    const block_manager::new_block_list first = step_window_request(f.manager, 1, a, 0, 12, 12, {0, 0});
     table_lists_type table_lists(3);
-    apply_new_blocks(table_lists, *first_seen);
+    apply_step(table_lists, first, {0, 0});
     const std::vector<std::int64_t> short_before = ptrs(f.manager, 1, short_window_layout);
     const std::vector<std::int64_t> page_before = ptrs(f.manager, 1, page_window_layout);
 
-    bool work_ran = false;
     const std::vector<block_manager::request_id_type> ids{1, 2};
-    const std::vector<std::uint64_t> history_positions{12, 0};
+    const std::vector<std::uint64_t> bounds{12, 0};
     const std::vector<std::uint64_t> input_token_counts{1, 300 * page_size};
-    const grow_result_type failed = co_await f.manager.grow_requests(
-        ids,
-        same_lease(a, ids.size()),
-        history_positions,
-        input_token_counts,
-        [&work_ran](const block_manager::new_block_list&) -> task<change_list_type> {
-            work_ran = true;
-            co_return changes({{}, {}});
-        }
-    );
+    const allocation_result_type failed = f.manager.allocate_step_blocks(ids, bounds, input_token_counts);
     REQUIRE(!failed.has_value());
-    REQUIRE(!work_ran);
-    REQUIRE((ptrs(f.manager, 1, short_window_layout) == std::vector<std::int64_t>{short_before[1], short_before[2]}));
-    REQUIRE((ptrs(f.manager, 1, page_window_layout) == std::vector<std::int64_t>{page_before[1], page_before[2]}));
-    REQUIRE((f.released_keys == std::vector<block_key>{key(0, short_window_layout), key(0, page_window_layout)}));
+    REQUIRE((ptrs(f.manager, 1, short_window_layout) == short_before));
+    REQUIRE((ptrs(f.manager, 1, page_window_layout) == page_before));
+    REQUIRE(f.released_keys.empty());
 
-    std::optional<block_manager::new_block_list> seen;
-    const grow_result_type grown = co_await grow_window_request(f.manager, 1, a, 12, 1, 1, seen);
-    REQUIRE(grown.has_value());
-    REQUIRE((seen->dropped_block_counts == std::vector<std::uint32_t>{1, 1}));
-    apply_new_blocks(table_lists, *seen);
+    const block_manager::new_block_list second = step_window_request(f.manager, 1, a, 12, 1, 1, {1, 1});
+    apply_step(table_lists, second, {1, 1});
     for (std::size_t position = 0; position < 3; position++) {
         REQUIRE((ptrs(f.manager, 1, window_fixture_layouts[position]) == table_lists[position]));
     }
+    REQUIRE((f.released_keys == std::vector<block_key>{key(0, short_window_layout), key(0, page_window_layout)}));
 
-    std::optional<block_manager::new_block_list> later_seen;
-    const grow_result_type later = co_await grow_window_request(f.manager, 1, a, 13, 1, 1, later_seen);
-    REQUIRE(later.has_value());
-    REQUIRE((later_seen->dropped_block_counts == std::vector<std::uint32_t>{0, 0}));
+    REQUIRE(passed_blocks(13, short_window, 1) == 0);
+    REQUIRE(passed_blocks(13, page_window, 1) == 0);
+    step_window_request(f.manager, 1, a, 13, 1, 1, {0, 0});
     REQUIRE(f.released_keys.size() == 2);
 }
 
-task<void> drop_and_eviction_in_one_growth(window_fixture& f) {
+task<void> drop_and_eviction_in_one_step(window_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty_window_request(f.manager, 1, a);
-    std::optional<block_manager::new_block_list> first_seen;
-    const grow_result_type first = co_await grow_window_request(f.manager, 1, a, 0, 16, 16, first_seen);
-    REQUIRE(first.has_value());
+    step_window_request(f.manager, 1, a, 0, 16, 16, {0, 0});
     const std::vector<std::int64_t> kv_before = ptrs(f.manager, 1, kv_layout);
     const std::vector<std::int64_t> short_before = ptrs(f.manager, 1, short_window_layout);
     const std::vector<std::int64_t> page_before = ptrs(f.manager, 1, page_window_layout);
 
-    std::optional<block_manager::new_block_list> seen;
-    block_manager& manager = f.manager;
-    const std::vector<block_manager::request_id_type> ids{1};
-    const std::vector<std::uint64_t> history_positions{16};
-    const std::vector<std::uint64_t> input_token_counts{1};
-    const grow_result_type grown = co_await f.manager.grow_requests(
-        ids,
-        same_lease(a, 1),
-        history_positions,
-        input_token_counts,
-        [&seen, &manager](const block_manager::new_block_list& blocks) -> task<change_list_type> {
-            seen = blocks;
-            std::vector<std::int64_t> kept_kv = ptrs(manager, 1, kv_layout);
-            kept_kv.erase(kept_kv.begin() + 1);
-            std::vector<std::int64_t> kept_short = ptrs(manager, 1, short_window_layout);
-            kept_short.erase(kept_short.begin());
-            change_list_type result = changes({{}});
-            result[0].kept_block_ptrs = {kept_kv, kept_short, ptrs(manager, 1, page_window_layout)};
-            co_return result;
-        }
-    );
-    REQUIRE(grown.has_value());
-    REQUIRE((seen->dropped_block_counts == std::vector<std::uint32_t>{2, 2}));
-    const std::vector<std::int64_t>& appended = seen->appended_block_ptrs;
+    REQUIRE(passed_blocks(16, short_window, 0) == 2);
+    REQUIRE(passed_blocks(16, page_window, 0) == 2);
+    const block_manager::new_block_list blocks = allocate_one(f.manager, 1, 16, 1);
+    std::vector<std::int64_t> kept_kv = ptrs(f.manager, 1, kv_layout);
+    kept_kv.erase(kept_kv.begin() + 1);
+    std::vector<std::int64_t> kept_short = ptrs(f.manager, 1, short_window_layout);
+    kept_short.erase(kept_short.begin(), kept_short.begin() + 3);
+    std::vector<std::int64_t> kept_page = ptrs(f.manager, 1, page_window_layout);
+    kept_page.erase(kept_page.begin(), kept_page.begin() + 2);
+    const std::vector<std::vector<std::int64_t>> kept{kept_kv, kept_short, kept_page};
+    const std::vector<std::uint32_t> dropped{2, 2};
+    f.manager.complete_step({
+        .request_id = 1,
+        .lease = a,
+        .completed_page_digests = {},
+        .dropped_block_counts = dropped,
+        .kept_block_ptrs = kept,
+    });
+
+    const std::vector<std::int64_t>& appended = blocks.appended_block_ptrs;
     REQUIRE(
         (ptrs(f.manager, 1, kv_layout) ==
          std::vector<std::int64_t>{kv_before[0], kv_before[2], kv_before[3], appended[0]})
@@ -1633,15 +1531,34 @@ TEST_CASE("add_request that does not fit returns no_free_block and leaves no ref
     run(add_that_does_not_fit(f));
 }
 
-TEST_CASE("grow_requests appends one block per page layout for each new page and gives the blocks to work") {
+TEST_CASE("allocate_step_blocks appends one block per page layout for each new page and returns the blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     manager_fixture f;
-    run(growth_appends_page_blocks(f));
+    run(step_blocks_append_page_blocks(f));
 }
 
-TEST_CASE("a growth that can reach a page end gives work one pending block per recurrent layout") {
+TEST_CASE(
+    "the bound allocates the pages up to the page of its last input token, and a later call allocates only the "
+    "missing pages"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(bound_allocates_up_to_its_last_page(f));
+}
+
+TEST_CASE("a call whose pages the request already has allocates no page block") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(call_with_allocated_pages_allocates_no_page_block(f));
+}
+
+TEST_CASE("a step that can reach a page end gets one pending block per recurrent layout") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -1649,7 +1566,18 @@ TEST_CASE("a growth that can reach a page end gives work one pending block per r
     run(page_end_gets_pending_blocks(f));
 }
 
-TEST_CASE("the blocks of a page that work completes get the keys of the page and are hot for another request") {
+TEST_CASE(
+    "a step in the middle of a page gets no pending block and leaves the recurrent size class unchanged, and the bound "
+    "decides whether a step can reach a page end"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(bound_decides_pending_blocks(f));
+}
+
+TEST_CASE("the blocks of a page that a step completes get the keys of the page and are hot for another request") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -1665,7 +1593,7 @@ TEST_CASE("the pending block of a completed page replaces the state block after 
     run(pending_block_becomes_state_block(f));
 }
 
-TEST_CASE("a growth without a completed page releases its pending block and keeps its appended blocks without keys") {
+TEST_CASE("a step without a completed page releases its pending block and keeps its appended blocks without keys") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -1673,20 +1601,30 @@ TEST_CASE("a growth without a completed page releases its pending block and keep
     run(no_digest_releases_pending_block(f));
 }
 
-TEST_CASE("a growth that does not fit returns no_free_block, does not run work and changes no request") {
+TEST_CASE("an allocation that does not fit returns no_free_block and gives no request a new block") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     manager_fixture f;
-    run(growth_that_does_not_fit(f));
+    run(allocation_that_does_not_fit(f));
 }
 
-TEST_CASE("two open growths of one request settle in order and both pages get their keys") {
+TEST_CASE(
+    "two steps of one request allocated before the first completes complete in order and both pages get their keys"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     manager_fixture f;
-    run(overlapping_growths_settle_in_order(f));
+    run(overlapping_steps_complete_in_order(f));
+}
+
+TEST_CASE("each of two overlapping steps keys or releases its own pending block") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(overlapping_steps_key_or_release_their_own_pending_blocks(f));
 }
 
 TEST_CASE("store_blocks writes each keyed block once with its content") {
@@ -1695,6 +1633,14 @@ TEST_CASE("store_blocks writes each keyed block once with its content") {
     }
     manager_fixture f;
     run(store_blocks_writes_each_block_once(f));
+}
+
+TEST_CASE("store_blocks writes only the keyed blocks after blocks given ahead, and remove_request releases them all") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    manager_fixture f;
+    run(store_and_remove_after_blocks_ahead(f));
 }
 
 TEST_CASE("store_blocks with a failing store returns the store error and a later store_blocks writes the blocks") {
@@ -1753,7 +1699,7 @@ TEST_CASE("a removed block keeps its key in the block cache and another request 
     run(removed_block_stays_hot(f));
 }
 
-TEST_CASE("a request without kept blocks keeps every block while another request of the growth removes blocks") {
+TEST_CASE("a request without kept blocks keeps every block while another request of the step removes blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -1794,12 +1740,12 @@ TEST_CASE("a removal during store_blocks leaves every written remaining block st
     run(removal_during_store_blocks(manager, gated, front, gate));
 }
 
-TEST_CASE("a growth after a removal appends after the shortened lists and completes the right entries") {
+TEST_CASE("a step after a removal appends after the shortened lists and completes the right entries") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     manager_fixture f;
-    run(growth_after_removal(f));
+    run(step_after_removal(f));
 }
 
 TEST_CASE("a sliding window list loses each block at the history position where the window passes its page") {
@@ -1842,20 +1788,20 @@ TEST_CASE("the sliding window list of a stored state ends at its token count and
     run(stored_window_list_drops_its_first_pages(f));
 }
 
-TEST_CASE("the drops of a failed growth reach the next growth of the request") {
+TEST_CASE("a failed allocation leaves the sliding window lists, and the next step removes the passed blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     window_fixture f;
-    run(drops_of_failed_growth_reach_next_growth(f));
+    run(failed_allocation_leaves_window_lists(f));
 }
 
-TEST_CASE("a growth drops sliding window blocks before work and removes the blocks that kept_block_ptrs leaves out") {
+TEST_CASE("complete_step removes the dropped sliding window blocks and the blocks that kept_block_ptrs leaves out") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     window_fixture f;
-    run(drop_and_eviction_in_one_growth(f));
+    run(drop_and_eviction_in_one_step(f));
 }
 
 }  // namespace pulsarlm::testing

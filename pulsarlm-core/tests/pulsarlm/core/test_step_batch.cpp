@@ -3,6 +3,7 @@
 #include "pulsarlm/core/cuda_fixtures.hpp"
 #include "pulsarlm/core/request_params_fixtures.hpp"
 #include "pulsarlm/core/request_table.hpp"
+#include "pulsarlm/core/step_table_fixtures.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>
@@ -14,198 +15,30 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <map>
+#include <variant>
 #include <vector>
 
 namespace pulsarlm::core::testing {
 
 namespace {
 
-engine_shape make_shape() {
-    return engine_shape{
-        .page_size = 4,
-        .max_decode_tokens = 2,
-        .max_running_requests = 3,
-        .max_context_window = 16,
-        .max_prefill_tokens = 8,
-        .max_evicting_requests = 2,
-    };
-}
+constexpr std::uint8_t recurrent_state_kind = 2;
 
-std::vector<block_descriptor> make_descriptors() {
-    return std::vector<block_descriptor>{
-        kv_block_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 2},
-        recurrent_state_block_descriptor{.bytes = 64, .layout_id = 1},
-        kv_block_descriptor{.bytes = 64, .layout_id = 2, .query_heads = 1},
-    };
-}
+static_assert(
+    std::is_same_v<std::variant_alternative_t<recurrent_state_kind, block_descriptor>, recurrent_state_block_descriptor>
+);
 
-constexpr std::size_t size_bucket = 8;
-constexpr std::int32_t scratch_request_slot = 3;
-const std::vector<std::int64_t> layout_offsets{0, 4, 8, 12};
-
-template <typename element_type> std::vector<element_type> host_copy(const at::Tensor& tensor) {
-    const at::Tensor host = tensor.cpu().contiguous();
-    return std::vector<element_type>(host.data_ptr<element_type>(), host.data_ptr<element_type>() + host.numel());
-}
-
-template <typename element_type> std::vector<element_type> first_entries(const at::Tensor& tensor, std::int64_t count) {
-    return host_copy<element_type>(tensor.reshape({-1}).narrow(0, 0, count));
-}
-
-template <typename element_type> void assign(const at::Tensor& part, const std::vector<element_type>& values) {
-    part.copy_(at::tensor(values).view(part.sizes()).to(part.device()));
-}
-
-request_table make_table() {
-    const std::vector<block_descriptor> descriptors = make_descriptors();
-    return make_request_table(make_shape(), descriptors, 5, at::kFloat, communicator(), device);
-}
-
-void write_blocks(
-    const request_table& table,
-    std::int64_t request_slot,
-    std::int64_t layout,
-    const std::vector<std::int64_t>& ptrs,
-    const std::vector<std::int32_t>& rope_positions
-) {
-    const std::int64_t blocks = static_cast<std::int64_t>(ptrs.size());
-    assign(table.block_ptrs[request_slot].narrow(0, layout_offsets[layout], blocks), ptrs);
-    assign(table.block_rope_positions[request_slot].narrow(0, layout_offsets[layout], blocks), rope_positions);
-    table.block_counts[request_slot][layout].fill_(blocks);
-}
-
-step_change make_padding_change() {
-    const std::vector<block_descriptor> descriptors = make_descriptors();
-    step_change change = make_step_change(make_shape(), descriptors, size_bucket, device);
-    change.request_slots.fill_(scratch_request_slot);
-    change.appended_block_request_slots.fill_(scratch_request_slot);
-    change.replaced_block_request_slots.fill_(scratch_request_slot);
-    return change;
-}
-
-void write_appended_blocks(
-    const step_change& change,
-    const std::vector<std::int32_t>& request_slots,
-    const std::vector<std::int32_t>& layouts,
-    const std::vector<std::int32_t>& offsets,
-    const std::vector<std::int64_t>& ptrs
-) {
-    const std::int64_t blocks = static_cast<std::int64_t>(request_slots.size());
-    assign(change.appended_block_request_slots.narrow(0, 0, blocks), request_slots);
-    assign(change.appended_block_layouts.narrow(0, 0, blocks), layouts);
-    assign(change.appended_block_offsets.narrow(0, 0, blocks), offsets);
-    assign(change.appended_block_ptrs.narrow(0, 0, blocks), ptrs);
-}
-
-void write_replaced_blocks(
-    const step_change& change,
-    const std::vector<std::int32_t>& request_slots,
-    const std::vector<std::int32_t>& indices,
-    const std::vector<std::int64_t>& ptrs
-) {
-    const std::int64_t blocks = static_cast<std::int64_t>(request_slots.size());
-    assign(change.replaced_block_request_slots.narrow(0, 0, blocks), request_slots);
-    assign(change.replaced_block_indices.narrow(0, 0, blocks), indices);
-    assign(change.replaced_block_ptrs.narrow(0, 0, blocks), ptrs);
-}
-
-void write_requests(
-    const step_change& change,
-    const std::vector<std::int32_t>& request_slots,
-    const std::vector<std::int32_t>& input_token_counts,
-    const std::vector<std::int32_t>& written_block_counts
-) {
-    assign(change.request_slots, request_slots);
-    assign(change.input_token_counts, input_token_counts);
-    assign(change.written_block_counts, written_block_counts);
-}
-
-void apply_reference(
-    std::vector<std::int64_t>& block_ptrs,
-    std::vector<std::int32_t>& block_rope_positions,
-    std::vector<std::int32_t>& block_counts,
-    const request_table& table,
-    const step_change& change
-) {
-    const std::int64_t layouts = table.block_counts.size(1);
-    const std::int64_t request_blocks = table.block_ptrs.size(1);
-    const std::vector<std::int32_t> offsets = host_copy<std::int32_t>(table.layout_offsets);
-    const auto page_size = static_cast<std::int32_t>(table.page_size);
-
-    const std::vector<std::int32_t> request_slots = host_copy<std::int32_t>(change.request_slots);
-    const std::vector<std::int64_t> window_layouts = host_copy<std::int64_t>(table.sliding_window_layouts);
-    const std::vector<std::int32_t> dropped_counts = host_copy<std::int32_t>(change.dropped_block_counts);
-    const auto windows = static_cast<std::int64_t>(window_layouts.size());
-    std::map<std::int64_t, std::int32_t> emptied_list_positions;
-    for (std::size_t r = 0; r < request_slots.size(); r++) {
-        for (std::int64_t w = 0; w < windows; w++) {
-            const std::int64_t request_slot = request_slots[r];
-            const std::int64_t layout = window_layouts[w];
-            const std::int32_t dropped = dropped_counts[r * windows + w];
-            if (dropped == 0) {
-                continue;
-            }
-            const std::int64_t list_start = request_slot * request_blocks + offsets[layout];
-            const std::int32_t n = block_counts[request_slot * layouts + layout];
-            if (dropped == n) {
-                emptied_list_positions[request_slot * layouts + layout] = block_rope_positions[list_start + n - 1];
-            }
-            for (std::int32_t j = 0; j + dropped < n; j++) {
-                block_ptrs[list_start + j] = block_ptrs[list_start + j + dropped];
-                block_rope_positions[list_start + j] = block_rope_positions[list_start + j + dropped];
-            }
-            block_counts[request_slot * layouts + layout] -= dropped;
-        }
-    }
-
-    const std::vector<std::int32_t> appended_request_slots = host_copy<std::int32_t>(
-        change.appended_block_request_slots
-    );
-    const std::vector<std::int32_t> appended_layouts = host_copy<std::int32_t>(change.appended_block_layouts);
-    const std::vector<std::int32_t> appended_offsets = host_copy<std::int32_t>(change.appended_block_offsets);
-    const std::vector<std::int64_t> appended_ptrs = host_copy<std::int64_t>(change.appended_block_ptrs);
-    const std::vector<std::int32_t> counts_before = block_counts;
-    const std::vector<std::int32_t> rope_positions_before = block_rope_positions;
-    for (std::size_t i = 0; i < appended_request_slots.size(); i++) {
-        const std::int64_t request_slot = appended_request_slots[i];
-        const std::int64_t layout = appended_layouts[i];
-        const std::int64_t list_start = request_slot * request_blocks + offsets[layout];
-        const std::int32_t n = counts_before[request_slot * layouts + layout];
-        const std::int32_t o = appended_offsets[i];
-        const auto emptied = emptied_list_positions.find(request_slot * layouts + layout);
-        block_ptrs[list_start + n + o] = appended_ptrs[i];
-        if (n > 0) {
-            block_rope_positions[list_start + n + o] = rope_positions_before[list_start + n - 1] + (o + 1) * page_size;
-        } else if (emptied != emptied_list_positions.end()) {
-            block_rope_positions[list_start + n + o] = emptied->second + (o + 1) * page_size;
-        } else {
-            block_rope_positions[list_start + n + o] = o * page_size;
-        }
-    }
-    for (std::size_t i = 0; i < appended_request_slots.size(); i++) {
-        block_counts[appended_request_slots[i] * layouts + appended_layouts[i]] += 1;
-    }
-
-    const std::vector<std::int32_t> replaced_request_slots = host_copy<std::int32_t>(
-        change.replaced_block_request_slots
-    );
-    const std::vector<std::int32_t> replaced_indices = host_copy<std::int32_t>(change.replaced_block_indices);
-    const std::vector<std::int64_t> replaced_ptrs = host_copy<std::int64_t>(change.replaced_block_ptrs);
-    for (std::size_t i = 0; i < replaced_request_slots.size(); i++) {
-        block_ptrs[replaced_request_slots[i] * request_blocks + replaced_indices[i]] = replaced_ptrs[i];
-    }
-
-    for (std::int64_t layout = 0; layout < layouts; layout++) {
-        block_counts[scratch_request_slot * layouts + layout] = 0;
-    }
-}
-
-batch make_reference_batch(const request_table& table, const step_change& change) {
+/*!
+ * @return The batch that make_batch describes for table and queue_params. The entries of request_block_offsets that
+ * make_batch leaves undefined, which are those of a recurrent state layout and those of a request without input
+ * tokens, are -1.
+ */
+batch make_reference_batch(const request_table& table, const queue_step_params& queue_params) {
     const std::int64_t requests = table.block_counts.size(0) - 1;
     const std::int64_t layouts = table.block_counts.size(1);
     const std::int64_t request_blocks = table.block_ptrs.size(1);
-    const std::int64_t tokens = change.prefill_tokens.size(0);
+    const std::int64_t tokens = queue_params.prefill_tokens.size(0);
+    const auto page_size = static_cast<std::int64_t>(table.page_size);
 
     const std::vector<std::int64_t> block_ptrs = host_copy<std::int64_t>(table.block_ptrs);
     const std::vector<std::int32_t> block_rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
@@ -215,12 +48,12 @@ batch make_reference_batch(const request_table& table, const step_change& change
     const std::vector<std::int64_t> rope_positions = host_copy<std::int64_t>(table.rope_positions);
     const std::vector<std::int32_t> offsets = host_copy<std::int32_t>(table.layout_offsets);
     const std::vector<std::int64_t> mass_widths = host_copy<std::int64_t>(table.layout_mass_widths);
+    const std::vector<std::uint8_t> layout_kinds = host_copy<std::uint8_t>(table.layout_kinds);
     const std::vector<request_params> params = download_request_params(table);
 
-    const std::vector<std::int32_t> request_slots = host_copy<std::int32_t>(change.request_slots);
-    const std::vector<std::int32_t> input_token_counts = host_copy<std::int32_t>(change.input_token_counts);
-    const std::vector<std::int64_t> prefill_tokens = host_copy<std::int64_t>(change.prefill_tokens);
-    const std::vector<std::int32_t> written_block_counts = host_copy<std::int32_t>(change.written_block_counts);
+    const std::vector<std::int32_t> request_slots = host_copy<std::int32_t>(queue_params.request_slots);
+    const std::vector<std::int32_t> input_token_counts = host_copy<std::int32_t>(queue_params.input_token_counts);
+    const std::vector<std::int64_t> prefill_tokens = host_copy<std::int64_t>(queue_params.prefill_tokens);
 
     std::vector<std::int32_t> request_offsets{0};
     for (std::int64_t r = 0; r < requests; r++) {
@@ -302,7 +135,19 @@ batch make_reference_batch(const request_table& table, const step_change& change
     std::vector<std::int32_t> request_block_offsets;
     for (std::int64_t d = 0; d < layouts; d++) {
         for (std::int64_t r = 0; r < requests; r++) {
-            request_block_offsets.push_back(sequence_offsets[d * (requests + 1) + r + 1] - written_block_counts[r]);
+            const std::int64_t k = d * requests + r;
+            if (layout_kinds[d] == recurrent_state_kind || input_token_counts[r] == 0) {
+                request_block_offsets.push_back(-1);
+                continue;
+            }
+            const std::int64_t first_page_position = request_rope_positions[r] / page_size * page_size;
+            const auto first_block = std::find(
+                sequence_rope_positions.begin() + flat[k],
+                sequence_rope_positions.begin() + flat[k + 1],
+                static_cast<std::int32_t>(first_page_position)
+            );
+            REQUIRE(first_block != sequence_rope_positions.begin() + flat[k + 1]);
+            request_block_offsets.push_back(static_cast<std::int32_t>(first_block - sequence_rope_positions.begin()));
         }
     }
 
@@ -342,6 +187,18 @@ void require_close_weights(const std::vector<float>& actual, const std::vector<f
     }
 }
 
+/*!
+ * @brief Requires that each entry of actual equals the entry of expected, except where expected is -1.
+ */
+void require_equal_defined_offsets(const std::vector<std::int32_t>& actual, const std::vector<std::int32_t>& expected) {
+    REQUIRE(actual.size() == expected.size());
+    for (std::size_t i = 0; i < expected.size(); i++) {
+        if (expected[i] != -1) {
+            REQUIRE(actual[i] == expected[i]);
+        }
+    }
+}
+
 void require_equal_batches(const batch& actual, const batch& expected) {
     const std::vector<std::int32_t> request_offsets = host_copy<std::int32_t>(expected.request_offsets);
     const std::int64_t input_tokens = request_offsets.back();
@@ -377,58 +234,21 @@ void require_equal_batches(const batch& actual, const batch& expected) {
          first_entries<std::int32_t>(expected.sequence_rope_positions, sequence_blocks))
     );
     REQUIRE((actual.request_block_offsets.sizes() == expected.request_block_offsets.sizes()));
-    REQUIRE((
-        host_copy<std::int32_t>(actual.request_block_offsets) == host_copy<std::int32_t>(expected.request_block_offsets)
-    ));
+    require_equal_defined_offsets(
+        host_copy<std::int32_t>(actual.request_block_offsets),
+        host_copy<std::int32_t>(expected.request_block_offsets)
+    );
     REQUIRE((actual.sequence_mass_offsets.sizes() == expected.sequence_mass_offsets.sizes()));
     REQUIRE((
         host_copy<std::int64_t>(actual.sequence_mass_offsets) == host_copy<std::int64_t>(expected.sequence_mass_offsets)
     ));
 }
 
-request_table make_table_with_request_1_blocks() {
-    request_table table = make_table();
-    write_blocks(table, 1, 0, {100, 101}, {0, 4});
-    return table;
-}
-
-const std::vector<std::vector<std::int64_t>> step_block_counts{{1, 4, 1}, {2, 4, 2}, {3, 4, 2}};
-
-std::int64_t step_block_ptr(std::int64_t request_slot, std::int64_t layout, std::int64_t j) {
-    return 1000 + 100 * request_slot + 10 * layout + j;
-}
-
-std::int32_t step_block_rope_position(std::int64_t request_slot, std::int64_t layout, std::int64_t j) {
-    return static_cast<std::int32_t>(500 + 100 * request_slot + 10 * layout + j);
-}
-
-request_table make_step_table() {
-    request_table table = make_table();
-    for (std::int64_t request_slot = 0; request_slot < 3; request_slot++) {
-        for (std::int64_t layout = 0; layout < 3; layout++) {
-            std::vector<std::int64_t> ptrs;
-            std::vector<std::int32_t> rope_positions;
-            for (std::int64_t j = 0; j < step_block_counts[request_slot][layout]; j++) {
-                ptrs.push_back(step_block_ptr(request_slot, layout, j));
-                rope_positions.push_back(step_block_rope_position(request_slot, layout, j));
-            }
-            write_blocks(table, request_slot, layout, ptrs, rope_positions);
-        }
-    }
-    assign(table.history_positions, std::vector<std::int64_t>{10, 20, 30, 0});
-    assign(table.rope_positions, std::vector<std::int64_t>{11, 21, 31, 0});
-    assign(table.tokens, std::vector<std::int64_t>{100, 101, 102, 0});
-    upload_request_params(table, 0, make_greedy_params(10, 100));
-    upload_request_params(table, 1, make_greedy_params(20, 100));
-    upload_request_params(table, 2, make_greedy_params(40, 100));
-    return table;
-}
-
-step_change make_step_change_of_three_requests() {
-    step_change change = make_padding_change();
-    write_requests(change, {2, 0, 1}, {5, 1, 2}, {2, 1, 1});
-    assign(change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 0, 0, 0});
-    return change;
+queue_step_params make_three_request_params() {
+    const queue_step_params params = make_table_padding_params();
+    write_requests(params, {2, 0, 1}, {5, 1, 2});
+    assign(params.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 0, 0, 0});
+    return params;
 }
 
 /*!
@@ -454,26 +274,26 @@ void set_mass_policy(
  * @brief A step whose only request is a prefill chunk of 5 input tokens of the request in request slot 2, at the
  * history position 30.
  */
-step_change make_prefill_chunk_of_request_2() {
-    step_change change = make_padding_change();
-    write_requests(change, {2, scratch_request_slot, scratch_request_slot}, {5, 0, 0}, {2, 0, 0});
-    assign(change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 0, 0, 0});
-    return change;
+queue_step_params make_prefill_chunk_of_request_2() {
+    const queue_step_params params = make_table_padding_params();
+    write_requests(params, {2, scratch_request_slot, scratch_request_slot}, {5, 0, 0});
+    assign(params.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 0, 0, 0});
+    return params;
 }
 
 /*!
  * @brief A step whose only request is in request slot 1 and reads its token of the table, at the history position 20,
  * with input_tokens input tokens.
  */
-step_change make_table_token_request_1(std::int32_t input_tokens) {
-    step_change change = make_padding_change();
-    write_requests(change, {1, scratch_request_slot, scratch_request_slot}, {input_tokens, 0, 0}, {1, 0, 0});
-    return change;
+queue_step_params make_table_token_request_1(std::int32_t input_tokens) {
+    const queue_step_params params = make_table_padding_params();
+    write_requests(params, {1, scratch_request_slot, scratch_request_slot}, {input_tokens, 0, 0});
+    return params;
 }
 
-std::vector<float> mass_weights(const request_table& table, const step_change& change) {
-    const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
-    require_equal_batches(step_batch, make_reference_batch(table, change));
+std::vector<float> mass_weights(const request_table& table, const queue_step_params& params) {
+    const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
+    require_equal_batches(step_batch, make_reference_batch(table, params));
     return host_copy<float>(step_batch.request_mass_weights);
 }
 
@@ -486,417 +306,172 @@ std::vector<std::int32_t> sequence_offsets_row(const batch& step_batch, std::int
 }
 
 /*!
- * @brief A kv layout, a sliding window layout with a window of 4 tokens, a recurrent state layout and a sliding window
- * layout with a window of 10 tokens, each with a capacity of 4 blocks.
+ * @brief Makes the request in the request slot request_slot a request at the history position history_position and the
+ * RoPE position rope_position that reads its token of the table, with one block at each RoPE position of
+ * block_rope_positions in the layouts 0 and 2. The block at index j of layout d is 100 x (request_slot + 1) + 10 x d +
+ * j.
  */
-std::vector<block_descriptor> make_window_descriptors() {
-    return std::vector<block_descriptor>{
-        kv_block_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 2},
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 4},
-        recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2},
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 3, .window = 10},
-    };
-}
-
-constexpr std::int64_t window_request_blocks = 16;
-
-request_table make_window_table() {
-    const std::vector<block_descriptor> descriptors = make_window_descriptors();
-    return make_request_table(make_shape(), descriptors, 5, at::kFloat, communicator(), device);
-}
-
-void write_window_blocks(
-    const request_table& table,
+void set_decoding_request(
+    request_table& table,
     std::int64_t request_slot,
-    std::int64_t layout,
-    const std::vector<std::int64_t>& ptrs,
-    const std::vector<std::int32_t>& rope_positions
+    std::int64_t history_position,
+    std::int64_t rope_position,
+    const std::vector<std::int32_t>& block_rope_positions
 ) {
-    const std::int64_t blocks = static_cast<std::int64_t>(ptrs.size());
-    assign(table.block_ptrs[request_slot].narrow(0, 4 * layout, blocks), ptrs);
-    assign(table.block_rope_positions[request_slot].narrow(0, 4 * layout, blocks), rope_positions);
-    table.block_counts[request_slot][layout].fill_(blocks);
-}
-
-/*!
- * @brief A table of the window descriptors in which the requests in the request slots 0 and 1 have three blocks in each
- * layout, at the RoPE positions 20, 24 and 28.
- */
-request_table make_filled_window_table() {
-    request_table table = make_window_table();
-    for (std::int64_t request_slot = 0; request_slot < 2; request_slot++) {
-        for (std::int64_t layout = 0; layout < 4; layout++) {
-            const std::int64_t first = 100 * (request_slot + 1) + 10 * layout;
-            write_window_blocks(table, request_slot, layout, {first, first + 1, first + 2}, {20, 24, 28});
+    for (const std::int64_t layout : {0, 2}) {
+        std::vector<std::int64_t> ptrs;
+        for (std::size_t j = 0; j < block_rope_positions.size(); j++) {
+            ptrs.push_back(100 * (request_slot + 1) + 10 * layout + static_cast<std::int64_t>(j));
         }
+        write_blocks(table, request_slot, layout, ptrs, block_rope_positions);
     }
-    return table;
+    table.history_positions[request_slot].fill_(history_position);
+    table.rope_positions[request_slot].fill_(rope_position);
+    table.tokens[request_slot].fill_(7);
+    upload_request_params(
+        table,
+        static_cast<std::uint32_t>(request_slot),
+        make_greedy_params(static_cast<std::uint64_t>(history_position), 100)
+    );
 }
 
 /*!
- * @brief A change of the window descriptors whose requests are in the request slots request_slots, followed by padding
- * requests, with the dropped block counts dropped_counts of the two sliding window layouts of each request.
+ * @return The batch of a step in which the requests in the request slots request_slots read their tokens of the
+ * table with input_token_counts input tokens. The call requires that the batch equals the reference.
  */
-step_change
-make_window_change(const std::vector<std::int32_t>& request_slots, const std::vector<std::int32_t>& dropped_counts) {
-    const std::vector<block_descriptor> descriptors = make_window_descriptors();
-    step_change change = make_step_change(make_shape(), descriptors, size_bucket, device);
+batch make_decoding_batch(
+    const request_table& table,
+    const std::vector<std::int32_t>& request_slots,
+    const std::vector<std::int32_t>& input_token_counts
+) {
+    const queue_step_params params = make_table_padding_params();
     std::vector<std::int32_t> padded_request_slots(3, scratch_request_slot);
+    std::vector<std::int32_t> padded_counts(3, 0);
     std::ranges::copy(request_slots, padded_request_slots.begin());
-    std::vector<std::int32_t> counts(6, 0);
-    std::ranges::copy(dropped_counts, counts.begin());
-    assign(change.request_slots, padded_request_slots);
-    assign(change.dropped_block_counts, counts);
-    change.appended_block_request_slots.fill_(scratch_request_slot);
-    change.replaced_block_request_slots.fill_(scratch_request_slot);
-    return change;
+    std::ranges::copy(input_token_counts, padded_counts.begin());
+    write_requests(params, padded_request_slots, padded_counts);
+    const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
+    require_equal_batches(step_batch, make_reference_batch(table, params));
+    return step_batch;
+}
+
+std::vector<std::int32_t> request_block_offsets_row(const batch& step_batch, std::int64_t layout) {
+    return host_copy<std::int32_t>(step_batch.request_block_offsets[layout]);
 }
 
 /*!
- * @brief Applies change to table and requires that the request slots of the requests equal the request slots that
- * apply_reference makes.
+ * @return The blocks of request request of step_batch in layout layout.
  */
-void require_reference_application(request_table& table, const step_change& change) {
-    std::vector<std::int64_t> expected_ptrs = host_copy<std::int64_t>(table.block_ptrs);
-    std::vector<std::int32_t> expected_rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
-    std::vector<std::int32_t> expected_counts = host_copy<std::int32_t>(table.block_counts);
-    apply_reference(expected_ptrs, expected_rope_positions, expected_counts, table, change);
-
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
-
-    const std::vector<std::int64_t> ptrs = host_copy<std::int64_t>(table.block_ptrs);
-    const std::vector<std::int32_t> rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
-    const std::vector<std::int32_t> counts = host_copy<std::int32_t>(table.block_counts);
-    REQUIRE((counts == expected_counts));
-    for (std::int64_t request_slot = 0; request_slot < 3; request_slot++) {
-        for (std::int64_t layout = 0; layout < 4; layout++) {
-            const std::int64_t start = request_slot * window_request_blocks + 4 * layout;
-            const std::int64_t end = start + counts[request_slot * 4 + layout];
-            REQUIRE(
-                (std::vector<std::int64_t>(ptrs.begin() + start, ptrs.begin() + end) ==
-                 std::vector<std::int64_t>(expected_ptrs.begin() + start, expected_ptrs.begin() + end))
-            );
-            REQUIRE(
-                (std::vector<std::int32_t>(rope_positions.begin() + start, rope_positions.begin() + end) ==
-                 std::vector<std::int32_t>(
-                     expected_rope_positions.begin() + start,
-                     expected_rope_positions.begin() + end
-                 ))
-            );
-        }
-    }
-}
-
-std::vector<std::int64_t> window_list(const request_table& table, std::int64_t request_slot, std::int64_t layout) {
-    const std::int64_t count = host_copy<std::int32_t>(table.block_counts[request_slot])[layout];
-    return host_copy<std::int64_t>(table.block_ptrs[request_slot].narrow(0, 4 * layout, count));
-}
-
-std::vector<std::int32_t>
-window_rope_positions(const request_table& table, std::int64_t request_slot, std::int64_t layout) {
-    const std::int64_t count = host_copy<std::int32_t>(table.block_counts[request_slot])[layout];
-    return host_copy<std::int32_t>(table.block_rope_positions[request_slot].narrow(0, 4 * layout, count));
+std::vector<std::int64_t> sequence_blocks(const batch& step_batch, std::int64_t layout, std::int64_t request) {
+    const std::vector<std::int32_t> row = sequence_offsets_row(step_batch, layout);
+    return host_copy<std::int64_t>(
+        step_batch.sequence_block_ptrs.narrow(0, row[request], row[request + 1] - row[request])
+    );
 }
 
 }  // namespace
 
-TEST_CASE("dropped blocks leave the front of a sliding window list and the remaining blocks move to its front") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_filled_window_table();
-    const step_change change = make_window_change({1}, {2, 0});
-
-    require_reference_application(table, change);
-
-    REQUIRE((window_list(table, 1, 1) == std::vector<std::int64_t>{212}));
-    REQUIRE((window_rope_positions(table, 1, 1) == std::vector<std::int32_t>{28}));
-    REQUIRE((window_list(table, 1, 0) == std::vector<std::int64_t>{200, 201, 202}));
-    REQUIRE((window_list(table, 1, 3) == std::vector<std::int64_t>{230, 231, 232}));
-    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{110, 111, 112}));
-}
-
-TEST_CASE("a step that drops and appends blocks of one sliding window list puts the appended blocks after the rest") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_filled_window_table();
-    const step_change change = make_window_change({0}, {1, 0});
-    write_appended_blocks(change, {0, 0, 0, 0}, {0, 1, 1, 3}, {0, 0, 1, 0}, {103, 113, 114, 133});
-
-    require_reference_application(table, change);
-
-    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{111, 112, 113, 114}));
-    REQUIRE((window_rope_positions(table, 0, 1) == std::vector<std::int32_t>{24, 28, 32, 36}));
-    REQUIRE((window_list(table, 0, 0) == std::vector<std::int64_t>{100, 101, 102, 103}));
-    REQUIRE((window_rope_positions(table, 0, 0) == std::vector<std::int32_t>{20, 24, 28, 32}));
-    REQUIRE((window_list(table, 0, 3) == std::vector<std::int64_t>{130, 131, 132, 133}));
-}
-
-TEST_CASE("a drop count of 0 leaves a sliding window list as the appended blocks make it") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_filled_window_table();
-    const step_change change = make_window_change({1, 0}, {0, 0, 0, 0});
-    write_appended_blocks(change, {1}, {1}, {0}, {213});
-
-    require_reference_application(table, change);
-
-    REQUIRE((window_list(table, 1, 1) == std::vector<std::int64_t>{210, 211, 212, 213}));
-    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{110, 111, 112}));
-}
-
-TEST_CASE("two sliding window layouts of two requests drop their own numbers of blocks") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_filled_window_table();
-    const step_change change = make_window_change({1, 0}, {1, 2, 2, 1});
-    write_appended_blocks(change, {0, 1, 1}, {3, 1, 3}, {0, 0, 0}, {133, 213, 233});
-
-    require_reference_application(table, change);
-
-    REQUIRE((window_list(table, 1, 1) == std::vector<std::int64_t>{211, 212, 213}));
-    REQUIRE((window_list(table, 1, 3) == std::vector<std::int64_t>{232, 233}));
-    REQUIRE((window_rope_positions(table, 1, 3) == std::vector<std::int32_t>{28, 32}));
-    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{112}));
-    REQUIRE((window_list(table, 0, 3) == std::vector<std::int64_t>{131, 132, 133}));
-    REQUIRE((window_list(table, 0, 0) == std::vector<std::int64_t>{100, 101, 102}));
-    REQUIRE((window_list(table, 1, 0) == std::vector<std::int64_t>{200, 201, 202}));
-}
-
-TEST_CASE(
-    "a block appended to a list that the drops empty continues from the RoPE position of the last dropped block"
-) {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_filled_window_table();
-    const step_change change = make_window_change({0}, {3, 0});
-    write_appended_blocks(change, {0, 0}, {1, 1}, {0, 1}, {113, 114});
-
-    require_reference_application(table, change);
-
-    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{113, 114}));
-    REQUIRE((window_rope_positions(table, 0, 1) == std::vector<std::int32_t>{32, 36}));
-}
-
-TEST_CASE("the drops of padding requests leave the scratch request slot without blocks") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_filled_window_table();
-    const step_change change = make_window_change({}, {});
-
-    require_reference_application(table, change);
-
-    REQUIRE((host_copy<std::int32_t>(table.block_counts[scratch_request_slot]) == std::vector<std::int32_t>(4, 0)));
-    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{110, 111, 112}));
-}
-
-TEST_CASE("an appended block goes to the end of its block list and the count grows") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_table_with_request_1_blocks();
-    const step_change change = make_padding_change();
-    write_appended_blocks(change, {1}, {0}, {0}, {102});
-
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
-
-    REQUIRE((first_entries<std::int64_t>(table.block_ptrs[1], 3) == std::vector<std::int64_t>{100, 101, 102}));
-    REQUIRE(host_copy<std::int32_t>(table.block_rope_positions[1])[2] == 8);
-    std::vector<std::int32_t> expected_counts(12, 0);
-    expected_counts[1 * 3 + 0] = 3;
-    REQUIRE((host_copy<std::int32_t>(table.block_counts) == expected_counts));
-}
-
-TEST_CASE("two blocks appended to one list go to consecutive entries") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_table_with_request_1_blocks();
-    const step_change change = make_padding_change();
-    write_appended_blocks(change, {1, 1}, {0, 0}, {0, 1}, {102, 103});
-
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
-
-    REQUIRE((first_entries<std::int64_t>(table.block_ptrs[1], 4) == std::vector<std::int64_t>{100, 101, 102, 103}));
-    REQUIRE((first_entries<std::int32_t>(table.block_rope_positions[1], 4) == std::vector<std::int32_t>{0, 4, 8, 12}));
-    REQUIRE(host_copy<std::int32_t>(table.block_counts[1])[0] == 4);
-}
-
-TEST_CASE("an appended block of another layout starts at the offset of that layout") {
+TEST_CASE("the first input token of a request whose list ends with the block of its incomplete page is in that block") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     request_table table = make_table();
-    const step_change change = make_padding_change();
-    write_appended_blocks(change, {0}, {2}, {0}, {500});
+    set_decoding_request(table, 1, 6, 6, {0, 4});
 
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
+    const batch step_batch = make_decoding_batch(table, {1}, {1});
 
-    REQUIRE(host_copy<std::int64_t>(table.block_ptrs[0])[8] == 500);
-    REQUIRE(host_copy<std::int32_t>(table.block_rope_positions[0])[8] == 0);
-    REQUIRE(host_copy<std::int32_t>(table.block_counts[0])[2] == 1);
+    REQUIRE(request_block_offsets_row(step_batch, 0)[0] == 1);
+    REQUIRE(request_block_offsets_row(step_batch, 2)[0] == sequence_offsets_row(step_batch, 2)[0] + 1);
+    REQUIRE((sequence_blocks(step_batch, 0, 0) == std::vector<std::int64_t>{200, 201}));
 }
 
-TEST_CASE("blocks appended to an empty list start at RoPE position 0 and are one page apart") {
+TEST_CASE("a request with one block after the page of its last input token finds the block of its first input token") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     request_table table = make_table();
-    const step_change change = make_padding_change();
-    write_appended_blocks(change, {2, 2, 2}, {0, 0, 0}, {0, 1, 2}, {300, 301, 302});
+    set_decoding_request(table, 1, 6, 6, {0, 4, 8});
 
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
+    const batch step_batch = make_decoding_batch(table, {1}, {1});
 
-    REQUIRE((first_entries<std::int64_t>(table.block_ptrs[2], 3) == std::vector<std::int64_t>{300, 301, 302}));
-    REQUIRE((first_entries<std::int32_t>(table.block_rope_positions[2], 3) == std::vector<std::int32_t>{0, 4, 8}));
+    REQUIRE(request_block_offsets_row(step_batch, 0)[0] == 1);
+    REQUIRE(request_block_offsets_row(step_batch, 2)[0] == sequence_offsets_row(step_batch, 2)[0] + 1);
+    REQUIRE((sequence_blocks(step_batch, 0, 0) == std::vector<std::int64_t>{200, 201, 202}));
+    REQUIRE((sequence_blocks(step_batch, 2, 0) == std::vector<std::int64_t>{220, 221, 222}));
 }
 
-TEST_CASE("blocks appended after an eviction continue from the RoPE position of the last block of the list") {
+TEST_CASE("a request with two blocks after the page of its last input token finds the block of its first input token") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     request_table table = make_table();
-    write_blocks(table, 1, 0, {100, 101, 102}, {0, 4, 8});
-    write_blocks(table, 1, 2, {110, 111}, {4, 8});
-    const step_change change = make_padding_change();
-    write_appended_blocks(change, {1, 1, 1}, {0, 2, 2}, {0, 0, 1}, {103, 112, 113});
+    set_decoding_request(table, 1, 6, 6, {0, 4, 8, 12});
 
-    std::vector<std::int64_t> expected_ptrs = host_copy<std::int64_t>(table.block_ptrs);
-    std::vector<std::int32_t> expected_rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
-    std::vector<std::int32_t> expected_counts = host_copy<std::int32_t>(table.block_counts);
-    apply_reference(expected_ptrs, expected_rope_positions, expected_counts, table, change);
+    const batch step_batch = make_decoding_batch(table, {1}, {2});
 
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
-
-    REQUIRE((first_entries<std::int32_t>(table.block_rope_positions[1], 4) == std::vector<std::int32_t>{0, 4, 8, 12}));
-    REQUIRE(
-        (host_copy<std::int32_t>(table.block_rope_positions[1].narrow(0, 8, 4)) ==
-         std::vector<std::int32_t>{4, 8, 12, 16})
-    );
-    REQUIRE((host_copy<std::int32_t>(table.block_rope_positions) == expected_rope_positions));
-    REQUIRE((host_copy<std::int64_t>(table.block_ptrs) == expected_ptrs));
-    REQUIRE((host_copy<std::int32_t>(table.block_counts) == expected_counts));
+    REQUIRE(request_block_offsets_row(step_batch, 0)[0] == 1);
+    REQUIRE(request_block_offsets_row(step_batch, 2)[0] == sequence_offsets_row(step_batch, 2)[0] + 1);
+    REQUIRE((sequence_blocks(step_batch, 0, 0) == std::vector<std::int64_t>{200, 201, 202, 203}));
 }
 
-TEST_CASE("blocks appended to a list whose RoPE positions do not start at 0 continue from its last block") {
+TEST_CASE("a request at a page boundary has its first input token in the block that the host appended for the page") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     request_table table = make_table();
-    write_blocks(table, 0, 0, {100, 101}, {20, 24});
-    const step_change change = make_padding_change();
-    write_appended_blocks(change, {0, 0}, {0, 0}, {0, 1}, {102, 103});
+    set_decoding_request(table, 1, 8, 8, {0, 4});
+    const queue_step_params params = make_table_padding_params();
+    write_requests(params, {1, scratch_request_slot, scratch_request_slot}, {1, 0, 0});
+    write_appended_blocks(params, {1, 1}, {0, 2}, {0, 0}, {202, 222});
 
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
+    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
 
-    REQUIRE(
-        (first_entries<std::int32_t>(table.block_rope_positions[0], 4) == std::vector<std::int32_t>{20, 24, 28, 32})
-    );
+    require_equal_batches(step_batch, make_reference_batch(table, params));
+    REQUIRE(request_block_offsets_row(step_batch, 0)[0] == 2);
+    REQUIRE(request_block_offsets_row(step_batch, 2)[0] == sequence_offsets_row(step_batch, 2)[0] + 2);
+    REQUIRE((sequence_blocks(step_batch, 0, 0) == std::vector<std::int64_t>{200, 201, 202}));
+    REQUIRE((sequence_blocks(step_batch, 2, 0) == std::vector<std::int64_t>{220, 221, 222}));
 }
 
-TEST_CASE(
-    "padding entries on the scratch request slot leave the request slots of the requests as the reference has them"
-) {
+TEST_CASE("the first input token of a request lies in the block of its page in a sliding window list") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    request_table table = make_step_table();
-    table.block_rope_positions[scratch_request_slot].fill_(77);
-    table.block_ptrs[scratch_request_slot].fill_(88);
-    const step_change change = make_padding_change();
-    write_appended_blocks(
-        change,
-        {0, scratch_request_slot, scratch_request_slot, 1},
-        {0, 2, 0, 2},
-        {0, 0, 1, 0},
-        {900, 0, 0, 903}
-    );
+    request_table table = make_filled_window_table();
+    table.history_positions[0].fill_(25);
+    table.rope_positions[0].fill_(25);
+    table.tokens[0].fill_(7);
+    upload_request_params(table, 0, make_greedy_params(25, 100));
+    const queue_step_params params = make_window_params({0});
+    assign(params.input_token_counts, std::vector<std::int32_t>{2, 0, 0});
 
-    std::vector<std::int64_t> expected_ptrs = host_copy<std::int64_t>(table.block_ptrs);
-    std::vector<std::int32_t> expected_rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
-    std::vector<std::int32_t> expected_counts = host_copy<std::int32_t>(table.block_counts);
-    apply_reference(expected_ptrs, expected_rope_positions, expected_counts, table, change);
+    const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
 
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
-
-    const std::vector<std::int64_t> ptrs = host_copy<std::int64_t>(table.block_ptrs);
-    const std::vector<std::int32_t> rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
-    REQUIRE(
-        (std::vector<std::int64_t>(ptrs.begin(), ptrs.begin() + 3 * 12) ==
-         std::vector<std::int64_t>(expected_ptrs.begin(), expected_ptrs.begin() + 3 * 12))
-    );
-    REQUIRE(
-        (std::vector<std::int32_t>(rope_positions.begin(), rope_positions.begin() + 3 * 12) ==
-         std::vector<std::int32_t>(expected_rope_positions.begin(), expected_rope_positions.begin() + 3 * 12))
-    );
-    REQUIRE(rope_positions[0 * 12 + 1] == step_block_rope_position(0, 0, 0) + 4);
-    REQUIRE(rope_positions[1 * 12 + 8 + 2] == step_block_rope_position(1, 2, 1) + 4);
-    REQUIRE((host_copy<std::int32_t>(table.block_counts) == expected_counts));
+    require_equal_batches(step_batch, make_reference_batch(table, params));
+    for (const std::int64_t layout : {0, 1, 3}) {
+        REQUIRE(request_block_offsets_row(step_batch, layout)[0] == sequence_offsets_row(step_batch, layout)[0] + 1);
+        REQUIRE(sequence_blocks(step_batch, layout, 0).size() == 3);
+    }
+    REQUIRE((sequence_blocks(step_batch, 1, 0) == std::vector<std::int64_t>{110, 111, 112}));
 }
 
-TEST_CASE("a replaced block goes to its index in the request slot of the request") {
+TEST_CASE("a request after an eviction finds its first input token from the compacted RoPE positions of its pages") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     request_table table = make_table();
-    write_blocks(table, 2, 1, {10, 11, 12, 13}, {0, 0, 0, 0});
-    const step_change change = make_padding_change();
-    write_replaced_blocks(change, {2}, {6}, {99});
+    set_decoding_request(table, 2, 30, 9, {0, 4, 8, 12});
+    set_decoding_request(table, 1, 6, 6, {0, 4, 8});
 
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
+    const batch step_batch = make_decoding_batch(table, {2, 1}, {1, 2});
 
-    REQUIRE(
-        (host_copy<std::int64_t>(table.block_ptrs[2].narrow(0, 4, 4)) == std::vector<std::int64_t>{10, 11, 99, 13})
-    );
-    REQUIRE(host_copy<std::int32_t>(table.block_counts[2])[1] == 4);
-}
-
-TEST_CASE("the padding of the change of a step leaves the scratch request slot without blocks") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_table();
-    const step_change change = make_padding_change();
-
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
-
-    REQUIRE((host_copy<std::int32_t>(table.block_counts) == std::vector<std::int32_t>(12, 0)));
-}
-
-TEST_CASE("the applied table equals the reference for a mixed change of a step") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    request_table table = make_step_table();
-    const step_change change = make_padding_change();
-    write_appended_blocks(change, {0, 2, 0, 1}, {0, 2, 0, 2}, {0, 0, 1, 0}, {900, 901, 902, 903});
-    write_replaced_blocks(change, {1, 2}, {5, 7}, {950, 951});
-
-    std::vector<std::int64_t> expected_ptrs = host_copy<std::int64_t>(table.block_ptrs);
-    std::vector<std::int32_t> expected_rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
-    std::vector<std::int32_t> expected_counts = host_copy<std::int32_t>(table.block_counts);
-    apply_reference(expected_ptrs, expected_rope_positions, expected_counts, table, change);
-
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
-
-    const std::vector<std::int64_t> ptrs = host_copy<std::int64_t>(table.block_ptrs);
-    const std::vector<std::int32_t> rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
-    const std::vector<std::int32_t> counts = host_copy<std::int32_t>(table.block_counts);
-    REQUIRE(
-        (std::vector<std::int64_t>(ptrs.begin(), ptrs.begin() + 3 * 12) ==
-         std::vector<std::int64_t>(expected_ptrs.begin(), expected_ptrs.begin() + 3 * 12))
-    );
-    REQUIRE(
-        (std::vector<std::int32_t>(rope_positions.begin(), rope_positions.begin() + 3 * 12) ==
-         std::vector<std::int32_t>(expected_rope_positions.begin(), expected_rope_positions.begin() + 3 * 12))
-    );
-    REQUIRE((counts == expected_counts));
-    REQUIRE((std::vector<std::int32_t>(counts.begin() + 3 * 3, counts.end()) == std::vector<std::int32_t>(3, 0)));
+    REQUIRE(request_block_offsets_row(step_batch, 0)[0] == 2);
+    REQUIRE(request_block_offsets_row(step_batch, 0)[1] == 4 + 1);
+    REQUIRE(request_block_offsets_row(step_batch, 2)[0] == sequence_offsets_row(step_batch, 2)[0] + 2);
+    REQUIRE(request_block_offsets_row(step_batch, 2)[1] == sequence_offsets_row(step_batch, 2)[1] + 1);
+    REQUIRE((sequence_blocks(step_batch, 0, 0) == std::vector<std::int64_t>{300, 301, 302, 303}));
+    REQUIRE((sequence_blocks(step_batch, 0, 1) == std::vector<std::int64_t>{200, 201, 202}));
 }
 
 TEST_CASE("the batch of a step with a prefill chunk, a decode and a verify equals the reference") {
@@ -904,11 +479,11 @@ TEST_CASE("the batch of a step with a prefill chunk, a decode and a verify equal
         SKIP("no CUDA device");
     }
     request_table table = make_step_table();
-    const step_change change = make_step_change_of_three_requests();
+    const queue_step_params params = make_three_request_params();
 
-    const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
+    const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
 
-    require_equal_batches(step_batch, make_reference_batch(table, change));
+    require_equal_batches(step_batch, make_reference_batch(table, params));
     REQUIRE((host_copy<std::int32_t>(step_batch.request_offsets) == std::vector<std::int32_t>{0, 5, 6, 8}));
     REQUIRE(
         (first_entries<std::int64_t>(step_batch.request_token_ids, 8) ==
@@ -931,9 +506,9 @@ TEST_CASE("the batch lists the blocks of each layout and request in step order")
         SKIP("no CUDA device");
     }
     request_table table = make_step_table();
-    const step_change change = make_step_change_of_three_requests();
+    const queue_step_params params = make_three_request_params();
 
-    const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
+    const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
 
     std::vector<std::int64_t> expected_ptrs;
     std::vector<std::int32_t> expected_rope_positions;
@@ -955,10 +530,10 @@ TEST_CASE("a step with fewer requests than max_running_requests gives the missin
         SKIP("no CUDA device");
     }
     request_table table = make_step_table();
-    const step_change change = make_padding_change();
-    write_requests(change, {1, scratch_request_slot, scratch_request_slot}, {1, 0, 0}, {1, 0, 0});
+    const queue_step_params params = make_table_padding_params();
+    write_requests(params, {1, scratch_request_slot, scratch_request_slot}, {1, 0, 0});
 
-    const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
+    const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
 
     REQUIRE((host_copy<std::int32_t>(step_batch.request_offsets) == std::vector<std::int32_t>{0, 1, 1, 1}));
     for (std::int64_t layout = 0; layout < 3; layout++) {
@@ -966,20 +541,20 @@ TEST_CASE("a step with fewer requests than max_running_requests gives the missin
         REQUIRE(row[1] == row[2]);
         REQUIRE(row[2] == row[3]);
     }
-    require_equal_batches(step_batch, make_reference_batch(table, change));
+    require_equal_batches(step_batch, make_reference_batch(table, params));
 }
 
-TEST_CASE("the batch after an applied change of a step contains the appended blocks") {
+TEST_CASE("the batch after add_step_blocks contains the appended blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     request_table table = make_step_table();
-    const step_change change = make_padding_change();
-    write_appended_blocks(change, {1}, {0}, {0}, {7777});
-    write_requests(change, {1, scratch_request_slot, scratch_request_slot}, {1, 0, 0}, {1, 0, 0});
+    const queue_step_params params = make_table_padding_params();
+    write_appended_blocks(params, {1}, {0}, {0}, {7777});
+    write_requests(params, {1, scratch_request_slot, scratch_request_slot}, {1, 0, 0});
 
-    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
-    const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
+    add_step_blocks(table, params, c10::cuda::getCurrentCUDAStream());
+    const batch step_batch = make_batch(table, params, c10::cuda::getCurrentCUDAStream());
 
     const std::vector<std::int32_t> row = sequence_offsets_row(step_batch, 0);
     REQUIRE(row[0] == 0);
@@ -988,7 +563,7 @@ TEST_CASE("the batch after an applied change of a step contains the appended blo
         (first_entries<std::int64_t>(step_batch.sequence_block_ptrs, 3) ==
          std::vector<std::int64_t>{step_block_ptr(1, 0, 0), step_block_ptr(1, 0, 1), 7777})
     );
-    require_equal_batches(step_batch, make_reference_batch(table, change));
+    require_equal_batches(step_batch, make_reference_batch(table, params));
 }
 
 TEST_CASE("every input token of a prefill chunk inside the mass window has its decayed weight") {
@@ -1094,9 +669,9 @@ TEST_CASE("the requests of one step have the weights of their own policies") {
     set_mass_policy(table, 2, 40, 16, 0.25);
     set_mass_policy(table, 1, 24, 3, 0.125);
     set_mass_policy(table, 0, 16, 8, 0.5);
-    const step_change change = make_step_change_of_three_requests();
+    const queue_step_params params = make_three_request_params();
 
-    const std::vector<float> weights = mass_weights(table, change);
+    const std::vector<float> weights = mass_weights(table, params);
 
     REQUIRE(close_weight(weights[0], prefill_weight(0.25, 5, 0)));
     REQUIRE(close_weight(weights[4], prefill_weight(0.25, 5, 4)));

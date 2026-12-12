@@ -14,7 +14,7 @@ TEST_CASE("an empty list of block descriptors is valid") {
 TEST_CASE("block descriptors of every kind with a chain of 2 followed layouts are valid") {
     const std::vector<block_descriptor> descriptors{
         kv_block_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 2},
-        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 128},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window_size = 128},
         recurrent_state_block_descriptor{.bytes = 256, .layout_id = 2},
         hidden_state_block_descriptor{.bytes = 32, .layout_id = 3, .followed_layout_ids = {0}},
         draft_kv_block_descriptor{.bytes = 64, .layout_id = 4, .followed_layout_ids = {0}},
