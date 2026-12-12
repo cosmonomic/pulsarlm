@@ -24,8 +24,8 @@ namespace pulsarlm::core::testing {
 namespace {
 
 constexpr std::size_t size_bucket = 8;
-constexpr std::int32_t scratch_slot = 3;
-constexpr std::int64_t used_slots = 3;
+constexpr std::int32_t scratch_request_id = 3;
+constexpr std::int64_t used_request_ids = 3;
 constexpr std::int64_t draft_slots = 3;
 constexpr std::int64_t layouts = 3;
 constexpr double no_threshold = -std::numeric_limits<double>::infinity();
@@ -35,7 +35,7 @@ engine_shape make_shape(std::size_t max_context_window) {
     return engine_shape{
         .page_size = 4,
         .draft_slots = static_cast<std::size_t>(draft_slots),
-        .max_running_requests = static_cast<std::size_t>(used_slots),
+        .max_running_requests = static_cast<std::size_t>(used_request_ids),
         .max_context_window = max_context_window,
         .max_prefill_tokens = 8,
         .max_evicting_requests = 2,
@@ -63,10 +63,10 @@ std::vector<std::int64_t> make_layout_query_heads(const std::vector<block_descri
 }
 
 /*!
- * @brief One request of a step and the eviction policy of its slot.
+ * @brief One request of a step and the eviction policy of the request.
  */
 struct mass_request {
-    std::int32_t slot;
+    std::int32_t request_id;
     std::int32_t input_tokens;
     std::int32_t kept_tokens;
     bool reads_table_token;
@@ -152,12 +152,12 @@ class mass_setup {
       table(make_request_table(shape, descriptors, 0, at::kFloat, communicator(), device)),
       change(make_step_change(shape, descriptors, size_bucket, device)) {
         std::mt19937 generator(seed);
-        for (std::int32_t slot = 0; slot < used_slots; slot++) {
-            this->write_block_counts(slot, idle_block_counts);
+        for (std::int32_t request_id = 0; request_id < used_request_ids; request_id++) {
+            this->write_block_counts(request_id, idle_block_counts);
         }
         for (const mass_request& request : this->requests) {
             this->write_policy(request);
-            this->write_block_counts(request.slot, request.block_counts);
+            this->write_block_counts(request.request_id, request.block_counts);
         }
         this->fill_accumulated_mass(generator);
         this->write_change();
@@ -186,16 +186,16 @@ class mass_setup {
         this->output = this->make_output(generator);
         for (mass_request& request : this->requests) {
             request.history_position += request.kept_tokens;
-            this->table.history_positions[request.slot].fill_(request.history_position);
+            this->table.history_positions[request.request_id].fill_(request.history_position);
         }
     }
 
     std::vector<float> mass_sums() const {
-        return host_copy<float>(this->table.mass_sums.narrow(0, 0, used_slots));
+        return host_copy<float>(this->table.mass_sums.narrow(0, 0, used_request_ids));
     }
 
     std::vector<float> mass_norms() const {
-        return host_copy<float>(this->table.mass_norms.narrow(0, 0, used_slots));
+        return host_copy<float>(this->table.mass_norms.narrow(0, 0, used_request_ids));
     }
 
     std::int64_t mass_columns() const {
@@ -207,8 +207,8 @@ class mass_setup {
     }
 
     /*!
-     * @brief The accumulated mass and norm of the slots that the call computes from the current table and output,
-     * in double.
+     * @brief The accumulated mass and norm in the rows of the requests, in double, which the call computes from the
+     * current table and output.
      */
     std::pair<std::vector<double>, std::vector<double>> reference() const {
         const std::vector<float> sums = this->mass_sums();
@@ -220,7 +220,7 @@ class mass_setup {
         const std::vector<std::int64_t> sequence_mass_offsets = host_copy<std::int64_t>(this->b.sequence_mass_offsets);
         const std::vector<float> step_mass = host_copy<float>(this->output.sequence_mass);
         const std::vector<float> step_norm = host_copy<float>(this->output.sequence_mass_norm);
-        const std::int64_t offset_columns = used_slots + 1;
+        const std::int64_t offset_columns = used_request_ids + 1;
 
         for (std::size_t r = 0; r < this->requests.size(); r++) {
             const mass_request& request = this->requests[r];
@@ -238,7 +238,7 @@ class mass_setup {
                 const std::int64_t segment_start = sequence_offsets[d * offset_columns];
                 for (std::int64_t i = 0; i < request.block_counts[d]; i++) {
                     const std::int64_t segment_block = first_entry - segment_start + i;
-                    const std::int64_t norm_cell = request.slot * this->kv_blocks() + mass_offsets[2 * d + 1] + i;
+                    const std::int64_t norm_cell = request.request_id * this->kv_blocks() + mass_offsets[2 * d + 1] + i;
                     double norm = expected_norms[norm_cell] * factor;
                     for (std::int64_t j = 0; j < draft_slots; j++) {
                         if (coefficients[j] != 0.0) {
@@ -248,7 +248,7 @@ class mass_setup {
                     }
                     expected_norms[norm_cell] = norm;
                     for (std::int64_t q = 0; q < q_count; q++) {
-                        const std::int64_t sum_cell = request.slot * this->mass_columns() + mass_offsets[2 * d] +
+                        const std::int64_t sum_cell = request.request_id * this->mass_columns() + mass_offsets[2 * d] +
                             i * q_count + q;
                         double sum = expected_sums[sum_cell] * factor;
                         for (std::int64_t j = 0; j < draft_slots; j++) {
@@ -269,56 +269,56 @@ class mass_setup {
 
   private:
     void write_policy(const mass_request& request) {
-        const std::int32_t slot = request.slot;
-        this->table.history_positions[slot].fill_(request.history_position);
-        this->table.cycle_tokens[slot].fill_(request.cycle_tokens);
-        this->table.mass_tokens[slot].fill_(request.mass_tokens);
-        this->table.threshold_quantiles[slot].fill_(request.threshold_quantile);
-        this->table.attention_mass_decays[slot].fill_(request.decay);
+        const std::int32_t request_id = request.request_id;
+        this->table.history_positions[request_id].fill_(request.history_position);
+        this->table.cycle_tokens[request_id].fill_(request.cycle_tokens);
+        this->table.mass_tokens[request_id].fill_(request.mass_tokens);
+        this->table.threshold_quantiles[request_id].fill_(request.threshold_quantile);
+        this->table.attention_mass_decays[request_id].fill_(request.decay);
     }
 
-    void write_block_counts(std::int32_t slot, const std::vector<std::int32_t>& block_counts) {
-        assign(this->table.block_counts[slot], block_counts);
+    void write_block_counts(std::int32_t request_id, const std::vector<std::int32_t>& block_counts) {
+        assign(this->table.block_counts[request_id], block_counts);
     }
 
     /*!
-     * @brief Fills the accumulated mass and norm of the blocks that each slot has with random values, and leaves the
+     * @brief Fills the accumulated mass and norm of the blocks that each request has with random values, and leaves the
      * entries of the other blocks 0.
      */
     void fill_accumulated_mass(std::mt19937& generator) {
         std::uniform_real_distribution<float> values(0.5F, 1.5F);
-        std::vector<float> sums(used_slots * this->mass_columns(), 0.0F);
-        std::vector<float> norms(used_slots * this->kv_blocks(), 0.0F);
+        std::vector<float> sums(used_request_ids * this->mass_columns(), 0.0F);
+        std::vector<float> norms(used_request_ids * this->kv_blocks(), 0.0F);
         const std::vector<std::int64_t> mass_offsets = host_copy<std::int64_t>(this->table.layout_mass_offsets);
         const std::vector<std::int32_t> block_counts = host_copy<std::int32_t>(this->table.block_counts);
-        for (std::int64_t slot = 0; slot < used_slots; slot++) {
+        for (std::int64_t request_id = 0; request_id < used_request_ids; request_id++) {
             for (std::int64_t d = 0; d < layouts; d++) {
-                for (std::int64_t i = 0; i < block_counts[slot * layouts + d]; i++) {
+                for (std::int64_t i = 0; i < block_counts[request_id * layouts + d]; i++) {
                     if (this->layout_query_heads[d] == 0) {
                         continue;
                     }
-                    norms[slot * this->kv_blocks() + mass_offsets[2 * d + 1] + i] = values(generator);
+                    norms[request_id * this->kv_blocks() + mass_offsets[2 * d + 1] + i] = values(generator);
                     for (std::int64_t q = 0; q < this->layout_query_heads[d]; q++) {
                         sums
-                            [slot * this->mass_columns() + mass_offsets[2 * d] + i * this->layout_query_heads[d] +
+                            [request_id * this->mass_columns() + mass_offsets[2 * d] + i * this->layout_query_heads[d] +
                              q] = values(generator);
                     }
                 }
             }
         }
-        assign(this->table.mass_sums.narrow(0, 0, used_slots), sums);
-        assign(this->table.mass_norms.narrow(0, 0, used_slots), norms);
+        assign(this->table.mass_sums.narrow(0, 0, used_request_ids), sums);
+        assign(this->table.mass_norms.narrow(0, 0, used_request_ids), norms);
     }
 
     void write_change() {
-        this->change.request_slot_ids.fill_(scratch_slot);
-        this->change.appended_block_slots.fill_(scratch_slot);
-        this->change.replaced_block_slots.fill_(scratch_slot);
-        std::vector<std::int32_t> kept(used_slots, 0);
+        this->change.request_ids.fill_(scratch_request_id);
+        this->change.appended_block_request_ids.fill_(scratch_request_id);
+        this->change.replaced_block_request_ids.fill_(scratch_request_id);
+        std::vector<std::int32_t> kept(used_request_ids, 0);
         for (std::size_t r = 0; r < this->requests.size(); r++) {
             const mass_request& request = this->requests[r];
             const auto row = static_cast<std::int64_t>(r);
-            this->change.request_slot_ids[row].fill_(request.slot);
+            this->change.request_ids[row].fill_(request.request_id);
             this->change.input_token_counts[row].fill_(request.input_tokens);
             this->change.reads_table_tokens[row].fill_(request.reads_table_token);
             this->change.drafts[row].fill_(request.reads_table_token && request.input_tokens > 1);
@@ -340,7 +340,7 @@ class mass_setup {
         const std::int64_t padding = 5;
         std::vector<float> step_mass(sequence_mass_offsets[2 * layouts] + padding, std::nanf(""));
         std::vector<float> step_norm(sequence_mass_offsets[2 * layouts + 1] + padding, std::nanf(""));
-        const std::int64_t offset_columns = used_slots + 1;
+        const std::int64_t offset_columns = used_request_ids + 1;
         for (std::size_t r = 0; r < this->requests.size(); r++) {
             const mass_request& request = this->requests[r];
             for (std::int64_t d = 0; d < layouts; d++) {
@@ -422,7 +422,7 @@ void require_reference(mass_setup& setup) {
 
 mass_request prefill_chunk(std::int32_t input_tokens, std::int64_t history_position) {
     return mass_request{
-        .slot = 0,
+        .request_id = 0,
         .input_tokens = input_tokens,
         .kept_tokens = input_tokens,
         .reads_table_token = false,
@@ -437,7 +437,7 @@ mass_request prefill_chunk(std::int32_t input_tokens, std::int64_t history_posit
 
 mass_request table_token_request(std::int32_t input_tokens, std::int32_t kept_tokens, std::int64_t history_position) {
     return mass_request{
-        .slot = 1,
+        .request_id = 1,
         .input_tokens = input_tokens,
         .kept_tokens = kept_tokens,
         .reads_table_token = true,
@@ -576,10 +576,10 @@ TEST_CASE("two requests with different block counts in one step accumulate their
         SKIP("no CUDA device");
     }
     mass_request prefill = prefill_chunk(2, 10);
-    prefill.slot = 2;
+    prefill.request_id = 2;
     prefill.block_counts = {4, 1, 2};
     mass_request reader = table_token_request(3, 3, 12);
-    reader.slot = 0;
+    reader.request_id = 0;
     reader.block_counts = {1, 3, 3};
     mass_setup setup({prefill, reader}, 12);
 

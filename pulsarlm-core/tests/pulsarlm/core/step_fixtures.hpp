@@ -98,7 +98,7 @@ class list_recording_model final : public pulsarlm::model {
   public:
     /*!
      * @param sequence_offsets int32 [layouts, max_running_requests + 1] on the GPU of the step.
-     * @param sequence_rope_positions int32 [max_running_requests x slot blocks] on the GPU of the step.
+     * @param sequence_rope_positions int32 [max_running_requests x request blocks] on the GPU of the step.
      */
     list_recording_model(
         model_layouts layouts,
@@ -124,7 +124,7 @@ class list_recording_model final : public pulsarlm::model {
   private:
     successor_model successor;
     at::Tensor sequence_offsets;  // int32 [layouts, max_running_requests + 1]
-    at::Tensor sequence_rope_positions;  // int32 [max_running_requests x slot blocks]
+    at::Tensor sequence_rope_positions;  // int32 [max_running_requests x request blocks]
 };
 
 /*!

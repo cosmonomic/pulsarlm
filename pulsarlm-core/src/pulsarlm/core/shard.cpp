@@ -133,13 +133,13 @@ std::vector<digest> keyed_page_digests(std::span<const std::optional<block_key>>
 }
 
 /*!
- * @return Rows of the slots of field in pinned host memory, row i for slots[i], once the copy that the call queues on
- * the current stream completes.
+ * @return The rows of field of the requests request_ids in pinned host memory, row i for request_ids[i], once the copy
+ * that the call queues on the current stream completes.
  */
-at::Tensor download_rows(const at::Tensor& field, std::span<const std::int64_t> slots) {
+at::Tensor download_rows(const at::Tensor& field, std::span<const std::int64_t> request_ids) {
     std::vector<at::Tensor> rows;
-    for (const std::int64_t slot : slots) {
-        rows.push_back(field[slot]);
+    for (const std::int64_t request_id : request_ids) {
+        rows.push_back(field[request_id]);
     }
     const at::Tensor gathered = at::stack(rows);
     at::Tensor host = at::empty(gathered.sizes(), gathered.options().device(at::kCPU).pinned_memory(true));
@@ -183,14 +183,14 @@ class shard_state {
 
     std::span<const block_descriptor> block_descriptors() const noexcept;
     task<add_result_type> add_request(
-        shard::request_slot_id_type request_slot_id,
+        shard::request_id_type request_id,
         add_request_params params,
         const block_store::lease& lease,
         std::stop_token cancellation
     );
     task<std::expected<step_result, allocation_error>> step(step_plan plan);
-    task<store_result_type> store_blocks(shard::request_slot_id_type request_slot_id);
-    task<void> remove_request(shard::request_slot_id_type request_slot_id);
+    task<store_result_type> store_blocks(shard::request_id_type request_id);
+    task<void> remove_request(shard::request_id_type request_id);
     block_cache::statistics_type statistics() const;
 
   private:
@@ -256,11 +256,11 @@ class shard_state {
     std::map<std::size_t, std::vector<step_buffer_type>> free_step_buffers;
     std::vector<std::optional<request_record>> records;  // [max_running_requests]
 
-    request_record& record(shard::request_slot_id_type request_slot_id);
-    void write_row(shard::request_slot_id_type request_slot_id, const add_request_params& params);
-    void write_eviction_policy(std::int64_t slot, const eviction_policy& policy);
-    void write_eviction_state(std::int64_t slot, const state_record& state);
-    void copy_resumed_state(shard::request_slot_id_type request_slot_id);
+    request_record& record(shard::request_id_type request_id);
+    void write_row(shard::request_id_type request_id, const add_request_params& params);
+    void write_eviction_policy(std::int64_t request_id, const eviction_policy& policy);
+    void write_eviction_state(std::int64_t request_id, const state_record& state);
+    void copy_resumed_state(shard::request_id_type request_id);
     step_buffer_type take_step_buffers(std::size_t size_bucket);
     void fill_step_change(
         step_change& change,
@@ -273,7 +273,7 @@ class shard_state {
     keep_step_tokens(const step_plan& plan, const step_output& output, step_result& result);
     /*!
      * @brief The rows of block_ptrs, block_rope_positions, block_counts, rope_positions, mass_sums, mass_norms,
-     * density_counts, density_means, density_m2s, score_counts, score_means and score_m2s of some slots of the table,
+     * density_counts, density_means, density_m2s, score_counts, score_means and score_m2s of some rows of the table,
      * in pinned host memory, in this order.
      */
     using row_download_type = std::array<at::Tensor, 12>;
@@ -306,7 +306,7 @@ class shard_state {
         step_result& result,
         std::vector<std::optional<state_record>>& cycle_end_states
     );
-    state_record make_page_end_state(shard::request_slot_id_type request_slot_id) const;
+    state_record make_page_end_state(shard::request_id_type request_id) const;
 };
 
 shard_state::shard_state(
@@ -361,20 +361,20 @@ std::span<const block_descriptor> shard_state::block_descriptors() const noexcep
     return this->descriptors;
 }
 
-shard_state::request_record& shard_state::record(shard::request_slot_id_type request_slot_id) {
-    assert(request_slot_id < this->records.size() && this->records[request_slot_id].has_value());
-    return *this->records[request_slot_id];
+shard_state::request_record& shard_state::record(shard::request_id_type request_id) {
+    assert(request_id < this->records.size() && this->records[request_id].has_value());
+    return *this->records[request_id];
 }
 
-void shard_state::write_row(shard::request_slot_id_type request_slot_id, const add_request_params& params) {
+void shard_state::write_row(shard::request_id_type request_id, const add_request_params& params) {
     c10::cuda::CUDAStreamGuard guard(this->compute_stream);
-    const std::size_t slot_blocks = static_cast<std::size_t>(this->layout_offsets.back());
-    std::vector<std::int64_t> block_ptrs(slot_blocks, 0);
-    std::vector<std::int32_t> block_rope_positions(slot_blocks, 0);
+    const std::size_t request_blocks = static_cast<std::size_t>(this->layout_offsets.back());
+    std::vector<std::int64_t> block_ptrs(request_blocks, 0);
+    std::vector<std::int32_t> block_rope_positions(request_blocks, 0);
     std::vector<std::int32_t> block_counts;
     for (std::size_t position = 0; position < this->descriptors.size(); position++) {
         const std::span<const std::int64_t> layout_blocks = this->manager.block_ptrs(
-            request_slot_id,
+            request_id,
             descriptor_layout_id(this->descriptors[position])
         );
         const auto offset = static_cast<std::size_t>(this->layout_offsets[position]);
@@ -392,45 +392,47 @@ void shard_state::write_row(shard::request_slot_id_type request_slot_id, const a
         }
     }
 
-    const auto slot = static_cast<std::int64_t>(request_slot_id);
-    this->table.block_ptrs[slot].copy_(at::tensor(block_ptrs, at::kLong), true);
-    this->table.block_rope_positions[slot].copy_(at::tensor(block_rope_positions, at::kInt), true);
-    this->table.block_counts[slot].copy_(at::tensor(block_counts, at::kInt), true);
-    this->table.temperatures[slot].fill_(input_temperature(params.sampling));
-    this->table.top_k[slot].fill_(input_top_k(params.sampling));
-    this->table.top_p[slot].fill_(input_top_p(params.sampling));
-    this->table.seeds[slot].fill_(static_cast<std::int64_t>(sampling_seed(params.sampling.seed)));
-    this->write_eviction_policy(slot, params.eviction);
-    this->table.tokens[slot].fill_(0);
-    this->table.draft_hidden[slot].zero_();
-    this->table.history_positions[slot].fill_(static_cast<std::int64_t>(params.state.token_count));
-    this->table.rope_positions[slot].fill_(params.state.rope_position);
-    this->table.draw_counts[slot].fill_(0);
-    this->table.remaining_tokens[slot].fill_(static_cast<std::int64_t>(params.max_generated_tokens));
-    this->write_eviction_state(slot, params.state);
+    const auto row = static_cast<std::int64_t>(request_id);
+    this->table.block_ptrs[row].copy_(at::tensor(block_ptrs, at::kLong), true);
+    this->table.block_rope_positions[row].copy_(at::tensor(block_rope_positions, at::kInt), true);
+    this->table.block_counts[row].copy_(at::tensor(block_counts, at::kInt), true);
+    this->table.temperatures[row].fill_(input_temperature(params.sampling));
+    this->table.top_k[row].fill_(input_top_k(params.sampling));
+    this->table.top_p[row].fill_(input_top_p(params.sampling));
+    this->table.seeds[row].fill_(static_cast<std::int64_t>(sampling_seed(params.sampling.seed)));
+    this->write_eviction_policy(row, params.eviction);
+    this->table.tokens[row].fill_(0);
+    this->table.draft_hidden[row].zero_();
+    this->table.history_positions[row].fill_(static_cast<std::int64_t>(params.state.token_count));
+    this->table.rope_positions[row].fill_(params.state.rope_position);
+    this->table.draw_counts[row].fill_(0);
+    this->table.remaining_tokens[row].fill_(static_cast<std::int64_t>(params.max_generated_tokens));
+    this->write_eviction_state(row, params.state);
 }
 
-void shard_state::write_eviction_policy(std::int64_t slot, const eviction_policy& policy) {
+void shard_state::write_eviction_policy(std::int64_t request_id, const eviction_policy& policy) {
     const std::size_t page_size = this->shape.page_size;
     assert(policy.max_context_capacity >= 0);
     const std::uint64_t cycle_pages = page_count(policy.cycle_tokens, page_size);
     const double threshold_quantile = policy.eviction_threshold == 0.0 ? -std::numeric_limits<double>::infinity()
                                                                        : normal_quantile(policy.eviction_threshold);
-    this->table.cycle_tokens[slot].fill_(static_cast<std::int64_t>(policy.cycle_tokens));
-    this->table.mass_tokens[slot].fill_(static_cast<std::int64_t>(policy.mass_tokens.value_or(policy.cycle_tokens)));
-    this->table.sink_pages[slot].fill_(static_cast<std::int64_t>(page_count(policy.n_sink, page_size)));
-    this->table.working_pages[slot].fill_(static_cast<std::int64_t>(page_count(policy.n_working, page_size)));
-    this->table.capacity_pages[slot].fill_(
+    this->table.cycle_tokens[request_id].fill_(static_cast<std::int64_t>(policy.cycle_tokens));
+    this->table.mass_tokens[request_id].fill_(
+        static_cast<std::int64_t>(policy.mass_tokens.value_or(policy.cycle_tokens))
+    );
+    this->table.sink_pages[request_id].fill_(static_cast<std::int64_t>(page_count(policy.n_sink, page_size)));
+    this->table.working_pages[request_id].fill_(static_cast<std::int64_t>(page_count(policy.n_working, page_size)));
+    this->table.capacity_pages[request_id].fill_(
         static_cast<std::int64_t>(page_count(static_cast<std::uint64_t>(policy.max_context_capacity), page_size))
     );
-    this->table.threshold_quantiles[slot].fill_(threshold_quantile);
-    this->table.min_samples[slot].fill_(
+    this->table.threshold_quantiles[request_id].fill_(threshold_quantile);
+    this->table.min_samples[request_id].fill_(
         static_cast<std::int64_t>(std::max<std::uint64_t>(2, policy.eviction_warmup * cycle_pages))
     );
-    this->table.attention_mass_decays[slot].fill_(policy.attention_mass_decay);
+    this->table.attention_mass_decays[request_id].fill_(policy.attention_mass_decay);
 }
 
-void shard_state::write_eviction_state(std::int64_t slot, const state_record& state) {
+void shard_state::write_eviction_state(std::int64_t request_id, const state_record& state) {
     std::vector<float> mass_sums(static_cast<std::size_t>(this->table.mass_sums.size(1)), 0.0F);
     std::vector<float> mass_norms(static_cast<std::size_t>(this->table.mass_norms.size(1)), 0.0F);
     std::vector<std::int64_t> density_counts(static_cast<std::size_t>(this->table.density_counts.size(1)), 0);
@@ -463,21 +465,21 @@ void shard_state::write_eviction_state(std::int64_t slot, const state_record& st
         }
         kv_index++;
     }
-    this->table.mass_sums[slot].copy_(at::tensor(mass_sums, at::kFloat), true);
-    this->table.mass_norms[slot].copy_(at::tensor(mass_norms, at::kFloat), true);
-    this->table.density_counts[slot].copy_(at::tensor(density_counts, at::kLong), true);
-    this->table.density_means[slot].copy_(at::tensor(density_means, at::kDouble), true);
-    this->table.density_m2s[slot].copy_(at::tensor(density_m2s, at::kDouble), true);
-    this->table.score_counts[slot].copy_(at::tensor(score_counts, at::kLong), true);
-    this->table.score_means[slot].copy_(at::tensor(score_means, at::kDouble), true);
-    this->table.score_m2s[slot].copy_(at::tensor(score_m2s, at::kDouble), true);
+    this->table.mass_sums[request_id].copy_(at::tensor(mass_sums, at::kFloat), true);
+    this->table.mass_norms[request_id].copy_(at::tensor(mass_norms, at::kFloat), true);
+    this->table.density_counts[request_id].copy_(at::tensor(density_counts, at::kLong), true);
+    this->table.density_means[request_id].copy_(at::tensor(density_means, at::kDouble), true);
+    this->table.density_m2s[request_id].copy_(at::tensor(density_m2s, at::kDouble), true);
+    this->table.score_counts[request_id].copy_(at::tensor(score_counts, at::kLong), true);
+    this->table.score_means[request_id].copy_(at::tensor(score_means, at::kDouble), true);
+    this->table.score_m2s[request_id].copy_(at::tensor(score_m2s, at::kDouble), true);
 }
 
-void shard_state::copy_resumed_state(shard::request_slot_id_type request_slot_id) {
+void shard_state::copy_resumed_state(shard::request_id_type request_id) {
     const std::size_t draft_slots = this->shape.draft_slots;
     for (const block_descriptor& descriptor : this->descriptors) {
         const std::span<const std::int64_t> layout_blocks = this->manager.block_ptrs(
-            request_slot_id,
+            request_id,
             descriptor_layout_id(descriptor)
         );
         if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor) &&
@@ -491,7 +493,7 @@ void shard_state::copy_resumed_state(shard::request_slot_id_type request_slot_id
         }
         if (std::holds_alternative<hidden_state_block_descriptor>(descriptor) && !layout_blocks.empty() &&
             this->table.draft_hidden.size(1) > 0) {
-            const at::Tensor row = this->table.draft_hidden[static_cast<std::int64_t>(request_slot_id)];
+            const at::Tensor row = this->table.draft_hidden[static_cast<std::int64_t>(request_id)];
             copy_device_bytes(
                 reinterpret_cast<std::int64_t>(row.data_ptr()),
                 layout_blocks.back(),
@@ -503,14 +505,14 @@ void shard_state::copy_resumed_state(shard::request_slot_id_type request_slot_id
 }
 
 task<shard_state::add_result_type> shard_state::add_request(
-    shard::request_slot_id_type request_slot_id,
+    shard::request_id_type request_id,
     add_request_params params,
     const block_store::lease& lease,
     std::stop_token cancellation
 ) {
     const std::size_t page_size = this->shape.page_size;
     const eviction_policy& policy = params.eviction;
-    assert(request_slot_id < this->records.size() && !this->records[request_slot_id].has_value());
+    assert(request_id < this->records.size() && !this->records[request_id].has_value());
     assert(!params.tokens.empty());
     assert(params.state.token_count % page_size == 0);
     assert(policy.cycle_tokens > 0 && policy.cycle_tokens % page_size == 0);
@@ -539,22 +541,17 @@ task<shard_state::add_result_type> shard_state::add_request(
         }
     }
 
-    add_result_type added = co_await this->manager.add_request(
-        request_slot_id,
-        lease,
-        block_keys,
-        params.state.token_count,
-        cancellation
-    );
+    add_result_type added = co_await this->manager
+                                .add_request(request_id, lease, block_keys, params.state.token_count, cancellation);
     if (!added.has_value()) {
         co_return added;
     }
-    this->write_row(request_slot_id, params);
+    this->write_row(request_id, params);
     if (params.state.token_count > 0) {
-        this->copy_resumed_state(request_slot_id);
+        this->copy_resumed_state(request_id);
     }
     const std::uint64_t start_token_count = params.state.token_count;
-    this->records[request_slot_id] = request_record{
+    this->records[request_id] = request_record{
         .prefill_tokens = std::move(params.tokens),
         .token_count = start_token_count,
         .last_page_digest = params.last_page_digest,
@@ -591,11 +588,11 @@ void shard_state::fill_step_change(
     std::span<const std::size_t> evicting_requests,
     const block_manager::new_block_list& new_blocks
 ) {
-    const auto scratch_slot = static_cast<std::int32_t>(this->shape.max_running_requests);
+    const auto scratch_request_id = static_cast<std::int32_t>(this->shape.max_running_requests);
     const std::size_t page_size = this->shape.page_size;
-    const std::size_t requests = plan.request_slot_ids.size();
+    const std::size_t requests = plan.request_ids.size();
 
-    std::int32_t* request_slot_ids = change.request_slot_ids.data_ptr<std::int32_t>();
+    std::int32_t* request_ids = change.request_ids.data_ptr<std::int32_t>();
     std::int32_t* input_token_counts = change.input_token_counts.data_ptr<std::int32_t>();
     bool* reads_table_tokens = change.reads_table_tokens.data_ptr<bool>();
     bool* drafts = change.drafts.data_ptr<bool>();
@@ -606,7 +603,7 @@ void shard_state::fill_step_change(
     std::size_t token_offset = 0;
     for (std::size_t i = 0; i < this->shape.max_running_requests; i++) {
         if (i >= requests) {
-            request_slot_ids[i] = scratch_slot;
+            request_ids[i] = scratch_request_id;
             input_token_counts[i] = 0;
             reads_table_tokens[i] = false;
             drafts[i] = false;
@@ -614,10 +611,10 @@ void shard_state::fill_step_change(
             written_block_counts[i] = 0;
             continue;
         }
-        const request_record& request = this->record(plan.request_slot_ids[i]);
+        const request_record& request = this->record(plan.request_ids[i]);
         const std::uint32_t count = plan.input_token_counts[i];
         const bool decodes = request.prefill_tokens.empty();
-        request_slot_ids[i] = static_cast<std::int32_t>(plan.request_slot_ids[i]);
+        request_ids[i] = static_cast<std::int32_t>(plan.request_ids[i]);
         input_token_counts[i] = static_cast<std::int32_t>(count);
         reads_table_tokens[i] = decodes;
         drafts[i] = decodes && count == this->shape.draft_slots && this->shape.draft_slots > 1;
@@ -629,24 +626,24 @@ void shard_state::fill_step_change(
         }
         token_offset += count;
     }
-    std::int32_t* evicting_slot_ids = change.evicting_slot_ids.data_ptr<std::int32_t>();
-    assert(evicting_requests.size() <= static_cast<std::size_t>(change.evicting_slot_ids.numel()));
-    for (std::size_t k = 0; k < static_cast<std::size_t>(change.evicting_slot_ids.numel()); k++) {
-        evicting_slot_ids[k] = k < evicting_requests.size()
-            ? static_cast<std::int32_t>(plan.request_slot_ids[evicting_requests[k]])
-            : scratch_slot;
+    std::int32_t* evicting_request_ids = change.evicting_request_ids.data_ptr<std::int32_t>();
+    assert(evicting_requests.size() <= static_cast<std::size_t>(change.evicting_request_ids.numel()));
+    for (std::size_t k = 0; k < static_cast<std::size_t>(change.evicting_request_ids.numel()); k++) {
+        evicting_request_ids[k] = k < evicting_requests.size()
+            ? static_cast<std::int32_t>(plan.request_ids[evicting_requests[k]])
+            : scratch_request_id;
     }
 
-    const std::size_t appended_capacity = static_cast<std::size_t>(change.appended_block_slots.size(0));
+    const std::size_t appended_capacity = static_cast<std::size_t>(change.appended_block_request_ids.size(0));
     assert(new_blocks.appended_block_ptrs.size() <= appended_capacity);
-    std::int32_t* appended_slots = change.appended_block_slots.data_ptr<std::int32_t>();
+    std::int32_t* appended_request_ids = change.appended_block_request_ids.data_ptr<std::int32_t>();
     std::int32_t* appended_layouts = change.appended_block_layouts.data_ptr<std::int32_t>();
     std::int32_t* appended_offsets = change.appended_block_offsets.data_ptr<std::int32_t>();
     std::int64_t* appended_ptrs = change.appended_block_ptrs.data_ptr<std::int64_t>();
     std::vector<std::int32_t> list_offsets(requests * this->descriptors.size(), 0);
     for (std::size_t j = 0; j < appended_capacity; j++) {
         if (j >= new_blocks.appended_block_ptrs.size()) {
-            appended_slots[j] = scratch_slot;
+            appended_request_ids[j] = scratch_request_id;
             appended_layouts[j] = 0;
             appended_offsets[j] = 0;
             appended_ptrs[j] = 0;
@@ -655,27 +652,27 @@ void shard_state::fill_step_change(
         const std::uint32_t request_index = new_blocks.appended_request_indices[j];
         const std::uint32_t layout = new_blocks.appended_layout_indices[j];
         std::int32_t& list_offset = list_offsets[request_index * this->descriptors.size() + layout];
-        appended_slots[j] = static_cast<std::int32_t>(plan.request_slot_ids[request_index]);
+        appended_request_ids[j] = static_cast<std::int32_t>(plan.request_ids[request_index]);
         appended_layouts[j] = static_cast<std::int32_t>(layout);
         appended_offsets[j] = list_offset;
         appended_ptrs[j] = new_blocks.appended_block_ptrs[j];
         list_offset++;
     }
 
-    const std::size_t replaced_capacity = static_cast<std::size_t>(change.replaced_block_slots.size(0));
+    const std::size_t replaced_capacity = static_cast<std::size_t>(change.replaced_block_request_ids.size(0));
     assert(new_blocks.pending_block_ptrs.size() <= replaced_capacity);
-    std::int32_t* replaced_slots = change.replaced_block_slots.data_ptr<std::int32_t>();
+    std::int32_t* replaced_request_ids = change.replaced_block_request_ids.data_ptr<std::int32_t>();
     std::int32_t* replaced_indices = change.replaced_block_indices.data_ptr<std::int32_t>();
     std::int64_t* replaced_ptrs = change.replaced_block_ptrs.data_ptr<std::int64_t>();
     for (std::size_t j = 0; j < replaced_capacity; j++) {
         if (j >= new_blocks.pending_block_ptrs.size()) {
-            replaced_slots[j] = scratch_slot;
+            replaced_request_ids[j] = scratch_request_id;
             replaced_indices[j] = 0;
             replaced_ptrs[j] = 0;
             continue;
         }
         const std::uint32_t layout = new_blocks.pending_layout_indices[j];
-        replaced_slots[j] = static_cast<std::int32_t>(plan.request_slot_ids[new_blocks.pending_request_indices[j]]);
+        replaced_request_ids[j] = static_cast<std::int32_t>(plan.request_ids[new_blocks.pending_request_indices[j]]);
         replaced_indices[j] = this->layout_offsets[layout] + static_cast<std::int32_t>(this->shape.draft_slots) + 1;
         replaced_ptrs[j] = new_blocks.pending_block_ptrs[j];
     }
@@ -696,9 +693,9 @@ shard_state::keep_step_tokens(const step_plan& plan, const step_output& output, 
     const std::size_t draft_slots = this->shape.draft_slots;
     const std::int32_t* generated_counts = output.generated_counts.data_ptr<std::int32_t>();
     const std::int64_t* generated_tokens = output.generated_tokens.data_ptr<std::int64_t>();
-    std::vector<block_manager::request_change> changes(plan.request_slot_ids.size());
-    for (std::size_t i = 0; i < plan.request_slot_ids.size(); i++) {
-        request_record& request = this->record(plan.request_slot_ids[i]);
+    std::vector<block_manager::request_change> changes(plan.request_ids.size());
+    for (std::size_t i = 0; i < plan.request_ids.size(); i++) {
+        request_record& request = this->record(plan.request_ids[i]);
         const auto generated_count = static_cast<std::size_t>(generated_counts[i]);
         const std::int64_t* generated = generated_tokens + i * draft_slots;
         assert(generated_count <= draft_slots);
@@ -736,24 +733,24 @@ shard_state::keep_step_tokens(const step_plan& plan, const step_output& output, 
 
 shard_state::row_download_type
 shard_state::queue_row_download(const step_plan& plan, std::span<const std::size_t> evicting_requests) {
-    std::vector<std::int64_t> slots;
+    std::vector<std::int64_t> request_ids;
     for (const std::size_t i : evicting_requests) {
-        slots.push_back(static_cast<std::int64_t>(plan.request_slot_ids[i]));
+        request_ids.push_back(static_cast<std::int64_t>(plan.request_ids[i]));
     }
     c10::cuda::CUDAStreamGuard guard(this->compute_stream);
     return row_download_type{
-        download_rows(this->table.block_ptrs, slots),
-        download_rows(this->table.block_rope_positions, slots),
-        download_rows(this->table.block_counts, slots),
-        download_rows(this->table.rope_positions, slots),
-        download_rows(this->table.mass_sums, slots),
-        download_rows(this->table.mass_norms, slots),
-        download_rows(this->table.density_counts, slots),
-        download_rows(this->table.density_means, slots),
-        download_rows(this->table.density_m2s, slots),
-        download_rows(this->table.score_counts, slots),
-        download_rows(this->table.score_means, slots),
-        download_rows(this->table.score_m2s, slots),
+        download_rows(this->table.block_ptrs, request_ids),
+        download_rows(this->table.block_rope_positions, request_ids),
+        download_rows(this->table.block_counts, request_ids),
+        download_rows(this->table.rope_positions, request_ids),
+        download_rows(this->table.mass_sums, request_ids),
+        download_rows(this->table.mass_norms, request_ids),
+        download_rows(this->table.density_counts, request_ids),
+        download_rows(this->table.density_means, request_ids),
+        download_rows(this->table.density_m2s, request_ids),
+        download_rows(this->table.score_counts, request_ids),
+        download_rows(this->table.score_means, request_ids),
+        download_rows(this->table.score_m2s, request_ids),
     };
 }
 
@@ -768,7 +765,7 @@ void shard_state::read_cycle_end_states(
         download;
     for (std::size_t k = 0; k < evicting_requests.size(); k++) {
         const std::size_t i = evicting_requests[k];
-        const request_record& request = this->record(plan.request_slot_ids[i]);
+        const request_record& request = this->record(plan.request_ids[i]);
         const auto row = static_cast<std::int64_t>(k);
         const bool measures = request.eviction.eviction_threshold > 0.0;
         state_record state{
@@ -875,7 +872,7 @@ task<std::vector<block_manager::request_change>> shard_state::run_step(
 }
 
 task<std::expected<step_result, shard_state::allocation_error>> shard_state::step(step_plan plan) {
-    const std::size_t requests = plan.request_slot_ids.size();
+    const std::size_t requests = plan.request_ids.size();
     assert(requests >= 1 && requests <= this->shape.max_running_requests);
     assert(plan.input_token_counts.size() == requests);
     std::vector<std::uint64_t> token_counts;
@@ -887,7 +884,7 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
     bool drafts = false;
     bool filters = false;
     for (std::size_t i = 0; i < requests; i++) {
-        const request_record& request = this->record(plan.request_slot_ids[i]);
+        const request_record& request = this->record(plan.request_ids[i]);
         const std::uint32_t count = plan.input_token_counts[i];
         assert(count >= 1);
         if (request.prefill_tokens.empty()) {
@@ -921,7 +918,7 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
     step_result result{.generated_tokens = std::vector<std::vector<std::int64_t>>(requests)};
     std::vector<std::optional<state_record>> cycle_end_states(requests);
     const std::expected<void, allocation_error> grown = co_await this->manager.grow_requests(
-        plan.request_slot_ids,
+        plan.request_ids,
         leases,
         history_positions,
         input_token_counts,
@@ -951,12 +948,12 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
         co_return std::unexpected(grown.error());
     }
     for (const std::size_t i : evicting_requests) {
-        const shard::request_slot_id_type request_slot_id = plan.request_slot_ids[i];
+        const shard::request_id_type request_id = plan.request_ids[i];
         state_record& state = *cycle_end_states[i];
         for (std::size_t position = 0; position < this->descriptors.size(); position++) {
             layout_state& layout = state.layout_states[position];
             const std::span<const std::optional<block_key>> keys = this->manager.block_keys(
-                request_slot_id,
+                request_id,
                 layout.layout_id
             );
             layout.page_digests = keyed_page_digests(keys);
@@ -976,14 +973,14 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
                 layout.page_digests.size() == layout.rope_positions.size()
             );
         }
-        this->record(request_slot_id).state = std::move(state);
+        this->record(request_id).state = std::move(state);
     }
     co_return result;
 }
 
-state_record shard_state::make_page_end_state(shard::request_slot_id_type request_slot_id) const {
+state_record shard_state::make_page_end_state(shard::request_id_type request_id) const {
     const std::size_t page_size = this->shape.page_size;
-    const request_record& request = *this->records[request_slot_id];
+    const request_record& request = *this->records[request_id];
     const std::uint64_t token_count = request.token_count / page_size * page_size;
     state_record state{
         .token_count = token_count,
@@ -996,7 +993,7 @@ state_record shard_state::make_page_end_state(shard::request_slot_id_type reques
         layout_state& layout = state.layout_states.emplace_back(
             layout_state{
                 .layout_id = start.layout_id,
-                .page_digests = keyed_page_digests(this->manager.block_keys(request_slot_id, start.layout_id)),
+                .page_digests = keyed_page_digests(this->manager.block_keys(request_id, start.layout_id)),
                 .rope_positions = {},
                 .eviction = std::nullopt,
             }
@@ -1035,32 +1032,32 @@ state_record shard_state::make_page_end_state(shard::request_slot_id_type reques
     return state;
 }
 
-task<shard_state::store_result_type> shard_state::store_blocks(shard::request_slot_id_type request_slot_id) {
-    const request_record& request = this->record(request_slot_id);
+task<shard_state::store_result_type> shard_state::store_blocks(shard::request_id_type request_id) {
+    const request_record& request = this->record(request_id);
     const std::expected<void, block_store::block_store_io_error> stored = co_await this->manager.store_blocks(
-        request_slot_id,
+        request_id,
         *request.lease,
         request.cancellation
     );
     if (!stored.has_value()) {
         co_return std::unexpected(stored.error());
     }
-    const request_record& stored_request = this->record(request_slot_id);
+    const request_record& stored_request = this->record(request_id);
     if (evicts(stored_request.eviction)) {
         if (stored_request.state.token_count == stored_request.start_token_count) {
             co_return std::optional<state_record>();
         }
         co_return std::optional<state_record>(stored_request.state);
     }
-    state_record state = this->make_page_end_state(request_slot_id);
+    state_record state = this->make_page_end_state(request_id);
     if (state.token_count <= stored_request.start_token_count) {
         co_return std::optional<state_record>();
     }
     co_return std::optional<state_record>(std::move(state));
 }
 
-task<void> shard_state::remove_request(shard::request_slot_id_type request_slot_id) {
-    assert(request_slot_id < this->records.size() && this->records[request_slot_id].has_value());
+task<void> shard_state::remove_request(shard::request_id_type request_id) {
+    assert(request_id < this->records.size() && this->records[request_id].has_value());
     const std::expected<void, cudaError_t> synchronized = co_await synchronize(this->compute_stream.stream());
     if (!synchronized.has_value()) {
         throw std::runtime_error(
@@ -1070,8 +1067,8 @@ task<void> shard_state::remove_request(shard::request_slot_id_type request_slot_
             )
         );
     }
-    this->manager.remove_request(request_slot_id);
-    this->records[request_slot_id].reset();
+    this->manager.remove_request(request_id);
+    this->records[request_id].reset();
 }
 
 block_cache::statistics_type shard_state::statistics() const {
@@ -1161,12 +1158,12 @@ std::span<const block_descriptor> shard::block_descriptors() const noexcept {
 
 task<std::expected<void, std::variant<block_manager::allocation_error, block_store::block_store_io_error>>>
 shard::add_request(
-    request_slot_id_type request_slot_id,
+    request_id_type request_id,
     add_request_params params,
     const block_store::lease& lease,
     std::stop_token cancellation
 ) {
-    return this->implementation->state->add_request(request_slot_id, std::move(params), lease, std::move(cancellation));
+    return this->implementation->state->add_request(request_id, std::move(params), lease, std::move(cancellation));
 }
 
 task<std::expected<step_result, block_manager::allocation_error>> shard::step(step_plan plan) {
@@ -1174,12 +1171,12 @@ task<std::expected<step_result, block_manager::allocation_error>> shard::step(st
 }
 
 task<std::expected<std::optional<state_record>, block_store::block_store_io_error>>
-shard::store_blocks(request_slot_id_type request_slot_id) {
-    return this->implementation->state->store_blocks(request_slot_id);
+shard::store_blocks(request_id_type request_id) {
+    return this->implementation->state->store_blocks(request_id);
 }
 
-task<void> shard::remove_request(request_slot_id_type request_slot_id) {
-    return this->implementation->state->remove_request(request_slot_id);
+task<void> shard::remove_request(request_id_type request_id) {
+    return this->implementation->state->remove_request(request_id);
 }
 
 block_cache::statistics_type shard::statistics() const {

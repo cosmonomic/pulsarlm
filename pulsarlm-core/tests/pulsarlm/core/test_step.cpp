@@ -22,8 +22,8 @@ namespace pulsarlm::core::testing {
 namespace {
 
 constexpr std::size_t size_bucket = 8;
-constexpr std::int32_t scratch_slot = 3;
-constexpr std::int64_t used_slots = 3;
+constexpr std::int32_t scratch_request_id = 3;
+constexpr std::int64_t used_request_ids = 3;
 
 constexpr std::int64_t no_drafts = 0;
 constexpr std::int64_t one_draft = 1;
@@ -89,49 +89,52 @@ class step_setup {
       )),
       change(make_step_change(step_shape(), this->descriptors, size_bucket, device)),
       stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))) {
-        this->change.request_slot_ids.fill_(scratch_slot);
-        this->change.evicting_slot_ids.fill_(scratch_slot);
-        this->change.appended_block_slots.fill_(scratch_slot);
-        this->change.replaced_block_slots.fill_(scratch_slot);
-        this->table.top_k.narrow(0, 0, used_slots).fill_(std::numeric_limits<std::int64_t>::max());
-        this->table.top_p.narrow(0, 0, used_slots).fill_(2.0);
-        this->table.remaining_tokens.narrow(0, 0, used_slots).fill_(100);
+        this->change.request_ids.fill_(scratch_request_id);
+        this->change.evicting_request_ids.fill_(scratch_request_id);
+        this->change.appended_block_request_ids.fill_(scratch_request_id);
+        this->change.replaced_block_request_ids.fill_(scratch_request_id);
+        this->table.top_k.narrow(0, 0, used_request_ids).fill_(std::numeric_limits<std::int64_t>::max());
+        this->table.top_p.narrow(0, 0, used_request_ids).fill_(2.0);
+        this->table.remaining_tokens.narrow(0, 0, used_request_ids).fill_(100);
     }
 
-    void give_block(std::int64_t slot) {
+    void give_block(std::int64_t request_id) {
         this->blocks.push_back(at::zeros({64}, at::device(device).dtype(at::kByte)));
-        this->table.block_ptrs[slot][0].fill_(reinterpret_cast<std::int64_t>(this->blocks.back().data_ptr()));
-        this->table.block_rope_positions[slot][0].fill_(0);
-        this->table.block_counts[slot][0].fill_(1);
+        this->table.block_ptrs[request_id][0].fill_(reinterpret_cast<std::int64_t>(this->blocks.back().data_ptr()));
+        this->table.block_rope_positions[request_id][0].fill_(0);
+        this->table.block_counts[request_id][0].fill_(1);
     }
 
-    void set_recurrent_blocks(std::int64_t slot, const std::vector<std::int64_t>& block_ptrs) {
-        assign(this->table.block_ptrs[slot].narrow(0, recurrent_layout_offset, recurrent_layout_capacity), block_ptrs);
-        this->table.block_counts[slot][recurrent_layout].fill_(recurrent_layout_capacity);
+    void set_recurrent_blocks(std::int64_t request_id, const std::vector<std::int64_t>& block_ptrs) {
+        assign(
+            this->table.block_ptrs[request_id].narrow(0, recurrent_layout_offset, recurrent_layout_capacity),
+            block_ptrs
+        );
+        this->table.block_counts[request_id][recurrent_layout].fill_(recurrent_layout_capacity);
     }
 
-    std::vector<std::int64_t> recurrent_blocks(std::int64_t slot) const {
+    std::vector<std::int64_t> recurrent_blocks(std::int64_t request_id) const {
         return host_copy<std::int64_t>(
-            this->table.block_ptrs[slot].narrow(0, recurrent_layout_offset, recurrent_layout_capacity)
+            this->table.block_ptrs[request_id].narrow(0, recurrent_layout_offset, recurrent_layout_capacity)
         );
     }
 
     void write_requests(
-        const std::vector<std::int32_t>& slots,
+        const std::vector<std::int32_t>& request_ids,
         const std::vector<std::int32_t>& input_token_counts,
         const std::vector<std::uint8_t>& reads_table_tokens,
         const std::vector<std::uint8_t>& drafts,
         const std::vector<std::uint8_t>& generates
     ) {
-        const std::int64_t requests = static_cast<std::int64_t>(slots.size());
-        assign(this->change.request_slot_ids.narrow(0, 0, requests), slots);
+        const std::int64_t requests = static_cast<std::int64_t>(request_ids.size());
+        assign(this->change.request_ids.narrow(0, 0, requests), request_ids);
         assign(this->change.input_token_counts.narrow(0, 0, requests), input_token_counts);
         assign(this->change.reads_table_tokens.narrow(0, 0, requests), reads_table_tokens);
         assign(this->change.drafts.narrow(0, 0, requests), drafts);
         assign(this->change.generates.narrow(0, 0, requests), generates);
         this->change.written_block_counts.narrow(0, 0, requests).fill_(1);
-        for (const std::int32_t slot : slots) {
-            this->give_block(slot);
+        for (const std::int32_t request_id : request_ids) {
+            this->give_block(request_id);
         }
     }
 
@@ -181,20 +184,20 @@ at::Tensor one_hot_row(std::int64_t token) {
     return one_hot_tokens(at::tensor(std::vector<std::int64_t>{token})).squeeze(0);
 }
 
-void setup_prefill_chunk_of_slot_0(step_setup& setup, std::uint8_t generates) {
+void setup_prefill_chunk_of_request_0(step_setup& setup, std::uint8_t generates) {
     setup.write_requests({0}, {3}, {false}, {false}, {generates});
     assign(setup.change.prefill_tokens, std::vector<std::int64_t>{5, 6, 7, 0, 0, 0, 0, 0});
     setup.table.history_positions[0].fill_(10);
     setup.table.rope_positions[0].fill_(10);
 }
 
-void setup_decoding_slot_1(step_setup& setup) {
+void setup_decoding_request_1(step_setup& setup) {
     setup.write_requests({1}, {1}, {true}, {false}, {true});
     setup.table.tokens[1].fill_(9);
     setup.table.history_positions[1].fill_(20);
 }
 
-void setup_drafting_slot_1(step_setup& setup) {
+void setup_drafting_request_1(step_setup& setup) {
     setup.write_requests({1}, {2}, {true}, {true}, {true});
     setup.table.tokens[1].fill_(9);
     setup.table.history_positions[1].fill_(20);
@@ -211,37 +214,37 @@ void setup_two_requests(step_setup& setup) {
     setup.table.remaining_tokens[1].fill_(50);
 }
 
-void draft_once_in_slot_1(
+void draft_once_in_request_1(
     step_setup& setup,
     std::int64_t history_position,
     const std::vector<std::int64_t>& recurrent_block_ptrs
 ) {
-    setup_drafting_slot_1(setup);
+    setup_drafting_request_1(setup);
     setup.table.history_positions[1].fill_(history_position);
     setup.set_recurrent_blocks(1, recurrent_block_ptrs);
     setup.run(one_draft);
 }
 
 /*!
- * @brief Sets the eviction policy of slot to a request that evicts by its score, with cycles of cycle_tokens tokens,
- * a mass window of mass_tokens tokens and the decay a, and sets the accumulated mass and norm of the first block of
- * layout 0 of the slot.
+ * @brief Sets the eviction policy of the request request_id to a policy that evicts by its score, with cycles of
+ * cycle_tokens tokens, a mass window of mass_tokens tokens and the decay a, and sets the accumulated mass and norm of
+ * the first block of layout 0 of the request.
  */
 void set_mass_policy(
     step_setup& setup,
-    std::int64_t slot,
+    std::int64_t request_id,
     std::int64_t cycle_tokens,
     std::int64_t mass_tokens,
     double a,
     float mass_sum,
     float mass_norm
 ) {
-    setup.table.cycle_tokens[slot].fill_(cycle_tokens);
-    setup.table.mass_tokens[slot].fill_(mass_tokens);
-    setup.table.threshold_quantiles[slot].fill_(0.0);
-    setup.table.attention_mass_decays[slot].fill_(a);
-    setup.table.mass_sums[slot][0].fill_(mass_sum);
-    setup.table.mass_norms[slot][0].fill_(mass_norm);
+    setup.table.cycle_tokens[request_id].fill_(cycle_tokens);
+    setup.table.mass_tokens[request_id].fill_(mass_tokens);
+    setup.table.threshold_quantiles[request_id].fill_(0.0);
+    setup.table.attention_mass_decays[request_id].fill_(a);
+    setup.table.mass_sums[request_id][0].fill_(mass_sum);
+    setup.table.mass_norms[request_id][0].fill_(mass_norm);
 }
 
 /*!
@@ -260,7 +263,7 @@ bool close_to(float actual, double expected) {
     return std::abs(static_cast<double>(actual) - expected) <= 1e-5 * std::abs(expected);
 }
 
-std::vector<at::Tensor> per_slot_fields(const request_table& table) {
+std::vector<at::Tensor> per_request_fields(const request_table& table) {
     return std::vector<at::Tensor>{
         table.block_ptrs,
         table.block_rope_positions,
@@ -278,39 +281,39 @@ std::vector<at::Tensor> per_slot_fields(const request_table& table) {
     };
 }
 
-const std::vector<std::int64_t> slots_outside_step{0, 2};
+const std::vector<std::int64_t> request_ids_outside_step{0, 2};
 
 void fill_distinct_rows(const request_table& table) {
-    const std::vector<at::Tensor> fields = per_slot_fields(table);
+    const std::vector<at::Tensor> fields = per_request_fields(table);
     for (std::size_t field = 0; field < fields.size(); field++) {
-        for (const std::int64_t slot : slots_outside_step) {
-            fields[field][slot].fill_(static_cast<std::int64_t>(1 + 10 * field) + slot);
+        for (const std::int64_t request_id : request_ids_outside_step) {
+            fields[field][request_id].fill_(static_cast<std::int64_t>(1 + 10 * field) + request_id);
         }
     }
 }
 
 std::vector<at::Tensor> rows_outside_step(const request_table& table) {
-    const at::Tensor slots = at::tensor(slots_outside_step).to(device);
+    const at::Tensor request_ids = at::tensor(request_ids_outside_step).to(device);
     std::vector<at::Tensor> rows;
-    for (const at::Tensor& field : per_slot_fields(table)) {
-        rows.push_back(field.index_select(0, slots).cpu());
+    for (const at::Tensor& field : per_request_fields(table)) {
+        rows.push_back(field.index_select(0, request_ids).cpu());
     }
     return rows;
 }
 
 /*!
- * @return Whether the rows of the slots of first and second have the same bytes in every field, and every other
+ * @return Whether the rows of the requests of first and second have the same bytes in every field, and every other
  * tensor too. The scratch row is left out, because its contents have no meaning.
  */
-bool equal_slot_rows(const request_table& first, const request_table& second) {
+bool equal_request_rows(const request_table& first, const request_table& second) {
     const std::vector<at::Tensor> first_fields = table_fields(first);
     const std::vector<at::Tensor> second_fields = table_fields(second);
     for (std::size_t field = 0; field < first_fields.size(); field++) {
         at::Tensor first_field = first_fields[field].cpu();
         at::Tensor second_field = second_fields[field].cpu();
         if (first_field.dim() >= 1 && first_field.size(0) == first.block_counts.size(0)) {
-            first_field = first_field.narrow(0, 0, used_slots);
-            second_field = second_field.narrow(0, 0, used_slots);
+            first_field = first_field.narrow(0, 0, used_request_ids);
+            second_field = second_field.narrow(0, 0, used_request_ids);
         }
         if (!at::equal(
                 first_field.contiguous().flatten().view(at::kByte),
@@ -323,8 +326,8 @@ bool equal_slot_rows(const request_table& first, const request_table& second) {
 }
 
 /*!
- * @brief A prefill chunk of 4 tokens of slot 0 after pages 0 and 1, which ends a cycle of 4 tokens of a request with
- * the capacity of 2 pages and without a threshold. The step appends the block 102 of page 2.
+ * @brief A prefill chunk of 4 tokens of the request with the request id 0 after pages 0 and 1, which ends a cycle of 4
+ * tokens of a request with the capacity of 2 pages and without a threshold. The step appends the block 102 of page 2.
  */
 void setup_prefill_chunk_at_cycle_end(step_setup& setup) {
     setup.write_requests({0}, {4}, {false}, {false}, {true});
@@ -332,7 +335,7 @@ void setup_prefill_chunk_at_cycle_end(step_setup& setup) {
     assign(setup.table.block_ptrs[0].narrow(0, 0, 2), std::vector<std::int64_t>{100, 101});
     assign(setup.table.block_rope_positions[0].narrow(0, 0, 2), std::vector<std::int32_t>{0, 4});
     setup.table.block_counts[0][0].fill_(2);
-    setup.change.appended_block_slots[0].fill_(0);
+    setup.change.appended_block_request_ids[0].fill_(0);
     setup.change.appended_block_layouts[0].fill_(0);
     setup.change.appended_block_offsets[0].fill_(0);
     setup.change.appended_block_ptrs[0].fill_(102);
@@ -352,7 +355,7 @@ TEST_CASE("a prefill chunk that completes generates the successor of its last to
         SKIP("no CUDA device");
     }
     step_setup setup;
-    setup_prefill_chunk_of_slot_0(setup, true);
+    setup_prefill_chunk_of_request_0(setup, true);
 
     const step_output output = setup.run(no_drafts);
 
@@ -370,7 +373,7 @@ TEST_CASE("a prefill chunk that does not complete generates nothing and keeps th
         SKIP("no CUDA device");
     }
     step_setup setup;
-    setup_prefill_chunk_of_slot_0(setup, false);
+    setup_prefill_chunk_of_request_0(setup, false);
     setup.table.tokens[0].fill_(77);
 
     const step_output output = setup.run(no_drafts);
@@ -387,7 +390,7 @@ TEST_CASE("a decoding request generates the successor of its next input token") 
         SKIP("no CUDA device");
     }
     step_setup setup;
-    setup_decoding_slot_1(setup);
+    setup_decoding_request_1(setup);
 
     const step_output output = setup.run(no_drafts);
 
@@ -403,7 +406,7 @@ TEST_CASE("two steps on one table continue from the token of the first step") {
         SKIP("no CUDA device");
     }
     step_setup setup;
-    setup_decoding_slot_1(setup);
+    setup_decoding_request_1(setup);
 
     setup.run(no_drafts);
     setup.run(no_drafts);
@@ -414,7 +417,7 @@ TEST_CASE("two steps on one table continue from the token of the first step") {
     REQUIRE(entry(setup.table.remaining_tokens, 1) == 98);
 }
 
-TEST_CASE("the requests of a step report in step order and update their own slots") {
+TEST_CASE("the requests of a step report in step order and update their own rows") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -455,7 +458,7 @@ TEST_CASE("a token wraps around at the end of the vocabulary") {
         SKIP("no CUDA device");
     }
     step_setup setup;
-    setup_decoding_slot_1(setup);
+    setup_decoding_request_1(setup);
     setup.table.tokens[1].fill_(31);
 
     const step_output output = setup.run(no_drafts);
@@ -463,12 +466,12 @@ TEST_CASE("a token wraps around at the end of the vocabulary") {
     REQUIRE(first_generated_token(output, 0) == 0);
 }
 
-TEST_CASE("the padding entries of a step change no other slot") {
+TEST_CASE("the padding entries of a step change no other row") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     step_setup setup;
-    setup_decoding_slot_1(setup);
+    setup_decoding_request_1(setup);
     fill_distinct_rows(setup.table);
     const std::vector<at::Tensor> rows_before = rows_outside_step(setup.table);
 
@@ -487,7 +490,7 @@ TEST_CASE("a request that drafts verifies its drafts in the same step") {
         SKIP("no CUDA device");
     }
     step_setup setup(model_layouts::kv, agreeing_draft_step);
-    setup_drafting_slot_1(setup);
+    setup_drafting_request_1(setup);
 
     const step_output output = setup.run(one_draft);
 
@@ -503,7 +506,7 @@ TEST_CASE("a wrong draft is rejected in the same step") {
         SKIP("no CUDA device");
     }
     step_setup setup(model_layouts::kv, disagreeing_draft_step);
-    setup_drafting_slot_1(setup);
+    setup_drafting_request_1(setup);
 
     const step_output output = setup.run(one_draft);
 
@@ -518,7 +521,7 @@ TEST_CASE("the model receives the draft tokens after the token of the table") {
         SKIP("no CUDA device");
     }
     step_setup setup(model_layouts::kv, agreeing_draft_step);
-    setup_drafting_slot_1(setup);
+    setup_drafting_request_1(setup);
 
     setup.run(one_draft);
 
@@ -571,9 +574,9 @@ TEST_CASE("the step stores the draft hidden state of the last kept token") {
         SKIP("no CUDA device");
     }
     step_setup rejecting_setup(model_layouts::kv, disagreeing_draft_step);
-    setup_drafting_slot_1(rejecting_setup);
+    setup_drafting_request_1(rejecting_setup);
     step_setup accepting_setup(model_layouts::kv, agreeing_draft_step);
-    setup_drafting_slot_1(accepting_setup);
+    setup_drafting_request_1(accepting_setup);
 
     rejecting_setup.run(one_draft);
     accepting_setup.run(one_draft);
@@ -587,11 +590,11 @@ TEST_CASE("the draft model writes the keys of the kept tokens after the verifica
         SKIP("no CUDA device");
     }
     step_setup rejecting_setup(model_layouts::kv, disagreeing_draft_step);
-    setup_drafting_slot_1(rejecting_setup);
+    setup_drafting_request_1(rejecting_setup);
     step_setup accepting_setup(model_layouts::kv, agreeing_draft_step);
-    setup_drafting_slot_1(accepting_setup);
+    setup_drafting_request_1(accepting_setup);
     step_setup prefill_setup(model_layouts::kv, agreeing_draft_step);
-    setup_prefill_chunk_of_slot_0(prefill_setup, true);
+    setup_prefill_chunk_of_request_0(prefill_setup, true);
 
     rejecting_setup.run(one_draft);
     accepting_setup.run(one_draft);
@@ -611,7 +614,7 @@ TEST_CASE("a rejected draft moves the state after the kept token to the last dra
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
 
-    draft_once_in_slot_1(setup, 5, {700, 701, 702, 703});
+    draft_once_in_request_1(setup, 5, {700, 701, 702, 703});
 
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{701, 700, 702, 703}));
 }
@@ -622,7 +625,7 @@ TEST_CASE("an accepted draft leaves the draft slots in place") {
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, agreeing_draft_step);
 
-    draft_once_in_slot_1(setup, 5, {700, 701, 702, 703});
+    draft_once_in_request_1(setup, 5, {700, 701, 702, 703});
 
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{700, 701, 702, 703}));
 }
@@ -632,7 +635,7 @@ TEST_CASE("a prefill chunk leaves every block of a recurrent state layout in pla
         SKIP("no CUDA device");
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, std::nullopt);
-    setup_prefill_chunk_of_slot_0(setup, true);
+    setup_prefill_chunk_of_request_0(setup, true);
     setup.table.history_positions[0].fill_(1);
     setup.table.rope_positions[0].fill_(1);
     setup.set_recurrent_blocks(0, {700, 701, 702, 703});
@@ -648,7 +651,7 @@ TEST_CASE("a rejected draft turns the draft slots and leaves the other blocks of
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
 
-    draft_once_in_slot_1(setup, 2, {700, 701, 702, 703});
+    draft_once_in_request_1(setup, 2, {700, 701, 702, 703});
 
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{701, 700, 702, 703}));
 }
@@ -659,7 +662,7 @@ TEST_CASE("an accepted draft at the end of a page leaves every block of a recurr
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, agreeing_draft_step);
 
-    draft_once_in_slot_1(setup, 2, {700, 701, 702, 703});
+    draft_once_in_request_1(setup, 2, {700, 701, 702, 703});
 
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{700, 701, 702, 703}));
 }
@@ -671,7 +674,7 @@ TEST_CASE("the draft slots of a request outside the step stay in place") {
     step_setup setup(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
     setup.set_recurrent_blocks(0, {700, 701, 702, 703});
 
-    draft_once_in_slot_1(setup, 5, {800, 801, 802, 803});
+    draft_once_in_request_1(setup, 5, {800, 801, 802, 803});
 
     REQUIRE((setup.recurrent_blocks(0) == std::vector<std::int64_t>{700, 701, 702, 703}));
     REQUIRE((setup.recurrent_blocks(1) == std::vector<std::int64_t>{801, 800, 802, 803}));
@@ -682,7 +685,7 @@ TEST_CASE("a step on a table without eviction policies leaves the accumulated ma
         SKIP("no CUDA device");
     }
     step_setup setup;
-    setup_prefill_chunk_of_slot_0(setup, true);
+    setup_prefill_chunk_of_request_0(setup, true);
 
     setup.run(no_drafts);
 
@@ -696,7 +699,7 @@ TEST_CASE("a prefill chunk inside its mass window adds the mass of column 0 to t
     }
     step_setup setup;
     constant_mass_model mass_model = make_column_0_mass_model();
-    setup_prefill_chunk_of_slot_0(setup, true);
+    setup_prefill_chunk_of_request_0(setup, true);
     set_mass_policy(setup, 0, 16, 8, 0.25, 2.0F, 4.0F);
 
     setup.run_model(mass_model, no_drafts);
@@ -715,7 +718,7 @@ TEST_CASE("a request with a rejected draft adds the mass of its kept token to th
     }
     step_setup setup(model_layouts::kv, disagreeing_draft_step);
     constant_mass_model mass_model = make_column_0_mass_model();
-    setup_drafting_slot_1(setup);
+    setup_drafting_request_1(setup);
     set_mass_policy(setup, 1, 24, 8, 0.25, 2.0F, 4.0F);
 
     const step_output output = setup.run_model(mass_model, one_draft);
@@ -739,13 +742,13 @@ TEST_CASE("a step evicts the pages of a request whose cycle ends with the step, 
     }
     step_setup setup;
     setup_prefill_chunk_at_cycle_end(setup);
-    setup.change.evicting_slot_ids[0].fill_(0);
+    setup.change.evicting_request_ids[0].fill_(0);
     step_setup eager_setup;
     setup_prefill_chunk_at_cycle_end(eager_setup);
 
     setup.run(no_drafts);
     eager_setup.run(no_drafts);
-    eager_setup.change.evicting_slot_ids[0].fill_(0);
+    eager_setup.change.evicting_request_ids[0].fill_(0);
     evict_pages(eager_setup.table, eager_setup.change, communicator(), c10::cuda::getCurrentCUDAStream());
 
     REQUIRE(entry(setup.table.history_positions, 0) == 12);
@@ -753,7 +756,7 @@ TEST_CASE("a step evicts the pages of a request whose cycle ends with the step, 
     REQUIRE(setup.table.block_counts[0][0].item<std::int32_t>() == 1);
     REQUIRE(setup.table.block_ptrs[0][0].item<std::int64_t>() == 102);
     REQUIRE(setup.table.block_rope_positions[0][0].item<std::int32_t>() == 0);
-    REQUIRE(equal_slot_rows(setup.table, eager_setup.table));
+    REQUIRE(equal_request_rows(setup.table, eager_setup.table));
 }
 
 TEST_CASE("a step of an engine without evicting requests runs like a step with them") {
@@ -764,14 +767,14 @@ TEST_CASE("a step of an engine without evicting requests runs like a step with t
     shape.max_evicting_requests = 0;
     step_setup setup;
     setup.change = make_step_change(shape, setup.descriptors, size_bucket, device);
-    setup.change.request_slot_ids.fill_(scratch_slot);
-    setup.change.appended_block_slots.fill_(scratch_slot);
-    setup.change.replaced_block_slots.fill_(scratch_slot);
-    setup_decoding_slot_1(setup);
+    setup.change.request_ids.fill_(scratch_request_id);
+    setup.change.appended_block_request_ids.fill_(scratch_request_id);
+    setup.change.replaced_block_request_ids.fill_(scratch_request_id);
+    setup_decoding_request_1(setup);
 
     const step_output output = setup.run(no_drafts);
 
-    REQUIRE(setup.change.evicting_slot_ids.numel() == 0);
+    REQUIRE(setup.change.evicting_request_ids.numel() == 0);
     REQUIRE(first_generated_token(output, 0) == 10);
     REQUIRE(entry(setup.table.history_positions, 1) == 21);
 }

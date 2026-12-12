@@ -183,7 +183,7 @@ TEST_CASE("a context window that is a multiple of the page size has no extra pag
     REQUIRE(layout_block_capacity(kv_descriptor, shape) == 6);
 }
 
-TEST_CASE("the table has one row per slot, one scratch row and the columns of its shape") {
+TEST_CASE("the table has one row per request id, one scratch row and the columns of its shape") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }

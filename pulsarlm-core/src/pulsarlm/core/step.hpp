@@ -28,10 +28,10 @@ struct step_change {
     at::Tensor buffer;  // uint8 [bytes]
 
     /*!
-     * @brief The slot of each request of the step, in the order of the requests. The entries after the last request
-     * are the scratch slot.
+     * @brief The request id of each request of the step, in the order of the requests. The entries after the last
+     * request name the scratch row.
      */
-    at::Tensor request_slot_ids;  // int32 [max_running_requests]
+    at::Tensor request_ids;  // int32 [max_running_requests]
     /*!
      * @brief The number of input tokens of each request. 0 after the last request.
      */
@@ -62,18 +62,19 @@ struct step_change {
      */
     at::Tensor written_block_counts;  // int32 [max_running_requests]
     /*!
-     * @brief The slots of the requests of the step whose eviction cycle ends with the step. The step keeps every
+     * @brief The request ids of the requests of the step whose eviction cycle ends with the step. The step keeps every
      * input token of such a request, and the last of them is the last token before a cycle end of the request. The
-     * entries after the last such request are the scratch slot.
+     * entries after the last such request name the scratch row.
      */
-    at::Tensor evicting_slot_ids;  // int32 [max_evicting_requests]
+    at::Tensor evicting_request_ids;  // int32 [max_evicting_requests]
 
     /*!
      * @brief The blocks that the step appends to the block lists of page layouts. Entry i appends
-     * appended_block_ptrs[i] to the blocks of layout appended_block_layouts[i] of slot appended_block_slots[i], in
-     * the order of the entries. The entries after the last appended block name the scratch slot.
+     * appended_block_ptrs[i] to the blocks of layout appended_block_layouts[i] of the request
+     * appended_block_request_ids[i], in the order of the entries. The entries after the last appended block name the
+     * scratch row.
      */
-    at::Tensor appended_block_slots;  // int32 [appended blocks]
+    at::Tensor appended_block_request_ids;  // int32 [appended blocks]
     at::Tensor appended_block_layouts;  // int32 [appended blocks]
     /*!
      * @brief The position of each appended block after the end that its block list has before the step: 0 for the
@@ -84,10 +85,10 @@ struct step_change {
 
     /*!
      * @brief The blocks that the step puts in place of blocks of recurrent state layouts. Entry i writes
-     * replaced_block_ptrs[i] at replaced_block_indices[i] in the row of slot replaced_block_slots[i]. The entries
-     * after the last replaced block name the scratch slot.
+     * replaced_block_ptrs[i] at replaced_block_indices[i] in the row of the request replaced_block_request_ids[i].
+     * The entries after the last replaced block name the scratch row.
      */
-    at::Tensor replaced_block_slots;  // int32 [replaced blocks]
+    at::Tensor replaced_block_request_ids;  // int32 [replaced blocks]
     at::Tensor replaced_block_indices;  // int32 [replaced blocks]
     at::Tensor replaced_block_ptrs;  // int64 [replaced blocks]
 
@@ -111,8 +112,7 @@ struct step_change {
  * no blocks.
  *
  * @param change The change of the step on the GPU of table.
- * @pre Every entry of change names a slot of table or the scratch slot, and every appended block fits in the
- * capacity of its layout.
+ * @pre Every entry of change names a row of table, and every appended block fits in the capacity of its layout.
  */
 void apply_step_change(request_table& table, const step_change& change, c10::cuda::CUDAStream stream);
 
@@ -139,7 +139,7 @@ step_change make_step_change(
  * @brief Queues the batch of a step from the request table and the change of the step.
  *
  * The tensors of the batch are in the order of the requests of the step. request_token_ids has the size of the size
- * bucket of change. sequence_block_ptrs and sequence_rope_positions have as many entries as the rows of the slots
+ * bucket of change. sequence_block_ptrs and sequence_rope_positions have as many entries as the rows of the requests
  * of table have blocks together.
  *
  * The mass weight of an input token is 0 when the request evicts no page by its score, and when the history position
@@ -179,7 +179,7 @@ step_output make_host_step_output(const engine_shape& shape);
  * @brief Queues one step on stream: the change of the step on the table, the draft passes, the batch, the model,
  * the head, the verification of the draft tokens, the mass of the kept tokens in the accumulated mass, the keys and
  * values of the draft model for the kept tokens, the new state of the requests of the step in the table, and the
- * eviction of the requests that change.evicting_slot_ids names.
+ * eviction of the requests that change.evicting_request_ids names.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
@@ -206,8 +206,8 @@ step_output make_host_step_output(const engine_shape& shape);
  * one remaining token.
  * @pre num_drafts is at most the draft slots of table minus 1, and 0 when drafter is null.
  * @pre No request of the step has an input token after its next cycle end.
- * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one
- * input token, and change.evicting_slot_ids names its slot. change.evicting_slot_ids names no other slot.
+ * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one input
+ * token, and change.evicting_request_ids names its request id. change.evicting_request_ids names no other request id.
  * @pre The preconditions of evict_pages.
  */
 step_output queue_step(

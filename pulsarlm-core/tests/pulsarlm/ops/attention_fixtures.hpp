@@ -899,8 +899,8 @@ require_bitwise_equal(const attention_batch& b, const measured_attention& first,
 
 /*!
  * @brief Two KV heads over two query heads each, with a decode request, a request verifying drafts, a prefill chunk, a
- * request without input tokens and a slot past the real requests. The RoPE positions are shared, and the block lists of
- * the decode request lack a page that the other KV head keeps, in each KV head. The lists run past the end of their
+ * request without input tokens and an entry past the real requests. The RoPE positions are shared, and the block lists
+ * of the decode request lack a page that the other KV head keeps, in each KV head. The lists run past the end of their
  * requests.
  */
 inline attention_case mixed_case(at::ScalarType dtype) {

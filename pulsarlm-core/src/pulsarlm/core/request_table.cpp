@@ -201,14 +201,14 @@ request_table make_request_table(
 
     const std::vector<std::int64_t> gathered_ids = gather_kv_layout_ids(descriptors, comm, device);
     const std::int64_t table_rows = static_cast<std::int64_t>(shape.max_running_requests) + 1;
-    const std::int64_t slot_blocks = layout_offsets.back();
+    const std::int64_t request_blocks = layout_offsets.back();
     const std::int64_t layouts = static_cast<std::int64_t>(descriptors.size());
     const std::int64_t hidden_columns = static_cast<std::int64_t>(draft_hidden_dim);
     const at::TensorOptions options = at::device(device);
 
     return request_table{
-        .block_ptrs = at::zeros({table_rows, slot_blocks}, options.dtype(at::kLong)),
-        .block_rope_positions = at::zeros({table_rows, slot_blocks}, options.dtype(at::kInt)),
+        .block_ptrs = at::zeros({table_rows, request_blocks}, options.dtype(at::kLong)),
+        .block_rope_positions = at::zeros({table_rows, request_blocks}, options.dtype(at::kInt)),
         .block_counts = at::zeros({table_rows, layouts}, options.dtype(at::kInt)),
         .temperatures = at::zeros({table_rows}, options.dtype(at::kFloat)),
         .top_k = at::zeros({table_rows}, options.dtype(at::kLong)),

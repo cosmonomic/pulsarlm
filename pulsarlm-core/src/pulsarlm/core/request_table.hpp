@@ -14,135 +14,135 @@
 namespace pulsarlm::core {
 
 /*!
- * @brief The state of the running requests on one GPU, one row per slot and one scratch row after them.
+ * @brief The state of the running requests on one GPU, one row per request id and one scratch row after them.
  *
- * A slot is the row of one running request, from the start of the request until its last step completes. The
- * scratch row is the slot shape.max_running_requests, which the entries of a step without a request name, so that
- * the graph of a step reads and writes them without a mask. The contents of the scratch row have no meaning. The host
- * writes the fields of the first group through the change of a step. The GPU writes the fields of the second group
- * inside the graph of a step, after the host has set them once when a request takes the slot.
+ * Row r contains the state of the running request whose request id is r, from the start of the request until its
+ * last step completes. The scratch row is the row shape.max_running_requests, which the entries of a step without a
+ * request name, so that the graph of a step reads and writes them without a mask. The contents of the scratch row
+ * have no meaning. The host writes the fields of the first group through the change of a step. The GPU writes the
+ * fields of the second group inside the graph of a step, after the host has set them once when the request starts.
  */
 struct request_table {
     /*!
-     * @brief The blocks of every layout of each slot. The blocks of layout d of a slot are the entries
-     * [layout_offsets[d], layout_offsets[d] + block_counts[slot, d]) of the row of the slot.
+     * @brief The blocks of every layout of each request. The blocks of layout d of a request are the entries
+     * [layout_offsets[d], layout_offsets[d] + block_counts[request_id, d]) of the row of the request.
      */
-    at::Tensor block_ptrs;  // int64 [slots + 1, slot_blocks]
+    at::Tensor block_ptrs;  // int64 [max_running_requests + 1, request_blocks]
     /*!
      * @brief The RoPE position of the first token of each block of block_ptrs.
      */
-    at::Tensor block_rope_positions;  // int32 [slots + 1, slot_blocks]
-    at::Tensor block_counts;  // int32 [slots + 1, layouts]
-    at::Tensor temperatures;  // fp32 [slots + 1]
-    at::Tensor top_k;  // int64 [slots + 1]
-    at::Tensor top_p;  // fp32 [slots + 1]
-    at::Tensor seeds;  // int64 [slots + 1]
+    at::Tensor block_rope_positions;  // int32 [max_running_requests + 1, request_blocks]
+    at::Tensor block_counts;  // int32 [max_running_requests + 1, layouts]
+    at::Tensor temperatures;  // fp32 [max_running_requests + 1]
+    at::Tensor top_k;  // int64 [max_running_requests + 1]
+    at::Tensor top_p;  // fp32 [max_running_requests + 1]
+    at::Tensor seeds;  // int64 [max_running_requests + 1]
     /*!
      * @brief The number of tokens of one eviction cycle of the request. The cycle ends of a request are the multiples
      * of cycle_tokens in its history.
      */
-    at::Tensor cycle_tokens;  // int64 [slots + 1]
+    at::Tensor cycle_tokens;  // int64 [max_running_requests + 1]
     /*!
      * @brief The number of tokens at the end of each cycle whose attention adds to the accumulated mass.
      */
-    at::Tensor mass_tokens;  // int64 [slots + 1]
+    at::Tensor mass_tokens;  // int64 [max_running_requests + 1]
     /*!
      * @brief The number of pages at the start of the history that the request never evicts.
      */
-    at::Tensor sink_pages;  // int32 [slots + 1]
+    at::Tensor sink_pages;  // int32 [max_running_requests + 1]
     /*!
      * @brief The number of pages before a cycle end that the eviction at that cycle end does not evict.
      */
-    at::Tensor working_pages;  // int32 [slots + 1]
+    at::Tensor working_pages;  // int32 [max_running_requests + 1]
     /*!
      * @brief The largest number of pages that the request has at a cycle end before the eviction, or 0 for a request
      * without a capacity.
      */
-    at::Tensor capacity_pages;  // int32 [slots + 1]
+    at::Tensor capacity_pages;  // int32 [max_running_requests + 1]
     /*!
      * @brief The quantile of the standard normal distribution at the eviction threshold of the request. A kv layout
      * evicts a page whose score is below the mean of the scores of the layout plus this value times their standard
      * deviation. Minus infinity for a request that evicts no page by its score, which also measures no mass.
      */
-    at::Tensor threshold_quantiles;  // fp64 [slots + 1]
+    at::Tensor threshold_quantiles;  // fp64 [max_running_requests + 1]
     /*!
      * @brief The number of samples that the density moments of a kv layout have before the layout samples scores,
-     * and that its score moments have before the layout evicts by score. At least 2 for a slot that a request
+     * and that its score moments have before the layout evicts by score. At least 2 for a row that a request
      * has.
      */
-    at::Tensor min_samples;  // int64 [slots + 1]
+    at::Tensor min_samples;  // int64 [max_running_requests + 1]
     /*!
-     * @brief The rate per token at which the accumulated mass decays, above 0 and at most 1 for a slot that a
+     * @brief The rate per token at which the accumulated mass decays, above 0 and at most 1 for a row that a
      * request has.
      */
-    at::Tensor attention_mass_decays;  // fp64 [slots + 1]
+    at::Tensor attention_mass_decays;  // fp64 [max_running_requests + 1]
 
     /*!
      * @brief The next input token of the request.
      */
-    at::Tensor tokens;  // int64 [slots + 1]
+    at::Tensor tokens;  // int64 [max_running_requests + 1]
     /*!
      * @brief The draft hidden state of the model for the last token of the request that is computed and accepted,
      * which the draft model reads for the next input token. Zeros at the start of a history. The tensor has no
      * columns when the engine has no draft model.
      */
-    at::Tensor draft_hidden;  // [slots + 1, draft hidden dim]
+    at::Tensor draft_hidden;  // [max_running_requests + 1, draft hidden dim]
     /*!
      * @brief The number of tokens of the request that are computed and accepted.
      */
-    at::Tensor history_positions;  // int64 [slots + 1]
+    at::Tensor history_positions;  // int64 [max_running_requests + 1]
     /*!
      * @brief The RoPE position of the next input token of the request.
      */
-    at::Tensor rope_positions;  // int64 [slots + 1]
+    at::Tensor rope_positions;  // int64 [max_running_requests + 1]
     /*!
      * @brief The index of the next token that the request generates, which selects its random numbers.
      */
-    at::Tensor draw_counts;  // int64 [slots + 1]
+    at::Tensor draw_counts;  // int64 [max_running_requests + 1]
     /*!
      * @brief The number of tokens that the request can still generate.
      */
-    at::Tensor remaining_tokens;  // int64 [slots + 1]
+    at::Tensor remaining_tokens;  // int64 [max_running_requests + 1]
     /*!
      * @brief The accumulated mass of every block of each kv layout, one entry for each query head of the layout. The
-     * entries of block i of layout d of a slot start at layout_mass_offsets[d, 0] + i x query_heads of d in the row
-     * of the slot, and the blocks are in the order of block_ptrs. The entries of a block that the request does not
+     * entries of block i of layout d of a request start at layout_mass_offsets[d, 0] + i x query_heads of d in the row
+     * of the request, and the blocks are in the order of block_ptrs. The entries of a block that the request does not
      * have are 0.
      */
-    at::Tensor mass_sums;  // fp32 [slots + 1, slot mass columns]
+    at::Tensor mass_sums;  // fp32 [max_running_requests + 1, request mass columns]
     /*!
-     * @brief The accumulated norm of the mass of every block of each kv layout. The entry of block i of layout d of
-     * a slot is at layout_mass_offsets[d, 1] + i in the row of the slot. The density of a block in a query head is
+     * @brief The accumulated norm of the mass of every block of each kv layout. The entry of block i of layout d of a
+     * request is at layout_mass_offsets[d, 1] + i in the row of the request. The density of a block in a query head is
      * its entry of mass_sums divided by its entry of mass_norms.
      */
-    at::Tensor mass_norms;  // fp32 [slots + 1, slot kv blocks]
+    at::Tensor mass_norms;  // fp32 [max_running_requests + 1, request kv blocks]
     /*!
      * @brief The number of pages whose densities each kv layout of the request has sampled.
      */
-    at::Tensor density_counts;  // int64 [slots + 1, kv layouts]
+    at::Tensor density_counts;  // int64 [max_running_requests + 1, kv layouts]
     /*!
      * @brief The mean of the sampled densities of each query head of each kv layout. The entries of layout d start
-     * at layout_head_offsets[d] in the row of the slot.
+     * at layout_head_offsets[d] in the row of the request.
      */
-    at::Tensor density_means;  // fp64 [slots + 1, slot query heads]
+    at::Tensor density_means;  // fp64 [max_running_requests + 1, request query heads]
     /*!
      * @brief The sum of the squared differences between the sampled densities of each query head and their mean, at
      * the place of the query head in density_means.
      */
-    at::Tensor density_m2s;  // fp64 [slots + 1, slot query heads]
+    at::Tensor density_m2s;  // fp64 [max_running_requests + 1, request query heads]
     /*!
      * @brief The number of page scores that each kv layout of the request has sampled.
      */
-    at::Tensor score_counts;  // int64 [slots + 1, kv layouts]
-    at::Tensor score_means;  // fp64 [slots + 1, kv layouts]
+    at::Tensor score_counts;  // int64 [max_running_requests + 1, kv layouts]
+    at::Tensor score_means;  // fp64 [max_running_requests + 1, kv layouts]
     /*!
      * @brief The sum of the squared differences between the sampled scores of each kv layout and their mean.
      */
-    at::Tensor score_m2s;  // fp64 [slots + 1, kv layouts]
+    at::Tensor score_m2s;  // fp64 [max_running_requests + 1, kv layouts]
 
     /*!
      * @brief The offset of the blocks of each layout in a row of block_ptrs, in the order of the descriptors. The
-     * last entry is slot_blocks. The shard never changes this tensor.
+     * last entry is request_blocks. The shard never changes this tensor.
      */
     at::Tensor layout_offsets;  // int32 [layouts + 1]
     /*!
@@ -226,9 +226,9 @@ struct request_table {
 std::size_t layout_block_capacity(const block_descriptor& descriptor, const engine_shape& shape);
 
 /*!
- * @brief Makes the table of a GPU. slots is shape.max_running_requests.
+ * @brief Makes the table of a GPU.
  *
- * Every entry is 0, except that threshold_quantiles is minus infinity and cycle_tokens is 1, so that a slot whose
+ * Every entry is 0, except that threshold_quantiles is minus infinity and cycle_tokens is 1, so that a row whose
  * eviction policy the host has not written measures no mass.
  *
  * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.

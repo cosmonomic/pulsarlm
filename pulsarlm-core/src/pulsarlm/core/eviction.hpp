@@ -18,7 +18,7 @@ namespace pulsarlm::core {
 double normal_quantile(double probability) noexcept;
 
 /*!
- * @brief Queues the eviction at the cycle end of each request that change.evicting_slot_ids names.
+ * @brief Queues the eviction at the cycle end of each request that change.evicting_request_ids names.
  *
  * For each such request, the call does the following in this order.
  *
@@ -52,10 +52,10 @@ double normal_quantile(double probability) noexcept;
  * positions in the order of the pages, in table.block_rope_positions of every layout, and table.rope_positions of
  * the request becomes the RoPE position after the last page.
  *
- * A sliding window layout evicts no page by score, and loses only the blocks of the pages that the request evicts
- * by age. A recurrent state layout loses no block. The call changes nothing for a request that
- * change.evicting_slot_ids does not name, and queues nothing when change.evicting_slot_ids has no entry. The call reads
- * nothing on the host, so a CUDA graph can capture it.
+ * A sliding window layout evicts no page by score, and loses only the blocks of the pages that the request evicts by
+ * age. A recurrent state layout loses no block. The call changes nothing for a request that change.evicting_request_ids
+ * does not name, and queues nothing when change.evicting_request_ids has no entry. The call reads nothing on the host,
+ * so a CUDA graph can capture it.
  *
  * @param change The change of the step on the GPU of table.
  * @param comm The communicator of this GPU. Every GPU of the communicator queues the call for the same requests in
@@ -65,9 +65,9 @@ double normal_quantile(double probability) noexcept;
  * @pre table.working_pages of each named request is at least the pages of table.cycle_tokens tokens, and covers the
  * window of every sliding window layout.
  * @pre comm.captures_all_reduce accepts the size of an fp32 tensor with one entry for each entry of
- * change.evicting_slot_ids and each of table.context_pages pages, with the pages rounded up to a multiple of 4.
+ * change.evicting_request_ids and each of table.context_pages pages, with the pages rounded up to a multiple of 4.
  * @pre When table.has_replica_layouts is true, comm.captures_all_gather accepts the size of two fp64 tensors with
- * one entry for each entry of change.evicting_slot_ids and each of table.context_pages pages.
+ * one entry for each entry of change.evicting_request_ids and each of table.context_pages pages.
  */
 void evict_pages(
     request_table& table,

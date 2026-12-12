@@ -31,8 +31,8 @@ namespace {
 // The ranks of one device spin on each other, and a kernel that loads lazily meanwhile can wait for them forever.
 [[maybe_unused]] const bool eager_module_loading = setenv("CUDA_MODULE_LOADING", "EAGER", 1) == 0;
 
-constexpr std::int32_t scratch_slot = 3;
-constexpr std::int64_t used_slots = 3;
+constexpr std::int32_t scratch_request_id = 3;
+constexpr std::int64_t used_request_ids = 3;
 constexpr std::size_t size_bucket = 8;
 
 constexpr bool with_drafts = true;
@@ -80,9 +80,9 @@ request_table make_table(const std::vector<block_descriptor>& descriptors, bool 
         communicator(),
         device
     );
-    table.top_k.narrow(0, 0, used_slots).fill_(std::numeric_limits<std::int64_t>::max());
-    table.top_p.narrow(0, 0, used_slots).fill_(2.0);
-    table.remaining_tokens.narrow(0, 0, used_slots).fill_(100);
+    table.top_k.narrow(0, 0, used_request_ids).fill_(std::numeric_limits<std::int64_t>::max());
+    table.top_p.narrow(0, 0, used_request_ids).fill_(2.0);
+    table.remaining_tokens.narrow(0, 0, used_request_ids).fill_(100);
     return table;
 }
 
@@ -124,47 +124,50 @@ class graph_setup {
 
     step_change make_host_change(std::size_t bucket) const {
         step_change change = make_step_change(step_shape(), this->descriptors, bucket, host_device);
-        change.request_slot_ids.fill_(scratch_slot);
-        change.evicting_slot_ids.fill_(scratch_slot);
-        change.appended_block_slots.fill_(scratch_slot);
-        change.replaced_block_slots.fill_(scratch_slot);
+        change.request_ids.fill_(scratch_request_id);
+        change.evicting_request_ids.fill_(scratch_request_id);
+        change.appended_block_request_ids.fill_(scratch_request_id);
+        change.replaced_block_request_ids.fill_(scratch_request_id);
         return change;
     }
 
-    void give_block(std::int64_t slot) {
+    void give_block(std::int64_t request_id) {
         this->blocks.push_back(at::zeros({64}, at::device(device).dtype(at::kByte)));
         const auto block_ptr = reinterpret_cast<std::int64_t>(this->blocks.back().data_ptr());
         for (request_table* table : this->tables()) {
-            table->block_ptrs[slot][0].fill_(block_ptr);
-            table->block_rope_positions[slot][0].fill_(0);
-            table->block_counts[slot][0].fill_(1);
+            table->block_ptrs[request_id][0].fill_(block_ptr);
+            table->block_rope_positions[request_id][0].fill_(0);
+            table->block_counts[request_id][0].fill_(1);
         }
     }
 
-    void set_recurrent_blocks(std::int64_t slot, const std::vector<std::int64_t>& block_ptrs) {
+    void set_recurrent_blocks(std::int64_t request_id, const std::vector<std::int64_t>& block_ptrs) {
         for (request_table* table : this->tables()) {
-            assign(table->block_ptrs[slot].narrow(0, recurrent_layout_offset, recurrent_layout_capacity), block_ptrs);
-            table->block_counts[slot][recurrent_layout].fill_(recurrent_layout_capacity);
+            assign(
+                table->block_ptrs[request_id].narrow(0, recurrent_layout_offset, recurrent_layout_capacity),
+                block_ptrs
+            );
+            table->block_counts[request_id][recurrent_layout].fill_(recurrent_layout_capacity);
         }
     }
 
     void write_requests(
         const step_change& change,
-        const std::vector<std::int32_t>& slots,
+        const std::vector<std::int32_t>& request_ids,
         const std::vector<std::int32_t>& input_token_counts,
         const std::vector<std::uint8_t>& reads_table_tokens,
         const std::vector<std::uint8_t>& drafts,
         const std::vector<std::uint8_t>& generates
     ) {
-        const std::int64_t requests = static_cast<std::int64_t>(slots.size());
-        assign(change.request_slot_ids.narrow(0, 0, requests), slots);
+        const std::int64_t requests = static_cast<std::int64_t>(request_ids.size());
+        assign(change.request_ids.narrow(0, 0, requests), request_ids);
         assign(change.input_token_counts.narrow(0, 0, requests), input_token_counts);
         assign(change.reads_table_tokens.narrow(0, 0, requests), reads_table_tokens);
         assign(change.drafts.narrow(0, 0, requests), drafts);
         assign(change.generates.narrow(0, 0, requests), generates);
         change.written_block_counts.narrow(0, 0, requests).fill_(1);
-        for (const std::int32_t slot : slots) {
-            this->give_block(slot);
+        for (const std::int32_t request_id : request_ids) {
+            this->give_block(request_id);
         }
     }
 
@@ -253,20 +256,20 @@ std::vector<at::Tensor> step_written_fields(const request_table& table) {
 }
 
 /*!
- * @brief The rows of the slots of each field of step_written_fields on the host. The scratch row is left out, because
- * several padding entries of a step write the scratch row in an undefined order.
+ * @brief The rows of the requests of each field of step_written_fields on the host. The scratch row is left out,
+ * because several padding entries of a step write the scratch row in an undefined order.
  */
-std::vector<at::Tensor> slot_rows(const request_table& table) {
+std::vector<at::Tensor> request_rows(const request_table& table) {
     std::vector<at::Tensor> rows;
     for (const at::Tensor& field : step_written_fields(table)) {
-        rows.push_back(field.narrow(0, 0, used_slots).cpu());
+        rows.push_back(field.narrow(0, 0, used_request_ids).cpu());
     }
     return rows;
 }
 
 void require_equal_tables(const request_table& eager_table, const request_table& replayed_table) {
-    const std::vector<at::Tensor> eager_rows = slot_rows(eager_table);
-    const std::vector<at::Tensor> replayed_rows = slot_rows(replayed_table);
+    const std::vector<at::Tensor> eager_rows = request_rows(eager_table);
+    const std::vector<at::Tensor> replayed_rows = request_rows(replayed_table);
     for (std::size_t field = 0; field < eager_rows.size(); field++) {
         REQUIRE(at::equal(eager_rows[field], replayed_rows[field]));
     }
@@ -302,7 +305,7 @@ void require_equal_steps(
     require_equal_tables(setup.eager_table, setup.replayed_table);
 }
 
-void setup_drafting_slot_1(graph_setup& setup, const step_change& change) {
+void setup_drafting_request_1(graph_setup& setup, const step_change& change) {
     setup.write_requests(change, {1}, {2}, {true}, {true}, {true});
     for (request_table* table : setup.tables()) {
         table->tokens[1].fill_(9);
@@ -310,7 +313,7 @@ void setup_drafting_slot_1(graph_setup& setup, const step_change& change) {
     }
 }
 
-void setup_decoding_slot_1(graph_setup& setup, const step_change& change) {
+void setup_decoding_request_1(graph_setup& setup, const step_change& change) {
     setup.write_requests(change, {1}, {1}, {true}, {false}, {true});
     for (request_table* table : setup.tables()) {
         table->tokens[1].fill_(9);
@@ -321,7 +324,7 @@ void setup_decoding_slot_1(graph_setup& setup, const step_change& change) {
 void require_equal_sampling_steps(std::int64_t top_k, bool filters) {
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
-    setup_drafting_slot_1(setup, change);
+    setup_drafting_request_1(setup, change);
     for (request_table* table : setup.tables()) {
         table->temperatures[1].fill_(1.0);
         table->top_k[1].fill_(top_k);
@@ -345,7 +348,7 @@ TEST_CASE("a replayed step whose draft is accepted equals the eager step") {
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
-    setup_drafting_slot_1(setup, change);
+    setup_drafting_request_1(setup, change);
 
     require_equal_steps(setup, change, with_drafts, without_filters, {2, 0, 0});
 }
@@ -356,7 +359,7 @@ TEST_CASE("a replayed step whose draft is rejected equals the eager step") {
     }
     graph_setup setup(model_layouts::kv, disagreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
-    setup_drafting_slot_1(setup, change);
+    setup_drafting_request_1(setup, change);
 
     require_equal_steps(setup, change, with_drafts, without_filters, {1, 0, 0});
 }
@@ -367,7 +370,7 @@ TEST_CASE("a replayed step without drafts in a set with a draft sampler equals t
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
-    setup_decoding_slot_1(setup, change);
+    setup_decoding_request_1(setup, change);
 
     require_equal_steps(setup, change, without_drafts, without_filters, {1, 0, 0});
 }
@@ -378,7 +381,7 @@ TEST_CASE("a set without a draft sampler replays a step without drafts") {
     }
     graph_setup setup(model_layouts::kv, std::nullopt);
     const step_change change = setup.make_host_change(size_bucket);
-    setup_decoding_slot_1(setup, change);
+    setup_decoding_request_1(setup, change);
 
     require_equal_steps(setup, change, without_drafts, without_filters, {1, 0, 0});
 }
@@ -412,13 +415,13 @@ TEST_CASE("a replayed step that accumulates mass equals the eager step") {
     assign(change.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
     for (request_table* table : setup.tables()) {
         table->tokens[0].fill_(9);
-        for (const std::int64_t slot : {0, 2}) {
-            table->cycle_tokens[slot].fill_(16);
-            table->mass_tokens[slot].fill_(16);
-            table->threshold_quantiles[slot].fill_(0.0);
-            table->attention_mass_decays[slot].fill_(0.25);
-            table->mass_sums[slot][0].fill_(2.0);
-            table->mass_norms[slot][0].fill_(4.0);
+        for (const std::int64_t request_id : {0, 2}) {
+            table->cycle_tokens[request_id].fill_(16);
+            table->mass_tokens[request_id].fill_(16);
+            table->threshold_quantiles[request_id].fill_(0.0);
+            table->attention_mass_decays[request_id].fill_(0.25);
+            table->mass_sums[request_id][0].fill_(2.0);
+            table->mass_norms[request_id][0].fill_(4.0);
         }
     }
 
@@ -438,8 +441,8 @@ TEST_CASE("a replayed step that evicts the pages of a request at its cycle end e
     );
     graph_setup setup(mass_model, std::nullopt);
     const step_change change = setup.make_host_change(size_bucket);
-    setup_decoding_slot_1(setup, change);
-    change.evicting_slot_ids[0].fill_(1);
+    setup_decoding_request_1(setup, change);
+    change.evicting_request_ids[0].fill_(1);
     for (request_table* table : setup.tables()) {
         assign(table->block_ptrs[1].narrow(0, 0, 3), std::vector<std::int64_t>{100, 101, 102});
         assign(table->block_rope_positions[1].narrow(0, 0, 3), std::vector<std::int32_t>{0, 4, 8});
@@ -470,7 +473,7 @@ TEST_CASE("two steps queued without a wait between them equal two eager steps") 
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
     const step_change first_change = setup.make_host_change(size_bucket);
-    setup_drafting_slot_1(setup, first_change);
+    setup_drafting_request_1(setup, first_change);
     const step_change second_change = setup.make_host_change(size_bucket);
     second_change.buffer.copy_(first_change.buffer);
     setup.build_graphs();
@@ -493,7 +496,7 @@ TEST_CASE("a replayed step of the smallest size bucket equals the eager step") {
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
     const step_change change = setup.make_host_change(make_input_size_buckets(step_shape()).front());
-    setup_decoding_slot_1(setup, change);
+    setup_decoding_request_1(setup, change);
 
     require_equal_steps(setup, change, without_drafts, without_filters, {1, 0, 0});
 }
@@ -507,7 +510,7 @@ TEST_CASE("a replayed step of the largest size bucket with an appended block equ
     setup.write_requests(change, {0, 1, 2}, {8, 2, 2}, {false, true, true}, {false, true, true}, {true, true, true});
     assign(change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0});
     change.written_block_counts[0].fill_(2);
-    change.appended_block_slots[0].fill_(0);
+    change.appended_block_request_ids[0].fill_(0);
     change.appended_block_layouts[0].fill_(0);
     change.appended_block_offsets[0].fill_(0);
     change.appended_block_ptrs[0].fill_(4096);
@@ -554,7 +557,7 @@ TEST_CASE(
     }
     graph_setup setup(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
-    setup_drafting_slot_1(setup, change);
+    setup_drafting_request_1(setup, change);
     for (request_table* table : setup.tables()) {
         table->history_positions[1].fill_(5);
     }
@@ -574,14 +577,14 @@ TEST_CASE("the capture of the graphs leaves the table unchanged") {
     }
     graph_setup setup(model_layouts::kv_and_recurrent_state, agreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
-    setup_drafting_slot_1(setup, change);
+    setup_drafting_request_1(setup, change);
     setup.set_recurrent_blocks(1, {700, 701, 702, 703});
-    const std::vector<at::Tensor> rows_before = slot_rows(setup.replayed_table);
+    const std::vector<at::Tensor> rows_before = request_rows(setup.replayed_table);
 
     setup.build_graphs();
     setup.synchronize();
 
-    const std::vector<at::Tensor> rows_after = slot_rows(setup.replayed_table);
+    const std::vector<at::Tensor> rows_after = request_rows(setup.replayed_table);
     for (std::size_t field = 0; field < rows_before.size(); field++) {
         REQUIRE(at::equal(rows_after[field], rows_before[field]));
     }
@@ -600,7 +603,7 @@ TEST_CASE("two threads that capture their graphs at the same time both replay a 
         try {
             graph_setup setup(model_layouts::kv, agreeing_draft_step);
             const step_change change = setup.make_host_change(size_bucket);
-            setup_drafting_slot_1(setup, change);
+            setup_drafting_request_1(setup, change);
             start.arrive_and_wait();
             for (std::size_t capture = 0; capture < captures; capture++) {
                 setup.build_graphs();
@@ -612,8 +615,8 @@ TEST_CASE("two threads that capture their graphs at the same time both replay a 
                 return;
             }
             counts[thread] = host_copy<std::int32_t>(replayed_output.generated_counts);
-            const std::vector<at::Tensor> eager_rows = slot_rows(setup.eager_table);
-            const std::vector<at::Tensor> replayed_rows = slot_rows(setup.replayed_table);
+            const std::vector<at::Tensor> eager_rows = request_rows(setup.eager_table);
+            const std::vector<at::Tensor> replayed_rows = request_rows(setup.replayed_table);
             bool equal = host_copy<std::int32_t>(eager_output.generated_counts) == counts[thread];
             for (std::size_t field = 0; field < eager_rows.size(); field++) {
                 equal = equal && at::equal(eager_rows[field], replayed_rows[field]);

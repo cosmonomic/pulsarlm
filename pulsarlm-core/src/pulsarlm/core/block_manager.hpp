@@ -39,7 +39,7 @@ namespace pulsarlm::core {
  * another block.
  *
  * The manager reads no token and no row of the request table. A request id is a label that the caller
- * chooses, and the shard passes the request slot of the request.
+ * chooses, and the shard passes the request id that the request has in the request table.
  *
  * @pre One thread calls every function, which is the thread of the shard that owns the manager.
  */
