@@ -58,7 +58,7 @@ struct add_request_params {
      */
     sampling_params sampling;
     /*!
-     * @brief The largest number of tokens that the request generates.
+     * @brief The largest number of tokens that the request generates, at least 1 and at most 2^63 - 1.
      */
     std::uint64_t max_generated_tokens;
     eviction_policy eviction;
