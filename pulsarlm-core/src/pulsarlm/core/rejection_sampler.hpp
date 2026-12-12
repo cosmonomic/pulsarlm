@@ -38,7 +38,7 @@ struct verification_inputs {
      */
     at::Tensor draft_counts;  // int32 [max_running_requests]
     /*!
-     * @brief The tokens after which a request accepts no more tokens, possibly none.
+     * @brief The tokens that end a request, possibly none.
      */
     at::Tensor stop_tokens;  // int64 [stop tokens]
     /*!
@@ -49,7 +49,8 @@ struct verification_inputs {
 
 struct verification_output {
     /*!
-     * @brief The number of accepted draft tokens of each request.
+     * @brief The number of accepted draft tokens that each request keeps as input tokens. The count leaves out an
+     * accepted draft token that is the next token of its request.
      */
     at::Tensor accepted_count;  // int32 [max_running_requests]
     /*!

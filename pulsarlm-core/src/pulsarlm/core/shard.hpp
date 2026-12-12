@@ -214,6 +214,7 @@ class shard {
      * has 1 input token when its number of computed tokens plus shape.max_decode_tokens is at or after its next cycle
      * end.
      * @pre No input token of the step has a RoPE position at or after shape.max_context_window.
+     * @pre No request of the step has generated a stop token in a step that has completed.
      * @pre The next task of the shard for a step is step with params of this call.
      * @return The request slots of the requests that did not receive their blocks, in the order of the requests.
      * Such a request has no new block.

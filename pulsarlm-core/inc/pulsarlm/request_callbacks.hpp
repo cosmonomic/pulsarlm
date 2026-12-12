@@ -23,7 +23,7 @@ struct step_statistics {
      */
     std::size_t drafted_token_count;
     /*!
-     * @brief The number of those draft tokens that the step accepted.
+     * @brief The number of those draft tokens that the step accepted and kept as input tokens of the request.
      */
     std::size_t accepted_draft_count;
     /*!
