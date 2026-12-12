@@ -586,6 +586,10 @@ task<shard_state::add_result_type> shard_state::add_request(
             policy.n_sink + policy.n_working + policy.cycle_tokens
     );
     assert(params.sampling.seed.has_value());
+    assert(
+        params.max_generated_tokens >= 1 &&
+        params.max_generated_tokens <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+    );
     assert(params.tokens.size() >= params.state.tail_tokens.size());
     assert(
         std::ranges::equal(params.state.tail_tokens, std::span(params.tokens).first(params.state.tail_tokens.size()))

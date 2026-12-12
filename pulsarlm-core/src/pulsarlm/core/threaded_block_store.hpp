@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <utility>
 #include <vector>
 
 #include "pulsarlm/block_key.hpp"
@@ -45,7 +46,7 @@ class threaded_block_store final : public block_store {
 
     lease open_lease() override;
 
-    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>>
     find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) override;
 
     task<std::expected<void, block_store_io_error>> read_blocks(

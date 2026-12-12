@@ -65,7 +65,7 @@ class host_block_store::implementation_type {
     implementation_type& operator=(const implementation_type&) = delete;
 
     lease::id_type open_lease();
-    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>>
     find_state(lease::id_type lease_id, std::span<const digest> page_digests, std::stop_token cancellation);
     task<std::expected<void, block_store_io_error>> read_blocks(
         lease::id_type lease_id,
@@ -189,7 +189,7 @@ block_store::lease::id_type host_block_store::implementation_type::open_lease() 
     return lease_id;
 }
 
-task<std::expected<std::optional<std::vector<std::byte>>, block_store::block_store_io_error>>
+task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store::block_store_io_error>>
 host_block_store::implementation_type::find_state(
     lease::id_type lease_id,
     std::span<const digest> page_digests,
@@ -198,7 +198,7 @@ host_block_store::implementation_type::find_state(
     if (cancellation.stop_requested()) {
         co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
     }
-    std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>
+    std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>
         found = co_await this->backing_store
                     ->find_state(this->backing_lease(lease_id), page_digests, std::move(cancellation));
     if (!found.has_value()) {
@@ -668,7 +668,7 @@ block_store::lease host_block_store::open_lease() {
     return lease(*this, this->implementation->open_lease());
 }
 
-task<std::expected<std::optional<std::vector<std::byte>>, block_store::block_store_io_error>>
+task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store::block_store_io_error>>
 host_block_store::find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) {
     assert(finder.store == this);
     return this->implementation->find_state(finder.id, page_digests, std::move(cancellation));

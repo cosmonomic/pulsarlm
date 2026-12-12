@@ -13,7 +13,8 @@
 namespace pulsarlm::core {
 
 using io_result_type = std::expected<void, block_store::block_store_io_error>;
-using found_state_type = std::expected<std::optional<std::vector<std::byte>>, block_store::block_store_io_error>;
+using found_state_type = std::
+    expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store::block_store_io_error>;
 
 /*!
  * @brief Only this->store_thread reads and writes this->wrapped and this->leases.
