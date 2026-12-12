@@ -104,8 +104,8 @@ struct step_change {
  * replaced blocks of recurrent state layouts.
  *
  * The first block that the step appends to a list has the RoPE position of the last block of the list plus
- * table.page_size, or 0 for a list without blocks, and each further appended block of the list is table.page_size
- * later.
+ * table.page_size, where the list is the list before the step removes blocks from its front, or 0 for a list that
+ * has no block before the step. Each further appended block of the list is table.page_size later.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it. After the call, the scratch row of table has
  * no blocks.

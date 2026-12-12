@@ -50,7 +50,8 @@ struct kv_block_descriptor {
  * @brief A layout of blocks that contain one page each, where each input token attends only to the last window
  * positions.
  *
- * The engine releases a block once the history position of the request passes the end of the block plus the window.
+ * The engine releases a block once the history position of the request is at least the end of the block plus the
+ * window.
  */
 struct sliding_window_block_descriptor {
     std::size_t bytes;

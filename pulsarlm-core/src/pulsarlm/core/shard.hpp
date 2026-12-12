@@ -66,7 +66,9 @@ struct add_request_params {
     /*!
      * @brief The stored state of the request for this shard: one layout_state for each layout of the shard in the
      * order of block_descriptors(). The layout_state of a recurrent state layout has the page digest of the state
-     * at the end of the latest complete page, or no page digest. The eviction state of a kv layout has the query
+     * at the end of the latest complete page, or no page digest. The layout_state of a sliding window layout has
+     * the complete pages that end after the token count minus the window, which are consecutive. The eviction state
+     * of a kv layout has the query
      * heads of this GPU. A request without a stored state has the token count 0, the RoPE position 0 and no page
      * digest.
      */

@@ -145,6 +145,8 @@ class block_manager {
      * @param token_count The number of tokens of the request that the stored state contains.
      * @pre No request has the id request_id.
      * @pre token_count is a multiple of shape.page_size.
+     * @pre The keys of a sliding window layout are those of consecutive pages, the last of which ends at
+     * token_count.
      * @return Nothing once every block has its content, or the error of the first failed allocation, or the error
      * of the store. After an error the manager has no request with the id request_id.
      */
@@ -177,6 +179,8 @@ class block_manager {
      * @param input_token_counts The number of input tokens of each request in the step that work runs.
      * @pre The returned tasks start in the order of the steps of the shard, and for one request the calls of work
      * complete in the order in which the tasks started.
+     * @pre When the returned task starts, no queued GPU work still reads a sliding window block whose page ends at or
+     * before history_positions[i] minus the window of its layout.
      * @pre When work completes, no queued GPU work still writes a block of a page that work returns as complete,
      * and no queued GPU work still reads a block that kept_block_ptrs leaves out.
      * @pre The lists of kept_block_ptrs contain the blocks of the request in their order before work, without the
@@ -184,7 +188,8 @@ class block_manager {
      * @pre For a request whose change has kept_block_ptrs, no other task of grow_requests and no task of
      * store_blocks for the request is in progress from the start of the returned task until it completes.
      * @return Nothing, or the error of the first failed allocation. After an error no request has grown, and work
-     * did not run.
+     * did not run. The blocks that the call removed from sliding window lists stay removed, and the next call for
+     * the request that completes without an error contains their number in new_block_list::dropped_block_counts.
      */
     task<std::expected<void, allocation_error>> grow_requests(
         std::span<const request_id_type> request_ids,
