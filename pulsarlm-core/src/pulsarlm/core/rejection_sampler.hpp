@@ -77,7 +77,9 @@ class rejection_sampler {
      * A draft token d is accepted with the probability min(1, p(d) / q(d)), where p and q are the distributions that
      * sampling gives for the logits and for the draft logits. After the first rejected draft token, the next token is
      * drawn from max(0, p - q), normalized. After the last accepted draft token, the next token is drawn from p of the
-     * input token after it. Accepting stops after the first stop token and at max_accepted tokens.
+     * input token after it. Accepting stops at max_accepted tokens. An accepted draft token that is a stop token is
+     * the next token of its request: the request does not keep that token as an input token, and the verification
+     * accepts no draft token and draws no token after it.
      *
      * With the draw count c of a request in sampling, draft token j and its acceptance test use the draw count c + j,
      * a draw from max(0, p - q) at draft token j uses c + j, and the draw after all draft tokens uses c + the number of

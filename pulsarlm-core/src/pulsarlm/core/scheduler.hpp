@@ -70,11 +70,10 @@ struct request_progress {
  *
  * Every request of requests takes part in the step when the preconditions of shard::prepare allow the request at
  * least one input token. A request at or after its prefill_end_position decodes, with shape.max_decode_tokens input
- * tokens when the preconditions allow that number, and with 1 input token otherwise. A decoding request takes part
- * only when its unfinished_step_count is 0, because a step of the request can generate a stop token, which ends the
- * request. Another request takes a prefill chunk. The prefill chunks of the step have at most
- * shape.max_prefill_tokens input tokens together. The requests receive those tokens in the order of requests, each as
- * many as the preconditions and the rest of shape.max_prefill_tokens allow.
+ * tokens when the preconditions allow that number, and with 1 input token otherwise. Another request takes a
+ * prefill chunk. The prefill chunks of the step have at most shape.max_prefill_tokens input tokens together. The
+ * requests receive those tokens in the order of requests, each as many as the preconditions and the rest of
+ * shape.max_prefill_tokens allow.
  *
  * A request that has generated max_generated_tokens tokens at its history_position_bound takes no part, and neither
  * does a request whose rope_position_bound is at shape.max_context_window.
@@ -105,6 +104,7 @@ class scheduler {
      * @param store_retry_policy The retry policy of every call of find_state and write_state.
      * @pre shards is not empty, every shard has the shape shape, and shards and store outlive the scheduler.
      * @pre max_unfinished_steps is at least 1.
+     * @pre stop_tokens are the stop tokens of every shard of shards.
      */
     scheduler(
         std::span<shard> shards,

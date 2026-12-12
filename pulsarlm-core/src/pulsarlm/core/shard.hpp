@@ -82,7 +82,8 @@ struct add_request_params {
 struct step_output {
     /*!
      * @brief The tokens that each request of the step generated, in the order of the requests. Empty for
-     * a prefill chunk that does not complete the tokens that its request computes before it generates.
+     * a prefill chunk that does not complete the tokens that its request computes before it generates, and for
+     * a request that generated a stop token in an earlier step.
      */
     std::vector<std::vector<std::int64_t>> generated_tokens;
 };
@@ -108,7 +109,8 @@ class shard {
      *
      * @param make_modules Builds the modules of this GPU. The shard calls it once, on its own thread.
      * @param comm The member of this GPU in the group of the GPUs of the engine.
-     * @param stop_tokens The tokens after which a request accepts no more draft tokens.
+     * @param stop_tokens The tokens that end a request. A stop token that a request generates is the last token of
+     * its step, and a later step leaves the request as it is and generates no token for the request.
      * @param block_capacity_bytes The largest amount of device memory that all blocks together can take.
      * @param store The block store of the engine, which every thread can call.
      * @pre store outlives the shard.

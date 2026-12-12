@@ -138,6 +138,11 @@ struct queue_step_output {
  * token of the table as its first input token, and drafts when n is above 1. The step draws the next token of a
  * request when h plus n is at least its prefill end position.
  *
+ * A request whose token of the table is a stop token, and that would read that token as its first input token,
+ * takes no part in the step. The step computes no input token of such a request, generates no token for the
+ * request, and leaves the state of the request in table as before the step. The blocks that params adds for the
+ * request stay in the lists of the request.
+ *
  * A request that drafts has the draft tokens of the step after its token of the table. The step keeps the first
  * input token and the accepted draft tokens of such a request, and its next token is the token that the verification
  * draws. A request that reads its token of the table without drafts keeps that token. A prefill chunk keeps all of
@@ -153,8 +158,8 @@ struct queue_step_output {
  * recurrent state layout.
  *
  * @param drafter The draft sampler, or null when the engine has no draft model.
- * @param stop_tokens int64 [stop tokens] on the GPU of table, the tokens after which a request accepts no more
- * tokens.
+ * @param stop_tokens int64 [stop tokens] on the GPU of table, the tokens that end a request. A stop token that a
+ * request generates is the last token that the request generates, and no step computes that token as an input token.
  * @param num_drafts The number of draft tokens that the step samples for each request that drafts.
  * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
  * @pre The step has at least one request, and every request of the step has at least one input token and has
