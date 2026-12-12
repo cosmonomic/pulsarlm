@@ -4,99 +4,136 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <memory>
-#include <optional>
-#include <vector>
+#include <span>
 
 #include "pulsarlm/digest.hpp"
-#include "pulsarlm/state.hpp"
 
 namespace pulsarlm {
 
-// The state a request reached when an eviction cycle ended.
-struct cycle_end {
-    std::shared_ptr<const pulsarlm::state> state;
-};
-
-struct prefill_statistics {
-    // The prompt tokens taken from stored pages, and those of them on pages hot on the device.
-    std::size_t cached_token_count;
-    std::size_t device_cached_token_count;
-    // The prompt tokens the model computed, and the steps that computed them.
+/*!
+ * @brief What one step did for one request.
+ */
+struct step_statistics {
+    /*!
+     * @brief The number of input tokens of the request that the step computed and kept.
+     */
     std::size_t computed_token_count;
-    std::size_t step_count;
-    // Launch to write-back of each of those steps, summed.
-    std::chrono::steady_clock::duration step_duration;
-    // The bytes of each device's KV cache pool that the request's lines take when the prefill ends.
-    std::size_t device_memory;
-};
-
-struct decode_statistics {
-    // The bytes of each device's KV cache pool that the request's lines take when the token is delivered.
-    std::size_t device_memory;
-    // The drafts verified by the step that delivered the token, and those of them the step accepted.
+    /*!
+     * @brief The number of draft tokens of the request that the step verified.
+     */
     std::size_t drafted_token_count;
+    /*!
+     * @brief The number of those draft tokens that the step accepted.
+     */
     std::size_t accepted_draft_count;
-    // Launch to write-back of the step that delivered the token.
+    /*!
+     * @brief The time from the call of the step to its output on the host.
+     */
     std::chrono::steady_clock::duration step_duration;
 };
 
+/*!
+ * @brief What a request did from its submission to its end.
+ */
 struct request_statistics {
-    // The request's tokens, then the tokens it sampled.
+    /*!
+     * @brief The number of tokens in the params of the request plus the number of tokens that the request
+     * generated.
+     */
     std::size_t total_token_count;
-    // The tokens of the full pages of the state the request resumed, which it did not compute; that state's tail is
-    // computed again.
+    /*!
+     * @brief The number of tokens of the request that the request did not compute, because a stored state or hot
+     * blocks contain them.
+     */
     std::size_t cached_token_count;
-    // Those of the cached tokens on pages that every KV layer reading the page had hot in the KV cache when the request
-    // started, not read from the store.
-    std::size_t device_cached_token_count;
-    // The most bytes of each device's KV cache pool that the request's lines took at once, lines it shared with other
-    // requests included.
-    std::size_t peak_device_memory;
-    // The drafts the request's verify steps verified, and those of them they accepted.
+    /*!
+     * @brief The number of tokens of cached_token_count that the request took from hot blocks after its stored
+     * state.
+     */
+    std::size_t hot_token_count;
     std::size_t drafted_token_count;
     std::size_t accepted_draft_count;
-    // Launch to write-back of every step of the request, summed.
+    /*!
+     * @brief The sum of the step_duration of every step of the request.
+     */
     std::chrono::steady_clock::duration step_duration;
-    // The times a step's prologue preempted the request for its lines, and the tokens it forwarded again after them.
-    std::size_t preemption_count = 0;
-    std::size_t recomputed_token_count = 0;
+    /*!
+     * @brief The number of times that the engine removed the request from its GPUs for lack of blocks and started
+     * the request again later.
+     */
+    std::size_t preemption_count;
+    /*!
+     * @brief The number of tokens that the request computed again after those removals.
+     */
+    std::size_t recomputed_token_count;
 };
 
 enum class request_error {
-    // The store holds no state for the request's digest, or lacks a page of it.
+    /*!
+     * @brief The store has no state at the initial_digest of the request, or the tokens of the request differ from
+     * the tail tokens of that state. The caller can submit the request again from an earlier digest with more
+     * tokens.
+     */
     missing_state,
-    // The stored state breaks a rule of a state.
+    /*!
+     * @brief The bytes of the stored state of the request are not a state record that this build reads.
+     */
     invalid_state,
+    /*!
+     * @brief The blocks of the request alone do not fit the block memory of a GPU.
+     */
     oom,
-    // The request's view would exceed max_context_window tokens.
+    /*!
+     * @brief The request starts from an initial_digest, and its stored state and its tokens together do not fit
+     * the context window of the engine.
+     */
     context_exceeded,
     cancelled,
-    loop_exited,
+    /*!
+     * @brief A read or a write of the store for the request failed after its retries.
+     */
+    store_error,
 };
 
-// One request's prefill statistics, sampled tokens and cycle ends, then its end: its final state or an error. Calls come
-// one at a time and must not block; all but an on_end with loop_exited come from the loop thread.
+/*!
+ * @brief What a caller needs to continue the history of a request that ended without an error.
+ */
+struct request_end {
+    /*!
+     * @brief The digest of the latest complete page of the history of the request. The store has a state of the
+     * request at this page. The root digest of the request for a request without a complete page.
+     */
+    digest last_page_digest;
+    /*!
+     * @brief The number of tokens after that page, counted from the end of the tokens in the params of the request
+     * followed by the tokens that the request generated. A request that continues the history passes
+     * last_page_digest as its initial_digest, and those tokens followed by its new tokens.
+     */
+    std::size_t tail_token_count;
+};
+
+/*!
+ * @brief The output of one request. The scheduler calls every function from its own thread, one call at a time.
+ * A function does not block.
+ */
 class request_callbacks {
   public:
     virtual ~request_callbacks() = default;
 
-    // Called once, before any on_decode, when the step that computed the last prompt token is written back; not called
-    // for a request that fails before then.
-    virtual void on_prefill(const prefill_statistics& statistics) noexcept = 0;
-    virtual void on_decode(std::int64_t token, const decode_statistics& statistics) noexcept = 0;
-    virtual void on_cycle(cycle_end&& ended) noexcept = 0;
-    // Called once, last, with the request's final state, which leaves out the last sampled token, or its error, and its
-    // statistics up to its end, all zero for a request that never started.
-    virtual void on_end(
-        std::expected<std::shared_ptr<const pulsarlm::state>, request_error>&& result,
-        const request_statistics& statistics
-    ) noexcept = 0;
-    // Checked after each step; true ends the request with cancelled.
-    virtual bool cancelled() const noexcept = 0;
-};
+    /*!
+     * @brief Called once for each step of the request whose output counts, in the order of the steps.
+     * @param tokens The tokens that the request generated in the step, in their order. Empty for a prefill chunk
+     * that does not complete the tokens that the request computes before it generates.
+     */
+    virtual void on_step(std::span<const std::int64_t> tokens, const step_statistics& statistics) noexcept = 0;
 
-// Ends callbacks with loop_exited and value-initialized statistics.
-void end_with_loop_exited(std::unique_ptr<request_callbacks>& callbacks) noexcept;
+    /*!
+     * @brief Called once, as the last call.
+     * @param result The end of a request that ended by a stop token, by its token limit or by the context window
+     * of the engine, or the error of the request.
+     */
+    virtual void
+    on_end(std::expected<request_end, request_error> result, const request_statistics& statistics) noexcept = 0;
+};
 
 }  // namespace pulsarlm

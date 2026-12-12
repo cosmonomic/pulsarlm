@@ -6,12 +6,25 @@
 
 namespace pulsarlm {
 
-// temperature <= 0 samples the argmax. top_k 0 and top_p outside (0, 1) keep every token; with both set, a token must
-// pass both. top_p keeps a token while the probability of the tokens ranked above it is at most top_p.
+/*!
+ * @brief How a request draws each token that it generates.
+ *
+ * A token passes top_k when top_k is 0 or the token is among the top_k most probable tokens. A token passes top_p
+ * when top_p is outside (0, 1) or the probability of the tokens ranked above the token is at most top_p. The request
+ * draws among the tokens that pass both.
+ */
 struct sampling_params {
-    double temperature = 0.0;
-    double top_p = 1.0;
-    std::size_t top_k = 0;
+    /*!
+     * @brief The temperature of the distribution. With a value of 0 or below, the request takes the most probable
+     * token.
+     */
+    double temperature;
+    double top_p;
+    std::size_t top_k;
+    /*!
+     * @brief The seed of the random numbers of the request. Without a value in the params of submit, the engine
+     * chooses a seed.
+     */
     std::optional<std::uint64_t> seed;
 };
 

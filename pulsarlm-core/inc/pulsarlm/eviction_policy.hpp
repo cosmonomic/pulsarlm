@@ -33,7 +33,7 @@ struct eviction_policy {
     std::optional<std::size_t> mass_tokens;
     /*!
      * @brief The largest number of tokens of the request, rounded up to whole pages, or 0 for a request that evicts
-     * no page by its age.
+     * no page by its age. A negative value in the params of submit stands for the context window of the engine.
      */
     std::int64_t max_context_capacity;
     /*!
