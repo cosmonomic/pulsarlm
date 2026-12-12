@@ -62,14 +62,14 @@ class block_manager {
     };
 
     /*!
-     * @brief The blocks that grow_requests allocated for one call of work.
+     * @brief The blocks that one call of allocate_step_blocks allocated.
      */
     struct new_block_list {
         /*!
-         * @brief The blocks that the call appended to lists of layouts with one block per page. Entry i is a block
-         * of the request request_ids[appended_request_indices[i]] and of the layout at the position
-         * appended_layout_indices[i] of the descriptors, for the page appended_pages[i] of the request. The entries
-         * of one list are in the order of the pages.
+         * @brief The blocks that the call appended to lists of layouts with one block per page and of sliding window
+         * layouts. Entry i is a block of the request request_ids[appended_request_indices[i]] and of the layout at
+         * the position appended_layout_indices[i] of the descriptors, for the page appended_pages[i] of the request.
+         * The entries of one list are in the order of the pages.
          */
         std::vector<std::uint32_t> appended_request_indices;
         std::vector<std::uint32_t> appended_layout_indices;
@@ -77,38 +77,38 @@ class block_manager {
         std::vector<std::int64_t> appended_block_ptrs;
         /*!
          * @brief The pending page-end blocks. Entry i is the block that receives the state of a recurrent state
-         * layout at the end of a page, when an input token of the request ends a page during work.
+         * layout at the end of a page, when an input token of the request ends a page during the step.
          */
         std::vector<std::uint32_t> pending_request_indices;
         std::vector<std::uint32_t> pending_layout_indices;
         std::vector<std::int64_t> pending_block_ptrs;
-        /*!
-         * @brief The number of blocks that the call removed from the front of the list of each sliding window
-         * layout of each request, the layouts of request_ids[0] first, in the order of the descriptors.
-         */
-        std::vector<std::uint32_t> dropped_block_counts;  // [requests x sliding window layouts]
     };
 
     /*!
-     * @brief What one call of work did to the blocks of one request.
+     * @brief What one step did to the blocks of one request.
      */
-    struct request_change {
+    struct complete_step_params {
+        request_id_type request_id;
         /*!
-         * @brief The digests of the pages that became complete, in the order of the pages.
+         * @brief The lease of the request in the store.
          */
-        std::vector<digest> completed_page_digests;
+        const block_store::lease& lease;
+        /*!
+         * @brief The digests of the pages that became complete during the step, in the order of the pages.
+         */
+        std::span<const digest> completed_page_digests;
+        /*!
+         * @brief The number of blocks that the step removed from the front of the list of each sliding window
+         * layout of the request, in the order of the descriptors.
+         */
+        std::span<const std::uint32_t> dropped_block_counts;
         /*!
          * @brief The blocks of the request after an eviction, one list for each layout in the order of the
-         * descriptors. Empty for a request without an eviction during work.
+         * descriptors, in their order before the step and without the removed blocks. Empty for a request without
+         * an eviction during the step.
          */
-        std::vector<std::vector<std::int64_t>> kept_block_ptrs;
+        std::span<const std::vector<std::int64_t>> kept_block_ptrs;
     };
-
-    /*!
-     * @brief Receives the new blocks of a call of grow_requests, and returns the change of each request of the
-     * call.
-     */
-    using work_type = std::move_only_function<task<std::vector<request_change>>(const new_block_list&)>;
 
     /*!
      * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
@@ -159,45 +159,45 @@ class block_manager {
     );
 
     /*!
-     * @brief Grows requests for the time of work. The call first removes from the front of the list of each sliding
-     * window layout the blocks whose pages end at or before history_positions[i] minus the window of the layout,
-     * releases each of them in the block cache, and releases their keys in the lease of the request. The call then
-     * allocates the blocks that each request needs to have history_positions[i] plus input_token_counts[i] tokens,
-     * runs work with the new blocks, and sets the keys of the blocks of the pages that work
-     * returns as complete. A pending page-end block gets the key of its page when work returns that page as
-     * complete, and the manager releases the block otherwise.
+     * @brief Allocates the blocks that each request can need for one step. For every layout with one block per page
+     * and every sliding window layout, the call appends the blocks of the pages that the request does not have yet,
+     * up to the page of the token at history_position_bounds[i] plus input_token_counts[i] minus 1. For every
+     * recurrent state layout, the call allocates one pending page-end block.
      *
-     * For a request whose change has kept_block_ptrs, the call then removes from the list of every layout with one
-     * block per page each block that kept_block_ptrs of the layout does not contain. The manager releases each
-     * removed block in the block cache, and releases the key of each removed block in the lease of the request. The
-     * blocks of a recurrent state layout stay.
+     * A block that the step does not write stays in the list of the request as the block of a later page.
      *
-     * The allocation runs when the returned task starts.
-     *
-     * @param leases The lease of each request in the store.
-     * @param history_positions The number of tokens that each request has computed before work.
-     * @param input_token_counts The number of input tokens of each request in the step that work runs.
-     * @pre The returned tasks start in the order of the steps of the shard, and for one request the calls of work
-     * complete in the order in which the tasks started.
-     * @pre When the returned task starts, no queued GPU work still reads a sliding window block whose page ends at or
-     * before history_positions[i] minus the window of its layout.
-     * @pre When work completes, no queued GPU work still writes a block of a page that work returns as complete,
-     * and no queued GPU work still reads a block that kept_block_ptrs leaves out.
-     * @pre The lists of kept_block_ptrs contain the blocks of the request in their order before work, without the
-     * removed blocks.
-     * @pre For a request whose change has kept_block_ptrs, no other task of grow_requests and no task of
-     * store_blocks for the request is in progress from the start of the returned task until it completes.
-     * @return Nothing, or the error of the first failed allocation. After an error no request has grown, and work
-     * did not run. The blocks that the call removed from sliding window lists stay removed, and the next call for
-     * the request that completes without an error contains their number in new_block_list::dropped_block_counts.
+     * @param history_position_bounds The largest number of tokens that each request can have computed before the
+     * step, which is the number when every step of the request that has not completed keeps all of its input
+     * tokens.
+     * @param input_token_counts The number of input tokens of each request in the step.
+     * @pre Every request of request_ids is a request of the manager, and no request is in request_ids twice.
+     * @return The new blocks, or the error of the first failed allocation. After an error no request has a new
+     * block.
      */
-    task<std::expected<void, allocation_error>> grow_requests(
+    std::expected<new_block_list, allocation_error> allocate_step_blocks(
         std::span<const request_id_type> request_ids,
-        std::span<const std::reference_wrapper<const block_store::lease>> leases,
-        std::span<const std::uint64_t> history_positions,
-        std::span<const std::uint64_t> input_token_counts,
-        work_type work
+        std::span<const std::uint64_t> history_position_bounds,
+        std::span<const std::uint64_t> input_token_counts
     );
+
+    /*!
+     * @brief Applies what one step did to the blocks of one request. The call sets the keys of the blocks of the
+     * pages that became complete. The pending page-end block of the step gets the key of its page when that page
+     * became complete, and the manager releases the block otherwise. The call removes the dropped blocks from the
+     * front of the lists of the sliding window layouts. For a request with kept_block_ptrs, the call removes from
+     * the list of every layout with one block per page and every sliding window layout each block that
+     * kept_block_ptrs of the layout does not contain. The manager releases each removed block in the block cache,
+     * and releases the key of each removed block in the lease of the request. The blocks of a recurrent state layout
+     * stay.
+     *
+     * @pre For one request, the calls are in the order of the calls of allocate_step_blocks with the request, one
+     * call for each of them.
+     * @pre No queued GPU work still writes a block of a page that became complete, and no queued GPU work still
+     * reads a block that the call removes.
+     * @pre For a request with kept_block_ptrs, no other step of the request has blocks from allocate_step_blocks
+     * without its call of complete_step, and no task of store_blocks for the request is in progress.
+     */
+    void complete_step(const complete_step_params& params);
 
     /*!
      * @brief Writes every block of the request that has a key and that the manager has not written yet to the
@@ -211,7 +211,8 @@ class block_manager {
 
     /*!
      * @brief Releases every block of the request.
-     * @pre No task of add_request, grow_requests or store_blocks for the request is in progress.
+     * @pre No task of add_request or store_blocks for the request is in progress, and every call of
+     * allocate_step_blocks with the request has its call of complete_step.
      */
     void remove_request(request_id_type request_id);
 

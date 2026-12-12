@@ -165,10 +165,14 @@ class shard {
      * @pre The step has at least one request, every request has at least one input token, and the input tokens of
      * the step fit the largest size bucket of the shape.
      * @pre The input token count of a prefill chunk is at most the number of tokens that its request still computes
-     * before it generates. The input token count of a decoding request is 1 or shape.max_decode_tokens, and the request
-     * can still generate a token.
-     * @pre No request of the step is in another step that has not completed, and no task of store_blocks is in
-     * progress for a request of the step whose last input token is directly before a cycle end.
+     * before it generates, without the input tokens of its steps that have not completed. The input token count of a
+     * decoding request is 1 or shape.max_decode_tokens, and the request can still generate a token when each of its
+     * steps that have not completed generates as many tokens as the step has input tokens of the request.
+     * @pre A request can be in several steps that have not completed. The largest number of computed tokens of a
+     * request is its number of computed tokens when each of its steps that have not completed keeps all of its
+     * input tokens. A request whose largest number of computed tokens plus shape.max_decode_tokens is at or after
+     * its next cycle end is in no other step that has not completed, and no task of store_blocks is in progress for
+     * the request.
      * @pre No request of the step has an input token after the next cycle end of the request. A decoding request
      * has 1 input token when its number of computed tokens plus shape.max_decode_tokens is at or after its next cycle
      * end. At most shape.max_evicting_requests requests of the step have their last input token directly before
