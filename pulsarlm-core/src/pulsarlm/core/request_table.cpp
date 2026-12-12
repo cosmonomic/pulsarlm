@@ -1,6 +1,8 @@
 #include "pulsarlm/core/request_table.hpp"
 
 #include <ATen/ATen.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <cassert>
@@ -149,6 +151,37 @@ bool find_replica_layouts(std::span<const std::int64_t> gathered_ids, std::int64
     return false;
 }
 
+device_array<request_params> make_initial_params(std::size_t size, at::Device device) {
+    const request_params initial{
+        .temperature = 0.0F,
+        .top_p = 0.0F,
+        .top_k = 0,
+        .seed = 0,
+        .prefill_end_position = 0,
+        .max_generated_tokens = 0,
+        .cycle_tokens = 1,
+        .mass_tokens = 0,
+        .min_samples = 0,
+        .threshold_quantile = -std::numeric_limits<double>::infinity(),
+        .attention_mass_decay = 0.0,
+        .sink_pages = 0,
+        .working_pages = 0,
+        .capacity_pages = 0,
+    };
+    const std::vector<request_params> values(size, initial);
+    device_array<request_params> params(device, size);
+    const c10::cuda::CUDAStream stream = c10::cuda::getCurrentCUDAStream(device.index());
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        params.data(),
+        values.data(),
+        size * sizeof(request_params),
+        cudaMemcpyHostToDevice,
+        stream.stream()
+    ));
+    C10_CUDA_CHECK(cudaStreamSynchronize(stream.stream()));
+    return params;
+}
+
 }  // namespace
 
 request_table make_request_table(
@@ -207,31 +240,14 @@ request_table make_request_table(
     const at::TensorOptions options = at::device(device);
 
     return request_table{
+        .params = make_initial_params(shape.max_running_requests + 1, device),
         .block_ptrs = at::zeros({table_rows, request_blocks}, options.dtype(at::kLong)),
         .block_rope_positions = at::zeros({table_rows, request_blocks}, options.dtype(at::kInt)),
         .block_counts = at::zeros({table_rows, layouts}, options.dtype(at::kInt)),
-        .temperatures = at::zeros({table_rows}, options.dtype(at::kFloat)),
-        .top_k = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .top_p = at::zeros({table_rows}, options.dtype(at::kFloat)),
-        .seeds = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .cycle_tokens = at::ones({table_rows}, options.dtype(at::kLong)),
-        .mass_tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .sink_pages = at::zeros({table_rows}, options.dtype(at::kInt)),
-        .working_pages = at::zeros({table_rows}, options.dtype(at::kInt)),
-        .capacity_pages = at::zeros({table_rows}, options.dtype(at::kInt)),
-        .threshold_quantiles = at::full(
-            {table_rows},
-            -std::numeric_limits<double>::infinity(),
-            options.dtype(at::kDouble)
-        ),
-        .min_samples = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .attention_mass_decays = at::zeros({table_rows}, options.dtype(at::kDouble)),
         .tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
         .draft_hidden = at::zeros({table_rows, hidden_columns}, options.dtype(hidden_dtype)),
         .history_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
         .rope_positions = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .draw_counts = at::zeros({table_rows}, options.dtype(at::kLong)),
-        .remaining_tokens = at::zeros({table_rows}, options.dtype(at::kLong)),
         .mass_sums = at::zeros({table_rows, mass_columns}, options.dtype(at::kFloat)),
         .mass_norms = at::zeros({table_rows, kv_blocks}, options.dtype(at::kFloat)),
         .density_counts = at::zeros({table_rows, kv_layouts}, options.dtype(at::kLong)),
@@ -254,6 +270,22 @@ request_table make_request_table(
         .context_pages = (shape.max_context_window + shape.page_size - 1) / shape.page_size,
         .has_replica_layouts = find_replica_layouts(gathered_ids, kv_layouts, static_cast<std::int64_t>(comm.size())),
     };
+}
+
+void write_request_params(
+    request_table& table,
+    std::uint32_t request_id,
+    const request_params& params,
+    c10::cuda::CUDAStream stream
+) {
+    assert(request_id + 1 < table.params.size());
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        &table.params[request_id],
+        &params,
+        sizeof(request_params),
+        cudaMemcpyHostToDevice,
+        stream.stream()
+    ));
 }
 
 }  // namespace pulsarlm::core

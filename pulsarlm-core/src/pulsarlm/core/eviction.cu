@@ -135,10 +135,7 @@ struct sample_densities_params {
     const std::int64_t* layout_mass_offsets;  // [layouts + 1, 2]
     const std::int64_t* layout_head_offsets;  // [layouts + 1]
     const std::uint8_t* layout_kinds;  // [layouts]
-    const std::int64_t* cycle_tokens;  // [max_running_requests + 1]
-    const std::int32_t* sink_pages;  // [max_running_requests + 1]
-    const double* threshold_quantiles;  // [max_running_requests + 1]
-    const std::int64_t* min_samples;  // [max_running_requests + 1]
+    const request_params* params;  // [max_running_requests + 1]
     const std::int32_t* evicting_request_ids;  // [requests]
     std::int64_t page_size;
     std::int64_t mass_columns;
@@ -161,18 +158,16 @@ __global__ void __launch_bounds__(eviction_threads) sample_densities(const sampl
     const int r = static_cast<int>(blockIdx.x);
     const int k = static_cast<int>(blockIdx.y);
     const std::int64_t request_id = p.evicting_request_ids[r];
-    if (request_id == p.scratch_request_id || !(p.threshold_quantiles[request_id] > -INFINITY)) {
+    const request_params& params = p.params[request_id];
+    if (request_id == p.scratch_request_id || !(params.threshold_quantile > -INFINITY)) {
         return;
     }
     const int d = find_kv_layout(p.layout_kinds, p.layouts, k);
     const std::int64_t blocks = p.block_counts[request_id * p.layouts + d];
-    const std::int64_t cycle_pages = p.cycle_tokens[request_id] / p.page_size;
-    const std::int64_t first_sampled = max(
-        static_cast<std::int64_t>(p.sink_pages[request_id]),
-        blocks - 2 * cycle_pages
-    );
+    const std::int64_t cycle_pages = static_cast<std::int64_t>(params.cycle_tokens) / p.page_size;
+    const std::int64_t first_sampled = max(static_cast<std::int64_t>(params.sink_pages), blocks - 2 * cycle_pages);
     const std::int64_t sampled_end = blocks - cycle_pages;
-    const std::int64_t min_samples = p.min_samples[request_id];
+    const auto min_samples = static_cast<std::int64_t>(params.min_samples);
     const std::int64_t heads = p.layout_head_offsets[d + 1] - p.layout_head_offsets[d];
     const float* sums = p.mass_sums + request_id * p.mass_columns + p.layout_mass_offsets[d * 2];
     const float* norms = p.mass_norms + request_id * p.kv_blocks + p.layout_mass_offsets[d * 2 + 1];
@@ -236,11 +231,7 @@ struct evict_by_score_params {
     const std::int32_t* layout_offsets;  // [layouts + 1]
     const std::int64_t* layout_mass_offsets;  // [layouts + 1, 2]
     const std::uint8_t* layout_kinds;  // [layouts]
-    const std::int64_t* cycle_tokens;  // [max_running_requests + 1]
-    const std::int32_t* sink_pages;  // [max_running_requests + 1]
-    const std::int32_t* working_pages;  // [max_running_requests + 1]
-    const double* threshold_quantiles;  // [max_running_requests + 1]
-    const std::int64_t* min_samples;  // [max_running_requests + 1]
+    const request_params* params;  // [max_running_requests + 1]
     const std::int32_t* evicting_request_ids;  // [requests]
     std::int64_t page_size;
     std::int64_t kv_blocks;
@@ -272,17 +263,18 @@ __global__ void __launch_bounds__(eviction_threads) evict_by_score(const evict_b
     const int d = find_kv_layout(p.layout_kinds, p.layouts, k);
     const std::int64_t blocks = p.block_counts[request_id * p.layouts + d];
     const std::int64_t page_size = p.page_size;
-    const std::int64_t sink_pages = p.sink_pages[request_id];
-    const std::int64_t working_pages = p.working_pages[request_id];
-    const double quantile = p.threshold_quantiles[request_id];
-    const std::int64_t min_samples = p.min_samples[request_id];
+    const request_params& params = p.params[request_id];
+    const auto sink_pages = static_cast<std::int64_t>(params.sink_pages);
+    const auto working_pages = static_cast<std::int64_t>(params.working_pages);
+    const double quantile = params.threshold_quantile;
+    const auto min_samples = static_cast<std::int64_t>(params.min_samples);
 
     if (threadIdx.x == 0) {
         std::int64_t& count = p.score_counts[request_id * p.kv_layouts + k];
         double& mean = p.score_means[request_id * p.kv_layouts + k];
         double& m2 = p.score_m2s[request_id * p.kv_layouts + k];
         if (quantile > -INFINITY) {
-            const std::int64_t cycle_pages = p.cycle_tokens[request_id] / page_size;
+            const std::int64_t cycle_pages = static_cast<std::int64_t>(params.cycle_tokens) / page_size;
             for (std::int64_t i = max(sink_pages, blocks - 2 * cycle_pages); i < blocks - cycle_pages; i++) {
                 const double score = replica_score(
                     p.scores,
@@ -528,15 +520,12 @@ __global__ void __launch_bounds__(eviction_threads) compact_lists(const compact_
  * @return int64 [requests, pages], the rank of each page of each evicting request that stays after the capacity
  * rule among the pages that stay, or -1 for a page that does not stay.
  */
-at::Tensor rank_kept_pages(const request_table& table, const at::Tensor& request_ids, const at::Tensor& listed_pages) {
-    const at::Tensor sink_pages = table.sink_pages.index_select(0, request_ids).to(at::kLong).unsqueeze(1);
-    const at::Tensor working_pages = table.working_pages.index_select(0, request_ids).to(at::kLong).unsqueeze(1);
-    const at::Tensor capacity_pages = table.capacity_pages.index_select(0, request_ids).to(at::kLong).unsqueeze(1);
-    const at::Tensor cycle_pages = at::div(
-                                       table.cycle_tokens.index_select(0, request_ids),
-                                       static_cast<std::int64_t>(table.page_size),
-                                       "floor"
-    )
+at::Tensor
+rank_kept_pages(const request_table& table, const step_request_params& params, const at::Tensor& listed_pages) {
+    const at::Tensor sink_pages = params.sink_pages.to(at::kLong).unsqueeze(1);
+    const at::Tensor working_pages = params.working_pages.to(at::kLong).unsqueeze(1);
+    const at::Tensor capacity_pages = params.capacity_pages.to(at::kLong).unsqueeze(1);
+    const at::Tensor cycle_pages = at::div(params.cycle_tokens, static_cast<std::int64_t>(table.page_size), "floor")
                                        .unsqueeze(1);
 
     const at::Tensor listed_counts = listed_pages.sum(1, true, at::kLong);
@@ -586,12 +575,12 @@ at::Tensor gather_scores(const at::Tensor& scores, std::int64_t group_layouts, c
 
 void evict_pages(
     request_table& table,
-    const step_change& change,
+    const at::Tensor& evicting_request_ids,
     const communicator& comm,
     c10::cuda::CUDAStream stream
 ) {
     c10::cuda::CUDAStreamGuard guard(stream);
-    const std::int64_t requests = change.evicting_request_ids.size(0);
+    const std::int64_t requests = evicting_request_ids.size(0);
     const std::int64_t layouts = table.block_counts.size(1);
     if (requests == 0 || layouts == 0) {
         return;
@@ -604,7 +593,7 @@ void evict_pages(
     const std::int64_t mass_columns = table.mass_sums.size(1);
     const auto ranks = static_cast<std::int64_t>(comm.size());
     const auto scratch_request_id = static_cast<int>(table.block_counts.size(0) - 1);
-    const at::Tensor request_ids = change.evicting_request_ids.to(at::kLong);
+    const at::Tensor request_ids = evicting_request_ids.to(at::kLong);
     const at::Tensor source_positions = table.block_rope_positions.index_select(0, request_ids);
     const at::TensorOptions options = table.block_ptrs.options();
     const dim3 kv_grid(static_cast<unsigned>(requests), static_cast<unsigned>(kv_layouts));
@@ -632,11 +621,8 @@ void evict_pages(
                 .layout_mass_offsets = table.layout_mass_offsets.const_data_ptr<std::int64_t>(),
                 .layout_head_offsets = table.layout_head_offsets.const_data_ptr<std::int64_t>(),
                 .layout_kinds = table.layout_kinds.const_data_ptr<std::uint8_t>(),
-                .cycle_tokens = table.cycle_tokens.const_data_ptr<std::int64_t>(),
-                .sink_pages = table.sink_pages.const_data_ptr<std::int32_t>(),
-                .threshold_quantiles = table.threshold_quantiles.const_data_ptr<double>(),
-                .min_samples = table.min_samples.const_data_ptr<std::int64_t>(),
-                .evicting_request_ids = change.evicting_request_ids.const_data_ptr<std::int32_t>(),
+                .params = table.params.data(),
+                .evicting_request_ids = evicting_request_ids.const_data_ptr<std::int32_t>(),
                 .page_size = page_size,
                 .mass_columns = mass_columns,
                 .kv_blocks = kv_blocks,
@@ -676,12 +662,8 @@ void evict_pages(
                 .layout_offsets = table.layout_offsets.const_data_ptr<std::int32_t>(),
                 .layout_mass_offsets = table.layout_mass_offsets.const_data_ptr<std::int64_t>(),
                 .layout_kinds = table.layout_kinds.const_data_ptr<std::uint8_t>(),
-                .cycle_tokens = table.cycle_tokens.const_data_ptr<std::int64_t>(),
-                .sink_pages = table.sink_pages.const_data_ptr<std::int32_t>(),
-                .working_pages = table.working_pages.const_data_ptr<std::int32_t>(),
-                .threshold_quantiles = table.threshold_quantiles.const_data_ptr<double>(),
-                .min_samples = table.min_samples.const_data_ptr<std::int64_t>(),
-                .evicting_request_ids = change.evicting_request_ids.const_data_ptr<std::int32_t>(),
+                .params = table.params.data(),
+                .evicting_request_ids = evicting_request_ids.const_data_ptr<std::int32_t>(),
                 .page_size = page_size,
                 .kv_blocks = kv_blocks,
                 .request_blocks = request_blocks,
@@ -706,7 +688,7 @@ void evict_pages(
         .block_counts = table.block_counts.const_data_ptr<std::int32_t>(),
         .block_rope_positions = table.block_rope_positions.const_data_ptr<std::int32_t>(),
         .layout_offsets = table.layout_offsets.const_data_ptr<std::int32_t>(),
-        .evicting_request_ids = change.evicting_request_ids.const_data_ptr<std::int32_t>(),
+        .evicting_request_ids = evicting_request_ids.const_data_ptr<std::int32_t>(),
         .page_size = page_size,
         .request_blocks = request_blocks,
         .layouts = static_cast<int>(layouts),
@@ -736,7 +718,11 @@ void evict_pages(
         comm.all_reduce(padded_listed_pages);
         listed_pages = padded_listed_pages.narrow(1, 0, pages);
     }
-    const at::Tensor page_ranks = rank_kept_pages(table, request_ids, listed_pages.gt(0));
+    const at::Tensor page_ranks = rank_kept_pages(
+        table,
+        gather_request_params(table, evicting_request_ids, stream),
+        listed_pages.gt(0)
+    );
     const at::Tensor page_counts = page_ranks.amax(1) + 1;
 
     const at::Tensor source_block_ptrs = table.block_ptrs.index_select(0, request_ids);
@@ -764,7 +750,7 @@ void evict_pages(
             .layout_mass_offsets = table.layout_mass_offsets.const_data_ptr<std::int64_t>(),
             .layout_head_offsets = table.layout_head_offsets.const_data_ptr<std::int64_t>(),
             .layout_kinds = table.layout_kinds.const_data_ptr<std::uint8_t>(),
-            .evicting_request_ids = change.evicting_request_ids.const_data_ptr<std::int32_t>(),
+            .evicting_request_ids = evicting_request_ids.const_data_ptr<std::int32_t>(),
             .page_size = page_size,
             .request_blocks = request_blocks,
             .mass_columns = mass_columns,

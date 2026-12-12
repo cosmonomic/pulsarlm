@@ -126,7 +126,6 @@ step_change make_step_change(
     const std::size_t bucket_pages = (size_bucket + shape.page_size - 1) / shape.page_size;
 
     const std::int64_t requests = static_cast<std::int64_t>(shape.max_running_requests);
-    const std::int64_t evicting_requests = static_cast<std::int64_t>(shape.max_evicting_requests);
     const std::int64_t prefill_token_count = static_cast<std::int64_t>(size_bucket);
     const std::int64_t appended_blocks = static_cast<std::int64_t>(
         paged_layouts * (bucket_pages + shape.max_running_requests)
@@ -137,8 +136,7 @@ step_change make_step_change(
     const auto window_layouts = static_cast<std::int64_t>(sliding_window_layouts);
 
     const std::int64_t used_bytes = 8 * (prefill_token_count + appended_blocks + replaced_blocks) +
-        4 * (3 * requests + evicting_requests + 3 * appended_blocks + 2 * replaced_blocks + requests * window_layouts) +
-        3 * requests;
+        4 * (3 * requests + 3 * appended_blocks + 2 * replaced_blocks + requests * window_layouts);
     const std::int64_t buffer_bytes = (used_bytes + 15) / 16 * 16;
     at::Tensor buffer = make_zero_buffer(buffer_bytes, device);
 
@@ -156,28 +154,20 @@ step_change make_step_change(
     at::Tensor request_ids = take_part(requests, at::kInt);
     at::Tensor input_token_counts = take_part(requests, at::kInt);
     at::Tensor written_block_counts = take_part(requests, at::kInt);
-    at::Tensor evicting_request_ids = take_part(evicting_requests, at::kInt);
     at::Tensor appended_block_request_ids = take_part(appended_blocks, at::kInt);
     at::Tensor appended_block_layouts = take_part(appended_blocks, at::kInt);
     at::Tensor appended_block_offsets = take_part(appended_blocks, at::kInt);
     at::Tensor replaced_block_request_ids = take_part(replaced_blocks, at::kInt);
     at::Tensor replaced_block_indices = take_part(replaced_blocks, at::kInt);
     at::Tensor dropped_block_counts = take_part(requests * window_layouts, at::kInt).view({requests, window_layouts});
-    at::Tensor reads_table_tokens = take_part(requests, at::kBool);
-    at::Tensor drafts = take_part(requests, at::kBool);
-    at::Tensor generates = take_part(requests, at::kBool);
     assert(end == used_bytes);
 
     return step_change{
         .buffer = std::move(buffer),
         .request_ids = std::move(request_ids),
         .input_token_counts = std::move(input_token_counts),
-        .reads_table_tokens = std::move(reads_table_tokens),
-        .drafts = std::move(drafts),
-        .generates = std::move(generates),
         .prefill_tokens = std::move(prefill_tokens),
         .written_block_counts = std::move(written_block_counts),
-        .evicting_request_ids = std::move(evicting_request_ids),
         .appended_block_request_ids = std::move(appended_block_request_ids),
         .appended_block_layouts = std::move(appended_block_layouts),
         .appended_block_offsets = std::move(appended_block_offsets),
@@ -198,31 +188,47 @@ at::Tensor prepend_zero_row(const at::Tensor& running_sum) {
 }
 
 /*!
+ * @brief Whether each request of a step reads its token of the table, as queue_step describes it.
+ *
+ * @param history_positions int64 [max_running_requests], the history position of each request before the step.
+ */
+at::Tensor find_table_token_readers(
+    const step_change& change,
+    const step_request_params& params,
+    const at::Tensor& history_positions
+) {
+    return change.input_token_counts.gt(0) & history_positions.ge(params.prefill_end_positions);
+}
+
+/*!
  * @brief The mass weight of each input token of a step, as make_batch describes it.
  *
- * @param token_request_ids The request id of the request of each input token.
+ * @param params The params of the requests of the step.
+ * @param history_positions int64 [max_running_requests], the history position of each request before the step.
+ * @param token_requests The index among the requests of the step of the request of each input token.
  * @param token_indices The index of each input token among the input tokens of its request.
  * @param token_input_counts The number of input tokens of the request of each input token.
  * @param reads_table_tokens Whether the request of each input token reads its token of the table.
  * @param inside_requests Whether each input token belongs to a request of the step, and is no padding.
  */
 at::Tensor make_mass_weights(
-    const request_table& table,
-    const at::Tensor& token_request_ids,
+    const step_request_params& params,
+    const at::Tensor& history_positions,
+    const at::Tensor& token_requests,
     const at::Tensor& token_indices,
     const at::Tensor& token_input_counts,
     const at::Tensor& reads_table_tokens,
     const at::Tensor& inside_requests
 ) {
-    const at::Tensor first_positions = table.history_positions.index_select(0, token_request_ids);
-    const at::Tensor cycle_tokens = table.cycle_tokens.index_select(0, token_request_ids);
+    const at::Tensor first_positions = history_positions.index_select(0, token_requests);
+    const at::Tensor cycle_tokens = params.cycle_tokens.index_select(0, token_requests);
     const at::Tensor cycle_ends = (at::div(first_positions, cycle_tokens, "floor") + 1) * cycle_tokens;
-    const at::Tensor window_starts = cycle_ends - table.mass_tokens.index_select(0, token_request_ids);
+    const at::Tensor window_starts = cycle_ends - params.mass_tokens.index_select(0, token_requests);
     const at::Tensor measured = inside_requests &
-        table.threshold_quantiles.index_select(0, token_request_ids).gt(-std::numeric_limits<double>::infinity()) &
+        params.threshold_quantiles.index_select(0, token_requests).gt(-std::numeric_limits<double>::infinity()) &
         (first_positions + token_indices).ge(window_starts);
 
-    const at::Tensor decays = table.attention_mass_decays.index_select(0, token_request_ids);
+    const at::Tensor decays = params.attention_mass_decays.index_select(0, token_requests);
     const at::Tensor later_tokens = (token_input_counts - 1 - token_indices).to(at::kDouble);
     const at::Tensor prefill_weights = decays * at::pow(1.0 - decays, later_tokens);
     const at::Tensor weights = at::where(reads_table_tokens, at::ones_like(prefill_weights), prefill_weights);
@@ -246,7 +252,10 @@ batch make_batch(const request_table& table, const step_change& change, c10::cud
                                           .clamp_max(requests - 1);
     const at::Tensor token_indices = positions - request_offsets.index_select(0, token_requests);
     const at::Tensor table_tokens = table.tokens.index_select(0, request_ids).index_select(0, token_requests);
-    const at::Tensor reads_table_tokens = change.reads_table_tokens.index_select(0, token_requests);
+    const step_request_params params = gather_request_params(table, request_ids, stream);
+    at::Tensor request_history_positions = table.history_positions.index_select(0, request_ids);
+    const at::Tensor reads_table_tokens = find_table_token_readers(change, params, request_history_positions)
+                                              .index_select(0, token_requests);
     at::Tensor request_token_ids = at::where(
         reads_table_tokens,
         at::where(token_indices.eq(0), table_tokens, at::zeros_like(table_tokens)),
@@ -254,8 +263,9 @@ batch make_batch(const request_table& table, const step_change& change, c10::cud
     );
 
     at::Tensor request_mass_weights = make_mass_weights(
-        table,
-        request_ids.index_select(0, token_requests),
+        params,
+        request_history_positions,
+        token_requests,
         token_indices,
         change.input_token_counts.index_select(0, token_requests),
         reads_table_tokens,
@@ -300,7 +310,7 @@ batch make_batch(const request_table& table, const step_change& change, c10::cud
         .request_token_ids = std::move(request_token_ids),
         .request_mass_weights = std::move(request_mass_weights),
         .request_offsets = std::move(request_offsets),
-        .request_history_positions = table.history_positions.index_select(0, request_ids),
+        .request_history_positions = std::move(request_history_positions),
         .request_rope_positions = table.rope_positions.index_select(0, request_ids),
         .request_block_offsets = std::move(request_block_offsets),
         .sequence_block_ptrs = std::move(sequence_block_ptrs),
@@ -346,14 +356,48 @@ at::Tensor make_logit_rows(
     return (first_positions + row_indices).clamp(0, tokens - 1).to(at::kLong);
 }
 
-sampling_inputs gather_sampling_inputs(const request_table& table, const at::Tensor& request_ids, bool filters) {
+/*!
+ * @param draw_counts int64 [max_running_requests], the number of tokens that each request has generated before the
+ * step.
+ */
+sampling_inputs
+make_step_sampling_inputs(const step_request_params& params, const at::Tensor& draw_counts, bool filters) {
     return sampling_inputs{
-        .temperatures = table.temperatures.index_select(0, request_ids),
-        .top_k = table.top_k.index_select(0, request_ids),
-        .top_p = table.top_p.index_select(0, request_ids),
-        .draws = at::stack({table.seeds.index_select(0, request_ids), table.draw_counts.index_select(0, request_ids)}),
+        .temperatures = params.temperatures,
+        .top_k = params.top_k,
+        .top_p = params.top_p,
+        .draws = at::stack({params.seeds, draw_counts}),
         .filters = filters,
     };
+}
+
+/*!
+ * @brief The request ids of the requests of a step whose cycle ends with the step, in the order of the requests,
+ * followed by the scratch request slot, as queue_step describes it.
+ *
+ * @param history_positions int64 [max_running_requests], the history position of each request before the step.
+ * @param evicting_requests The number of request ids of the result.
+ */
+at::Tensor find_evicting_request_ids(
+    const step_change& change,
+    const step_request_params& params,
+    const at::Tensor& history_positions,
+    std::int64_t evicting_requests,
+    std::int32_t scratch_request_id
+) {
+    const at::Tensor end_positions = history_positions + change.input_token_counts.to(at::kLong);
+    const at::Tensor evicts = params.threshold_quantiles.gt(-std::numeric_limits<double>::infinity()) |
+        params.capacity_pages.gt(0);
+    const at::Tensor evicting = change.input_token_counts.gt(0) & evicts &
+        at::remainder(end_positions, params.cycle_tokens).eq(0);
+    const at::Tensor destinations = at::where(
+        evicting,
+        (at::cumsum(evicting, 0, at::kLong) - 1).clamp_max(evicting_requests),
+        evicting_requests
+    );
+    at::Tensor request_ids = at::full({evicting_requests + 1}, scratch_request_id, change.request_ids.options());
+    request_ids.scatter_(0, destinations, change.request_ids);
+    return request_ids.narrow(0, 0, evicting_requests);
 }
 
 /*!
@@ -431,17 +475,13 @@ void write_requests_to_table(
     request_table& table,
     const at::Tensor& request_ids,
     const at::Tensor& tokens,
-    const at::Tensor& kept_counts,
-    const at::Tensor& generated_counts
+    const at::Tensor& kept_counts
 ) {
     const at::Tensor row_indices = request_ids.to(at::kLong);
     const at::Tensor kept = kept_counts.to(at::kLong);
-    const at::Tensor generated = generated_counts.to(at::kLong);
     table.tokens.index_copy_(0, row_indices, tokens);
     table.history_positions.index_add_(0, row_indices, kept);
     table.rope_positions.index_add_(0, row_indices, kept);
-    table.draw_counts.index_add_(0, row_indices, generated);
-    table.remaining_tokens.index_add_(0, row_indices, -generated);
 }
 
 }  // namespace
@@ -456,6 +496,7 @@ step_output queue_step(
     const communicator& comm,
     const at::Tensor& stop_tokens,
     std::int64_t num_drafts,
+    std::size_t max_evicting_requests,
     bool filters,
     c10::cuda::CUDAStream stream
 ) {
@@ -468,20 +509,36 @@ step_output queue_step(
     assert(num_drafts >= 0 && num_drafts <= max_decode_tokens - 1);
     assert(num_drafts == 0 || drafter != nullptr);
 
+    const step_request_params params = gather_request_params(table, request_ids, stream);
     apply_step_change(table, change, stream);
     batch b = make_batch(table, change, stream);
 
-    const sampling_inputs sampling = gather_sampling_inputs(table, request_ids, filters);
+    const at::Tensor& history_positions = b.request_history_positions;
+    const at::Tensor inside_requests = input_token_counts.gt(0);
+    const at::Tensor reads_table_tokens = find_table_token_readers(change, params, history_positions);
+    const at::Tensor drafts = reads_table_tokens & input_token_counts.gt(1);
+    const at::Tensor draws = inside_requests &
+        (history_positions + input_token_counts.to(at::kLong)).ge(params.prefill_end_positions);
+    const at::Tensor draw_counts = (history_positions - params.prefill_end_positions + 1).clamp_min(0);
+    const at::Tensor evicting_request_ids = find_evicting_request_ids(
+        change,
+        params,
+        history_positions,
+        static_cast<std::int64_t>(max_evicting_requests),
+        static_cast<std::int32_t>(table.block_counts.size(0) - 1)
+    );
+
+    const sampling_inputs sampling = make_step_sampling_inputs(params, draw_counts, filters);
     const at::Tensor first_tokens = table.tokens.index_select(0, request_ids);
     const at::Tensor hidden_before = table.draft_hidden.index_select(0, request_ids);
     const at::Tensor
-        max_accepted = table.remaining_tokens.index_select(0, request_ids).clamp_max(max_decode_tokens).to(at::kInt);
+        max_accepted = (params.max_generated_tokens - draw_counts).clamp_max(max_decode_tokens).to(at::kInt);
 
     const draft_output drafted = num_drafts > 0
-        ? drafter->draft(b, first_tokens, hidden_before, change.drafts, sampling, num_drafts, stream)
+        ? drafter->draft(b, first_tokens, hidden_before, drafts, sampling, num_drafts, stream)
         : make_empty_drafts(requests, head, stream.device());
     if (num_drafts > 0) {
-        b.request_token_ids = insert_draft_tokens(b, drafted.draft_tokens, change.drafts);
+        b.request_token_ids = insert_draft_tokens(b, drafted.draft_tokens, drafts);
     }
 
     const model_output output = model(b, stream);
@@ -497,7 +554,7 @@ step_output queue_step(
             .logit_offsets = logit_offsets,
             .draft_tokens = drafted.draft_tokens,
             .draft_logits = drafted.draft_logits,
-            .draft_counts = at::where(change.drafts, num_drafts, 0).to(at::kInt),
+            .draft_counts = at::where(drafts, num_drafts, 0).to(at::kInt),
             .stop_tokens = stop_tokens,
             .max_accepted = max_accepted,
         },
@@ -506,9 +563,9 @@ step_output queue_step(
     );
 
     const at::Tensor zero_counts = at::zeros_like(input_token_counts);
-    const at::Tensor accepted_counts = at::where(change.drafts, verification.accepted_count, zero_counts);
-    const at::Tensor kept_counts = at::where(change.reads_table_tokens, accepted_counts + 1, input_token_counts);
-    const at::Tensor generated_counts = at::where(change.generates, accepted_counts + 1, zero_counts);
+    const at::Tensor accepted_counts = at::where(drafts, verification.accepted_count, zero_counts);
+    const at::Tensor kept_counts = at::where(reads_table_tokens, accepted_counts + 1, input_token_counts);
+    const at::Tensor generated_counts = at::where(draws, accepted_counts + 1, zero_counts);
 
     accumulate_mass(table, change, b, output, kept_counts, stream);
 
@@ -527,14 +584,8 @@ step_output queue_step(
     if (table.draft_hidden.size(1) > 0) {
         write_draft_hidden_to_table(table, request_ids, output.draft_hidden, b.request_offsets, kept_counts);
     }
-    write_requests_to_table(
-        table,
-        request_ids,
-        at::where(change.generates, verification.next_tokens, first_tokens),
-        kept_counts,
-        generated_counts
-    );
-    evict_pages(table, change, comm, stream);
+    write_requests_to_table(table, request_ids, at::where(draws, verification.next_tokens, first_tokens), kept_counts);
+    evict_pages(table, evicting_request_ids, comm, stream);
 
     return step_output{
         .generated_tokens = std::move(generated_tokens),

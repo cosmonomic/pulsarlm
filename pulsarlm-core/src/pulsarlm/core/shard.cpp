@@ -118,6 +118,30 @@ bool evicts(const eviction_policy& policy) {
     return policy.eviction_threshold > 0.0 || policy.max_context_capacity > 0;
 }
 
+bool evicts(const request_params& params) {
+    return params.threshold_quantile > -std::numeric_limits<double>::infinity() || params.capacity_pages > 0;
+}
+
+bool measures_mass(const request_params& params) {
+    return params.threshold_quantile > -std::numeric_limits<double>::infinity();
+}
+
+/*!
+ * @return Whether the request samples from fewer tokens than the vocabulary, which is core::filters of the sampling
+ * params that the request started with.
+ */
+bool filters_vocabulary(const request_params& params) {
+    return params.temperature > 0.0F &&
+        (params.top_k != static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) || params.top_p < 1.0F);
+}
+
+/*!
+ * @return The number of tokens that a request with token_count computed and kept tokens has generated.
+ */
+std::uint64_t generated_token_count(const request_params& params, std::uint64_t token_count) {
+    return token_count >= params.prefill_end_position ? token_count - params.prefill_end_position + 1 : 0;
+}
+
 std::uint64_t page_count(std::uint64_t tokens, std::size_t page_size) {
     return (tokens + page_size - 1) / page_size;
 }
@@ -215,9 +239,6 @@ class shard_state {
          * @brief The last generated token, which is the next input token of a decoding request.
          */
         std::int64_t next_token;
-        std::uint64_t remaining_tokens;
-        sampling_params sampling;
-        eviction_policy eviction;
         /*!
          * @brief The state at the last cycle end of the request, or the state that the request started with when
          * the request has ended no cycle since add_request.
@@ -255,10 +276,15 @@ class shard_state {
      */
     std::map<std::size_t, std::vector<step_buffer_type>> free_step_buffers;
     std::vector<std::optional<request_record>> records;  // [max_running_requests]
+    /*!
+     * @brief The params of the request in each request slot, which write_request_params copies to the table.
+     */
+    at::Tensor params_buffer;  // pinned uint8 [max_running_requests x sizeof(request_params)]
 
     request_record& record(shard::request_id_type request_id);
+    request_params& pinned_params(shard::request_id_type request_id);
     void write_row(shard::request_id_type request_id, const add_request_params& params);
-    void write_eviction_policy(std::int64_t request_id, const eviction_policy& policy);
+    request_params make_request_params(const add_request_params& params) const;
     void write_eviction_state(std::int64_t request_id, const state_record& state);
     void copy_resumed_state(shard::request_id_type request_id);
     step_buffer_type take_step_buffers(std::size_t size_bucket);
@@ -266,7 +292,6 @@ class shard_state {
         step_change& change,
         const step_plan& plan,
         std::span<const std::uint64_t> token_counts,
-        std::span<const std::size_t> evicting_requests,
         const block_manager::new_block_list& new_blocks
     );
     std::vector<block_manager::request_change>
@@ -350,7 +375,13 @@ shard_state::shard_state(
   ),
   size_buckets(make_input_size_buckets(shape)),
   free_step_buffers(),
-  records(shape.max_running_requests) {}
+  records(shape.max_running_requests),
+  params_buffer(
+      at::empty(
+          {static_cast<std::int64_t>(shape.max_running_requests * sizeof(request_params))},
+          at::TensorOptions().dtype(at::kByte).pinned_memory(true)
+      )
+  ) {}
 
 shard_state::~shard_state() {
     cudaStreamSynchronize(this->compute_stream.stream());
@@ -364,6 +395,11 @@ std::span<const block_descriptor> shard_state::block_descriptors() const noexcep
 shard_state::request_record& shard_state::record(shard::request_id_type request_id) {
     assert(request_id < this->records.size() && this->records[request_id].has_value());
     return *this->records[request_id];
+}
+
+request_params& shard_state::pinned_params(shard::request_id_type request_id) {
+    assert(request_id < this->records.size());
+    return static_cast<request_params*>(this->params_buffer.data_ptr())[request_id];
 }
 
 void shard_state::write_row(shard::request_id_type request_id, const add_request_params& params) {
@@ -396,40 +432,41 @@ void shard_state::write_row(shard::request_id_type request_id, const add_request
     this->table.block_ptrs[row].copy_(at::tensor(block_ptrs, at::kLong), true);
     this->table.block_rope_positions[row].copy_(at::tensor(block_rope_positions, at::kInt), true);
     this->table.block_counts[row].copy_(at::tensor(block_counts, at::kInt), true);
-    this->table.temperatures[row].fill_(input_temperature(params.sampling));
-    this->table.top_k[row].fill_(input_top_k(params.sampling));
-    this->table.top_p[row].fill_(input_top_p(params.sampling));
-    this->table.seeds[row].fill_(static_cast<std::int64_t>(sampling_seed(params.sampling.seed)));
-    this->write_eviction_policy(row, params.eviction);
+    request_params& pinned = this->pinned_params(request_id);
+    pinned = this->make_request_params(params);
+    write_request_params(this->table, request_id, pinned, this->compute_stream);
     this->table.tokens[row].fill_(0);
     this->table.draft_hidden[row].zero_();
     this->table.history_positions[row].fill_(static_cast<std::int64_t>(params.state.token_count));
     this->table.rope_positions[row].fill_(params.state.rope_position);
-    this->table.draw_counts[row].fill_(0);
-    this->table.remaining_tokens[row].fill_(static_cast<std::int64_t>(params.max_generated_tokens));
     this->write_eviction_state(row, params.state);
 }
 
-void shard_state::write_eviction_policy(std::int64_t request_id, const eviction_policy& policy) {
+request_params shard_state::make_request_params(const add_request_params& params) const {
     const std::size_t page_size = this->shape.page_size;
+    const eviction_policy& policy = params.eviction;
     assert(policy.max_context_capacity >= 0);
     const std::uint64_t cycle_pages = page_count(policy.cycle_tokens, page_size);
     const double threshold_quantile = policy.eviction_threshold == 0.0 ? -std::numeric_limits<double>::infinity()
                                                                        : normal_quantile(policy.eviction_threshold);
-    this->table.cycle_tokens[request_id].fill_(static_cast<std::int64_t>(policy.cycle_tokens));
-    this->table.mass_tokens[request_id].fill_(
-        static_cast<std::int64_t>(policy.mass_tokens.value_or(policy.cycle_tokens))
-    );
-    this->table.sink_pages[request_id].fill_(static_cast<std::int64_t>(page_count(policy.n_sink, page_size)));
-    this->table.working_pages[request_id].fill_(static_cast<std::int64_t>(page_count(policy.n_working, page_size)));
-    this->table.capacity_pages[request_id].fill_(
-        static_cast<std::int64_t>(page_count(static_cast<std::uint64_t>(policy.max_context_capacity), page_size))
-    );
-    this->table.threshold_quantiles[request_id].fill_(threshold_quantile);
-    this->table.min_samples[request_id].fill_(
-        static_cast<std::int64_t>(std::max<std::uint64_t>(2, policy.eviction_warmup * cycle_pages))
-    );
-    this->table.attention_mass_decays[request_id].fill_(policy.attention_mass_decay);
+    return request_params{
+        .temperature = input_temperature(params.sampling),
+        .top_p = input_top_p(params.sampling),
+        .top_k = static_cast<std::uint64_t>(input_top_k(params.sampling)),
+        .seed = sampling_seed(params.sampling.seed),
+        .prefill_end_position = params.state.token_count + params.tokens.size(),
+        .max_generated_tokens = params.max_generated_tokens,
+        .cycle_tokens = policy.cycle_tokens,
+        .mass_tokens = policy.mass_tokens.value_or(policy.cycle_tokens),
+        .min_samples = std::max<std::uint64_t>(2, policy.eviction_warmup * cycle_pages),
+        .threshold_quantile = threshold_quantile,
+        .attention_mass_decay = policy.attention_mass_decay,
+        .sink_pages = static_cast<std::uint32_t>(page_count(policy.n_sink, page_size)),
+        .working_pages = static_cast<std::uint32_t>(page_count(policy.n_working, page_size)),
+        .capacity_pages = static_cast<std::uint32_t>(
+            page_count(static_cast<std::uint64_t>(policy.max_context_capacity), page_size)
+        ),
+    };
 }
 
 void shard_state::write_eviction_state(std::int64_t request_id, const state_record& state) {
@@ -557,9 +594,6 @@ task<shard_state::add_result_type> shard_state::add_request(
         .last_page_digest = params.last_page_digest,
         .page_tokens = {},
         .next_token = 0,
-        .remaining_tokens = params.max_generated_tokens,
-        .sampling = params.sampling,
-        .eviction = params.eviction,
         .state = std::move(params.state),
         .start_token_count = start_token_count,
         .lease = &lease,
@@ -585,7 +619,6 @@ void shard_state::fill_step_change(
     step_change& change,
     const step_plan& plan,
     std::span<const std::uint64_t> token_counts,
-    std::span<const std::size_t> evicting_requests,
     const block_manager::new_block_list& new_blocks
 ) {
     const auto scratch_request_id = static_cast<std::int32_t>(this->shape.max_running_requests);
@@ -594,9 +627,6 @@ void shard_state::fill_step_change(
 
     std::int32_t* request_ids = change.request_ids.data_ptr<std::int32_t>();
     std::int32_t* input_token_counts = change.input_token_counts.data_ptr<std::int32_t>();
-    bool* reads_table_tokens = change.reads_table_tokens.data_ptr<bool>();
-    bool* drafts = change.drafts.data_ptr<bool>();
-    bool* generates = change.generates.data_ptr<bool>();
     std::int32_t* written_block_counts = change.written_block_counts.data_ptr<std::int32_t>();
     std::int64_t* prefill_tokens = change.prefill_tokens.data_ptr<std::int64_t>();
     change.prefill_tokens.zero_();
@@ -605,9 +635,6 @@ void shard_state::fill_step_change(
         if (i >= requests) {
             request_ids[i] = scratch_request_id;
             input_token_counts[i] = 0;
-            reads_table_tokens[i] = false;
-            drafts[i] = false;
-            generates[i] = false;
             written_block_counts[i] = 0;
             continue;
         }
@@ -616,22 +643,12 @@ void shard_state::fill_step_change(
         const bool decodes = request.prefill_tokens.empty();
         request_ids[i] = static_cast<std::int32_t>(plan.request_ids[i]);
         input_token_counts[i] = static_cast<std::int32_t>(count);
-        reads_table_tokens[i] = decodes;
-        drafts[i] = decodes && count == this->shape.max_decode_tokens && this->shape.max_decode_tokens > 1;
-        generates[i] = decodes || count == request.prefill_tokens.size();
         const std::uint64_t pages = (token_counts[i] + page_size - 1) / page_size;
         written_block_counts[i] = static_cast<std::int32_t>(pages - request.token_count / page_size);
         if (!decodes) {
             std::copy_n(request.prefill_tokens.begin(), count, prefill_tokens + token_offset);
         }
         token_offset += count;
-    }
-    std::int32_t* evicting_request_ids = change.evicting_request_ids.data_ptr<std::int32_t>();
-    assert(evicting_requests.size() <= static_cast<std::size_t>(change.evicting_request_ids.numel()));
-    for (std::size_t k = 0; k < static_cast<std::size_t>(change.evicting_request_ids.numel()); k++) {
-        evicting_request_ids[k] = k < evicting_requests.size()
-            ? static_cast<std::int32_t>(plan.request_ids[evicting_requests[k]])
-            : scratch_request_id;
     }
 
     const std::size_t appended_capacity = static_cast<std::size_t>(change.appended_block_request_ids.size(0));
@@ -721,11 +738,13 @@ shard_state::keep_step_tokens(const step_plan& plan, const step_output& output, 
                 request.page_tokens.clear();
             }
         }
+        assert(
+            generated_token_count(this->pinned_params(plan.request_ids[i]), request.token_count) + generated_count <=
+            this->pinned_params(plan.request_ids[i]).max_generated_tokens
+        );
         request.token_count += kept_tokens.size();
         if (generated_count > 0) {
-            assert(request.remaining_tokens >= generated_count);
             request.next_token = generated[generated_count - 1];
-            request.remaining_tokens -= generated_count;
         }
         result.generated_tokens[i].assign(generated, generated + generated_count);
     }
@@ -768,7 +787,7 @@ void shard_state::read_cycle_end_states(
         const std::size_t i = evicting_requests[k];
         const request_record& request = this->record(plan.request_ids[i]);
         const auto row = static_cast<std::int64_t>(k);
-        const bool measures = request.eviction.eviction_threshold > 0.0;
+        const bool measures = measures_mass(this->pinned_params(plan.request_ids[i]));
         state_record state{
             .token_count = request.token_count,
             .rope_position = rope_positions[row].item<std::int64_t>(),
@@ -850,7 +869,7 @@ task<std::vector<block_manager::request_change>> shard_state::run_step(
     std::vector<std::optional<state_record>>& cycle_end_states
 ) {
     step_buffer_type buffers = this->take_step_buffers(size_bucket);
-    this->fill_step_change(buffers.first, plan, token_counts, evicting_requests, new_blocks);
+    this->fill_step_change(buffers.first, plan, token_counts, new_blocks);
     this->graphs.queue(buffers.first, drafts, filters, buffers.second);
     const std::optional<row_download_type> download = evicting_requests.empty()
         ? std::nullopt
@@ -886,17 +905,18 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
     bool filters = false;
     for (std::size_t i = 0; i < requests; i++) {
         const request_record& request = this->record(plan.request_ids[i]);
+        const request_params& params = this->pinned_params(plan.request_ids[i]);
         const std::uint32_t count = plan.input_token_counts[i];
         assert(count >= 1);
         if (request.prefill_tokens.empty()) {
             assert(count == 1 || count == this->shape.max_decode_tokens);
-            assert(request.remaining_tokens >= 1);
+            assert(generated_token_count(params, request.token_count) < params.max_generated_tokens);
             drafts = drafts || (count == this->shape.max_decode_tokens && this->shape.max_decode_tokens > 1);
         } else {
             assert(count <= request.prefill_tokens.size());
         }
-        if (evicts(request.eviction)) {
-            const std::uint64_t cycle_tokens = request.eviction.cycle_tokens;
+        if (evicts(params)) {
+            const std::uint64_t cycle_tokens = params.cycle_tokens;
             const std::uint64_t next_cycle_end = (request.token_count / cycle_tokens + 1) * cycle_tokens;
             assert(request.token_count + count <= next_cycle_end);
             assert(!request.prefill_tokens.empty() || count == 1 || request.token_count + count < next_cycle_end);
@@ -904,7 +924,7 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
                 evicting_requests.push_back(i);
             }
         }
-        filters = filters || core::filters(request.sampling);
+        filters = filters || filters_vocabulary(params);
         token_counts.push_back(request.token_count + count);
         history_positions.push_back(request.token_count);
         input_token_counts.push_back(count);
@@ -1044,7 +1064,7 @@ task<shard_state::store_result_type> shard_state::store_blocks(shard::request_id
         co_return std::unexpected(stored.error());
     }
     const request_record& stored_request = this->record(request_id);
-    if (evicts(stored_request.eviction)) {
+    if (evicts(this->pinned_params(request_id))) {
         if (stored_request.state.token_count == stored_request.start_token_count) {
             co_return std::optional<state_record>();
         }

@@ -25,13 +25,9 @@ struct accumulate_mass_params {
     const std::int64_t* layout_mass_offsets;  // [layouts + 1, 2]
     const std::int64_t* layout_mass_widths;  // [layouts, 2]
     const std::int64_t* history_positions;  // [max_running_requests + 1]
-    const std::int64_t* cycle_tokens;  // [max_running_requests + 1]
-    const std::int64_t* mass_tokens;  // [max_running_requests + 1]
-    const double* threshold_quantiles;  // [max_running_requests + 1]
-    const double* attention_mass_decays;  // [max_running_requests + 1]
+    const request_params* params;  // [max_running_requests + 1]
     const std::int32_t* request_ids;  // [requests]
     const std::int32_t* input_token_counts;  // [requests]
-    const bool* reads_table_tokens;  // [requests]
     const std::int32_t* kept_counts;  // [requests]
     const std::int32_t* sequence_offsets;  // [layouts, requests + 1]
     const std::int64_t* sequence_mass_offsets;  // [layouts + 1, 2]
@@ -57,18 +53,19 @@ __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const acc
     if (p.layout_mass_widths[d * 2] == 0 || blocks == 0) {
         return;
     }
+    const request_params& params = p.params[request_id];
     const std::int64_t h = p.history_positions[request_id];
-    const std::int64_t c = p.cycle_tokens[request_id];
+    const auto c = static_cast<std::int64_t>(params.cycle_tokens);
     const std::int64_t k = p.kept_counts[r];
     const std::int64_t cycle_end = (h / c + 1) * c;
-    const std::int64_t window_start = cycle_end - p.mass_tokens[request_id];
-    if (!(p.threshold_quantiles[request_id] > -INFINITY) || h + k <= window_start) {
+    const std::int64_t window_start = cycle_end - static_cast<std::int64_t>(params.mass_tokens);
+    if (!(params.threshold_quantile > -INFINITY) || h + k <= window_start) {
         return;
     }
 
-    const double a = p.attention_mass_decays[request_id];
-    const bool reads_table_token = p.reads_table_tokens[r];
+    const double a = params.attention_mass_decay;
     const std::int64_t n = p.input_token_counts[r];
+    const bool reads_table_token = n > 0 && h >= static_cast<std::int64_t>(params.prefill_end_position);
     const std::int64_t columns = reads_table_token ? k : (n <= p.max_decode_tokens ? n : 1);
     for (std::int64_t j = threadIdx.x; j < columns; j += mass_threads) {
         coefficients[j] = reads_table_token ? static_cast<float>(a * pow(1.0 - a, static_cast<double>(k - 1 - j)))
@@ -134,13 +131,9 @@ void accumulate_mass(
             .layout_mass_offsets = table.layout_mass_offsets.const_data_ptr<std::int64_t>(),
             .layout_mass_widths = table.layout_mass_widths.const_data_ptr<std::int64_t>(),
             .history_positions = table.history_positions.const_data_ptr<std::int64_t>(),
-            .cycle_tokens = table.cycle_tokens.const_data_ptr<std::int64_t>(),
-            .mass_tokens = table.mass_tokens.const_data_ptr<std::int64_t>(),
-            .threshold_quantiles = table.threshold_quantiles.const_data_ptr<double>(),
-            .attention_mass_decays = table.attention_mass_decays.const_data_ptr<double>(),
+            .params = table.params.data(),
             .request_ids = change.request_ids.const_data_ptr<std::int32_t>(),
             .input_token_counts = change.input_token_counts.const_data_ptr<std::int32_t>(),
-            .reads_table_tokens = change.reads_table_tokens.const_data_ptr<bool>(),
             .kept_counts = kept_counts.const_data_ptr<std::int32_t>(),
             .sequence_offsets = b.sequence_offsets.const_data_ptr<std::int32_t>(),
             .sequence_mass_offsets = b.sequence_mass_offsets.const_data_ptr<std::int64_t>(),

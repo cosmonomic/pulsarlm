@@ -113,6 +113,7 @@ step_graph_set::step_graph_set(
                         comm,
                         this->implementation->stop_tokens,
                         num_drafts,
+                        shape.max_evicting_requests,
                         filters,
                         stream
                     );
