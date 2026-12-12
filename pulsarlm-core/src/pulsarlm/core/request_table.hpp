@@ -169,6 +169,11 @@ struct request_table {
      */
     at::Tensor recurrent_layout_offsets;  // int64 [recurrent state layouts]
     /*!
+     * @brief The position among the layouts of each sliding window layout, in the order of the descriptors. The
+     * shard never changes this tensor.
+     */
+    at::Tensor sliding_window_layouts;  // int64 [sliding window layouts]
+    /*!
      * @brief The kind of each layout, which is the index of the alternative of its descriptor in block_descriptor.
      * The shard never changes this tensor.
      */
@@ -209,8 +214,10 @@ struct request_table {
 /*!
  * @brief The largest number of blocks of a layout that one request has.
  *
- * A layout of blocks that contain one page each has one block for each page of shape.max_context_window, and a
- * sliding window layout at most one block for each page of its window plus one. A recurrent state layout has
+ * A layout of blocks that contain one page each has one block for each page of shape.max_context_window. A sliding
+ * window layout has one block for each page of its window and of the largest number of input tokens of one request
+ * in a step together, which is the larger of shape.draft_slots and shape.max_prefill_tokens, plus one, and at most
+ * one block for each page of shape.max_context_window. A recurrent state layout has
  * shape.draft_slots blocks for the step, the block of the state at the end of the head page, and the block of the
  * state at the end of a page that a step writes.
  *

@@ -29,13 +29,16 @@ namespace pulsarlm::core {
  * @brief The blocks of one GPU: the block cache that contains them, the blocks that each running request uses, and
  * the transfer of blocks between the GPU and the block store.
  *
- * A request has one list of blocks for each layout. The list of a layout with one block per page contains the blocks
- * of the pages of the request in the order of the pages. The list of a recurrent state layout contains the draft
- * slots of the request, followed by the block of the state at the end of the latest complete page when the request
- * has a complete page. Every block of a list has one reference in the block cache, from the call that adds the block
- * until remove_request.
+ * A request has one list of blocks for each layout. The list of a layout with one block per page contains the blocks of
+ * the pages of the request in the order of the pages. The list of a sliding window layout contains only the blocks of
+ * the pages that an input token of the request can still attend. The list of a recurrent state layout contains the
+ * draft slots of the request, followed by the block of the state at the end of the latest complete page when the
+ * request has a complete page. Every block of a list has one reference in the block cache, from the call that adds the
+ * block until the call that removes the block from the list or remove_request. A block that the manager removes from a
+ * list and that has a key remains in the block cache with its key and its content until the cache gives its memory to
+ * another block.
  *
- * The manager reads no token, no position and no row of the request table. A request id is a label that the caller
+ * The manager reads no token and no row of the request table. A request id is a label that the caller
  * chooses, and the shard passes the request slot of the request.
  *
  * @pre One thread calls every function, which is the thread of the shard that owns the manager.
@@ -79,6 +82,11 @@ class block_manager {
         std::vector<std::uint32_t> pending_request_indices;
         std::vector<std::uint32_t> pending_layout_indices;
         std::vector<std::int64_t> pending_block_ptrs;
+        /*!
+         * @brief The number of blocks that the call removed from the front of the list of each sliding window
+         * layout of each request, the layouts of request_ids[0] first, in the order of the descriptors.
+         */
+        std::vector<std::uint32_t> dropped_block_counts;  // [requests x sliding window layouts]
     };
 
     /*!
@@ -149,8 +157,11 @@ class block_manager {
     );
 
     /*!
-     * @brief Grows requests for the time of work. The call allocates the blocks that each request needs to have
-     * token_counts[i] tokens, runs work with the new blocks, and sets the keys of the blocks of the pages that work
+     * @brief Grows requests for the time of work. The call first removes from the front of the list of each sliding
+     * window layout the blocks whose pages end at or before history_positions[i] minus the window of the layout,
+     * releases each of them in the block cache, and releases their keys in the lease of the request. The call then
+     * allocates the blocks that each request needs to have history_positions[i] plus input_token_counts[i] tokens,
+     * runs work with the new blocks, and sets the keys of the blocks of the pages that work
      * returns as complete. A pending page-end block gets the key of its page when work returns that page as
      * complete, and the manager releases the block otherwise.
      *
@@ -162,7 +173,8 @@ class block_manager {
      * The allocation runs when the returned task starts.
      *
      * @param leases The lease of each request in the store.
-     * @param token_counts The largest number of tokens that each request can have when work completes.
+     * @param history_positions The number of tokens that each request has computed before work.
+     * @param input_token_counts The number of input tokens of each request in the step that work runs.
      * @pre The returned tasks start in the order of the steps of the shard, and for one request the calls of work
      * complete in the order in which the tasks started.
      * @pre When work completes, no queued GPU work still writes a block of a page that work returns as complete,
@@ -177,7 +189,8 @@ class block_manager {
     task<std::expected<void, allocation_error>> grow_requests(
         std::span<const request_id_type> request_ids,
         std::span<const std::reference_wrapper<const block_store::lease>> leases,
-        std::span<const std::uint64_t> token_counts,
+        std::span<const std::uint64_t> history_positions,
+        std::span<const std::uint64_t> input_token_counts,
         work_type work
     );
 

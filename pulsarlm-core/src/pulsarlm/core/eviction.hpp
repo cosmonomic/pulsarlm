@@ -52,7 +52,8 @@ double normal_quantile(double probability) noexcept;
  * positions in the order of the pages, in table.block_rope_positions of every layout, and table.rope_positions of
  * the request becomes the RoPE position after the last page.
  *
- * A sliding window layout and a recurrent state layout lose no block. The call changes nothing for a request that
+ * A sliding window layout evicts no page by score, and loses only the blocks of the pages that the request evicts
+ * by age. A recurrent state layout loses no block. The call changes nothing for a request that
  * change.evicting_slot_ids does not name, and queues nothing when change.evicting_slot_ids has no entry. The call reads
  * nothing on the host, so a CUDA graph can capture it.
  *
@@ -67,8 +68,6 @@ double normal_quantile(double probability) noexcept;
  * change.evicting_slot_ids and each of table.context_pages pages, with the pages rounded up to a multiple of 4.
  * @pre When table.has_replica_layouts is true, comm.captures_all_gather accepts the size of two fp64 tensors with
  * one entry for each entry of change.evicting_slot_ids and each of table.context_pages pages.
- * @pre Every block of a sliding window layout of a named request is a block of one of the last table.working_pages
- * pages of the request.
  */
 void evict_pages(
     request_table& table,

@@ -90,11 +90,18 @@ struct step_change {
     at::Tensor replaced_block_slots;  // int32 [replaced blocks]
     at::Tensor replaced_block_indices;  // int32 [replaced blocks]
     at::Tensor replaced_block_ptrs;  // int64 [replaced blocks]
+
+    /*!
+     * @brief The number of blocks that each request of the step removes from the front of its list of each sliding
+     * window layout, before the step appends blocks. 0 after the last request.
+     */
+    at::Tensor dropped_block_counts;  // int32 [max_running_requests, sliding window layouts]
 };
 
 /*!
- * @brief Queues the change of a step on the request table: the appended blocks of page layouts with their counts
- * and their RoPE positions, and the replaced blocks of recurrent state layouts.
+ * @brief Queues the change of a step on the request table: the blocks that leave the front of the lists of sliding
+ * window layouts, then the appended blocks of page layouts with their counts and their RoPE positions, and the
+ * replaced blocks of recurrent state layouts.
  *
  * The first block that the step appends to a list has the RoPE position of the last block of the list plus
  * table.page_size, or 0 for a list without blocks, and each further appended block of the list is table.page_size
