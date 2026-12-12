@@ -18,7 +18,11 @@
 namespace pulsarlm::testing {
 
 using io_result_type = std::expected<void, block_store::block_store_io_error>;
-using found_state_type = std::expected<std::optional<std::vector<std::byte>>, block_store::block_store_io_error>;
+/*!
+ * @brief The index of the digest of a found state in the page digests of find_state, and the record of the state.
+ */
+using found_record_type = std::pair<std::size_t, std::vector<std::byte>>;
+using found_state_type = std::expected<std::optional<found_record_type>, block_store::block_store_io_error>;
 using cause_type = block_store::block_store_io_error::cause_type;
 
 task<void> empty_store_finds_no_state(host_block_store& front, memory_block_store&) {
@@ -202,7 +206,8 @@ task<void> read_fails_for_block_lost_after_find_state(
     const found_state_type found = co_await second_front.find_state(b, b_digests, std::stop_token{});
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
-    REQUIRE((**found == record(1)));
+    REQUIRE((found->value().second == record(1)));
+    REQUIRE(found->value().first == 0);
 
     back.lose_block(key(2, 0));
 
@@ -295,14 +300,16 @@ task<void> find_state_finds_longest_history(host_block_store& front, memory_bloc
     const found_state_type b_found = co_await front.find_state(b, b_digests, std::stop_token{});
     REQUIRE(b_found.has_value());
     REQUIRE(b_found->has_value());
-    REQUIRE((**b_found == record(3)));
+    REQUIRE((b_found->value().second == record(3)));
+    REQUIRE(b_found->value().first == 2);
 
     const block_store::lease c = front.open_lease();
     const std::vector<digest> c_digests{page_digest(1), page_digest(2)};
     const found_state_type c_found = co_await front.find_state(c, c_digests, std::stop_token{});
     REQUIRE(c_found.has_value());
     REQUIRE(c_found->has_value());
-    REQUIRE((**c_found == record(1)));
+    REQUIRE((c_found->value().second == record(1)));
+    REQUIRE(c_found->value().first == 0);
 
     const block_store::lease e = front.open_lease();
     const std::vector<digest> e_digests{page_digest(2)};
@@ -354,7 +361,8 @@ task<void> state_with_same_head_replaces_state(host_block_store& front, memory_b
     const found_state_type found = co_await front.find_state(b, b_digests, std::stop_token{});
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
-    REQUIRE((**found == record(2)));
+    REQUIRE((found->value().second == record(2)));
+    REQUIRE(found->value().first == 0);
 
     event_loop::current()->stop();
 }
@@ -392,7 +400,8 @@ task<void> stored_state_references_blocks(host_block_store& front, memory_block_
     const found_state_type found = co_await front.find_state(b, b_digests, std::stop_token{});
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
-    REQUIRE((**found == record(1)));
+    REQUIRE((found->value().second == record(1)));
+    REQUIRE(found->value().first == 0);
     const bool read = co_await block_reads_as(front, b, key(1, 0), 0x11);
     REQUIRE(read);
 
@@ -501,7 +510,8 @@ task<void> second_front_reads_from_backing_store(
     const found_state_type found = co_await second_front.find_state(b, b_digests, std::stop_token{});
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
-    REQUIRE((**found == record(1)));
+    REQUIRE((found->value().second == record(1)));
+    REQUIRE(found->value().first == 0);
 
     const bool first_read = co_await block_reads_as(second_front, b, key(1, 0), 0x11);
     REQUIRE(first_read);
@@ -630,7 +640,8 @@ task<void> find_state_after_write_state(host_block_store& front, memory_block_st
     const found_state_type found = co_await front.find_state(b, b_digests, std::stop_token{});
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
-    REQUIRE((**found == record(1)));
+    REQUIRE((found->value().second == record(1)));
+    REQUIRE(found->value().first == 0);
 
     event_loop::current()->stop();
 }
@@ -707,7 +718,8 @@ task<void> contained_block_reaches_backing_store_again(
     const found_state_type found = co_await second_front.find_state(c, c_digests, std::stop_token{});
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
-    REQUIRE((**found == record(1)));
+    REQUIRE((found->value().second == record(1)));
+    REQUIRE(found->value().first == 0);
     const bool read = co_await block_reads_as(second_front, c, key(1, 0), 0x33);
     REQUIRE(read);
 
@@ -858,7 +870,8 @@ task<void> read_waiting_for_backing_store_returns_block(
     const found_state_type found = co_await waiting_front.find_state(b, b_digests, std::stop_token{});
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
-    REQUIRE((**found == record(1)));
+    REQUIRE((found->value().second == record(1)));
+    REQUIRE(found->value().first == 0);
     const block_store::lease c = waiting_front.open_lease();
 
     auto reading = event_loop::current()->spawn(reader(waiting_front, b, key(1, 0)));
@@ -916,7 +929,8 @@ task<void> read_cancelled_while_waiting_for_host_memory(
     const found_state_type found = co_await stalled_front.find_state(b, b_digests, std::stop_token{});
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
-    REQUIRE((**found == record(1)));
+    REQUIRE((found->value().second == record(1)));
+    REQUIRE(found->value().first == 0);
 
     const block_store::lease c = stalled_front.open_lease();
     event_loop::current()->spawn(write_without_end(stalled_front, c, key(1, 0), 0x11));

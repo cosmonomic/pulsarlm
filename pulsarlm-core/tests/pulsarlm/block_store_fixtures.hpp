@@ -187,7 +187,7 @@ class memory_block_store final : public block_store {
         return lease(*this, id);
     }
 
-    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>>
     find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token) override {
         key_set_type& referenced = this->referenced_keys(finder);
         for (std::size_t p = page_digests.size(); p > 0; p--) {
@@ -205,10 +205,10 @@ class memory_block_store final : public block_store {
                     this->add_reference(k);
                 }
             }
-            co_return std::optional<std::vector<std::byte>>(found_record);
+            co_return std::optional<std::pair<std::size_t, std::vector<std::byte>>>(std::in_place, p - 1, found_record);
         }
         this->counters.state_misses++;
-        co_return std::optional<std::vector<std::byte>>();
+        co_return std::optional<std::pair<std::size_t, std::vector<std::byte>>>();
     }
 
     task<std::expected<void, block_store_io_error>> read_blocks(
@@ -383,7 +383,7 @@ class forwarding_block_store : public block_store {
         return lease(*this, id);
     }
 
-    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>>
     find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) override {
         return this->target.find_state(this->target_lease(finder), page_digests, std::move(cancellation));
     }
@@ -537,7 +537,7 @@ class thread_recording_block_store final : public forwarding_block_store {
         return forwarding_block_store::open_lease();
     }
 
-    task<std::expected<std::optional<std::vector<std::byte>>, block_store_io_error>>
+    task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>>
     find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) override {
         this->calling_threads.push_back(std::this_thread::get_id());
         return forwarding_block_store::find_state(finder, page_digests, std::move(cancellation));

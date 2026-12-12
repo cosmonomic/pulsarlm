@@ -29,7 +29,11 @@ using pulsarlm::testing::stalling_block_store;
 using pulsarlm::testing::thread_recording_block_store;
 
 using io_result_type = std::expected<void, block_store::block_store_io_error>;
-using found_state_type = std::expected<std::optional<std::vector<std::byte>>, block_store::block_store_io_error>;
+/*!
+ * @brief The index of the digest of a found state in the page digests of find_state, and the record of the state.
+ */
+using found_record_type = std::pair<std::size_t, std::vector<std::byte>>;
+using found_state_type = std::expected<std::optional<found_record_type>, block_store::block_store_io_error>;
 using cause_type = block_store::block_store_io_error::cause_type;
 using statistics_type = block_store::statistics_type;
 
@@ -166,7 +170,8 @@ task<void> state_is_found_with_written_record(threaded_block_store& store) {
     const found_state_type found = co_await store.find_state(finder, page_digests, std::stop_token{});
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
-    REQUIRE((**found == record(7)));
+    REQUIRE((found->value().second == record(7)));
+    REQUIRE(found->value().first == 1);
 
     event_loop::current()->stop();
 }

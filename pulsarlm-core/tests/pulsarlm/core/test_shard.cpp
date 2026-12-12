@@ -2,6 +2,7 @@
 
 #include "pulsarlm/block_store_fixtures.hpp"
 #include "pulsarlm/core/cuda_fixtures.hpp"
+#include "pulsarlm/core/shard_fixtures.hpp"
 #include "pulsarlm/core/step_fixtures.hpp"
 #include "pulsarlm/core/threaded_block_store.hpp"
 #include "pulsarlm/host_block_store.hpp"
@@ -18,6 +19,7 @@
 #include <exception>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -47,54 +49,10 @@ using step_result_type = std::pair<std::vector<std::uint32_t>, step_output>;
 using stored_state_type = std::expected<std::optional<state_record>, io_error_type>;
 using token_lists_type = std::vector<std::vector<std::int64_t>>;
 
-constexpr std::int64_t agreeing_draft_step = 1;
-constexpr std::int64_t disagreeing_draft_step = 2;
 constexpr std::uint32_t kv_layout = 0;
 constexpr std::uint32_t recurrent_layout = 1;
 constexpr std::uint32_t draft_kv_layout = 10;
-constexpr std::size_t page_size = 4;
 constexpr digest root_digest{.hi = 3, .lo = 5};
-
-engine_shape shard_shape() {
-    return engine_shape{
-        .page_size = page_size,
-        .max_decode_tokens = 2,
-        .max_running_requests = 3,
-        .max_context_window = 32,
-        .max_prefill_tokens = 8,
-    };
-}
-
-retry_policy single_attempt() {
-    return retry_policy{
-        .attempts = 1,
-        .attempt_timeout = std::chrono::seconds(10),
-        .first_delay = std::chrono::milliseconds(0),
-        .max_delay = std::chrono::milliseconds(0),
-    };
-}
-
-std::vector<block_descriptor>
-successor_descriptors(model_layouts layouts, bool has_draft_model, std::size_t block_bytes) {
-    std::vector<block_descriptor> descriptors = make_model_descriptors(layouts, block_bytes);
-    if (has_draft_model) {
-        const successor_draft_model draft_model(agreeing_draft_step);
-        const std::span<const block_descriptor> draft_descriptors = draft_model.block_descriptors();
-        descriptors.insert(descriptors.end(), draft_descriptors.begin(), draft_descriptors.end());
-    }
-    return descriptors;
-}
-
-std::move_only_function<model_modules()>
-successor_modules(model_layouts layouts, std::optional<std::int64_t> draft_step, std::size_t block_bytes) {
-    return [layouts, draft_step, block_bytes]() {
-        return model_modules{
-            .model = std::make_unique<successor_model>(layouts, block_bytes),
-            .lm_head = std::make_unique<successor_head>(),
-            .draft_model = draft_step.has_value() ? std::make_unique<successor_draft_model>(*draft_step) : nullptr,
-        };
-    };
-}
 
 step_params plan(std::vector<std::uint32_t> request_slots, std::vector<std::uint32_t> input_token_counts) {
     return step_params{.request_slots = std::move(request_slots), .input_token_counts = std::move(input_token_counts)};
@@ -423,28 +381,6 @@ state_record empty_state(std::span<const block_descriptor> descriptors) {
     return state;
 }
 
-/*!
- * @brief A policy that evicts no page, whose first cycle end at shape.max_context_window tokens is after every input
- * token of the tests.
- */
-eviction_policy policy_without_eviction() {
-    const std::size_t context_window = shard_shape().max_context_window;
-    return eviction_policy{
-        .n_sink = 0,
-        .n_working = context_window,
-        .cycle_tokens = context_window,
-        .mass_tokens = std::nullopt,
-        .max_context_capacity = 0,
-        .eviction_threshold = 0.0,
-        .eviction_warmup = 1,
-        .attention_mass_decay = 1.0 / 256,
-    };
-}
-
-sampling_params greedy_sampling() {
-    return sampling_params{.temperature = 0.0, .top_p = 1.0, .top_k = 0, .seed = 0};
-}
-
 add_request_params new_request(
     std::vector<std::int64_t> tokens,
     std::span<const block_descriptor> descriptors,
@@ -474,19 +410,6 @@ layout_state page_layout_state(std::uint32_t layout_id, std::span<const digest> 
         .page_digests = std::vector<digest>(page_digests.begin(), page_digests.end()),
         .rope_positions = consecutive_rope_positions(page_digests.size()),
         .eviction = std::nullopt,
-    };
-}
-
-eviction_policy capacity_policy() {
-    return eviction_policy{
-        .n_sink = 4,
-        .n_working = 4,
-        .cycle_tokens = 4,
-        .mass_tokens = std::nullopt,
-        .max_context_capacity = 16,
-        .eviction_threshold = 0.0,
-        .eviction_warmup = 1,
-        .attention_mass_decay = 0.25,
     };
 }
 
@@ -542,49 +465,6 @@ void require_capacity_state(const state_record& state, std::span<const std::int6
     REQUIRE((state.layout_states[0] == page_layout_state(kv_layout, kept)));
 }
 
-constexpr std::int64_t mass_table_pages = 16;
-
-/*!
- * @brief Sets the mass of the page at each RoPE position to 1 + (page % 3) with the norm 1, and to 0 with the norm 0
- * for the pages that start at cold_positions.
- */
-void set_page_masses(
-    const at::Tensor& page_masses,
-    const at::Tensor& page_norms,
-    const std::vector<std::int32_t>& cold_positions
-) {
-    std::vector<float> masses;
-    std::vector<float> norms;
-    for (std::int64_t page = 0; page < mass_table_pages; page++) {
-        const bool cold = std::ranges::contains(cold_positions, static_cast<std::int32_t>(page * page_size));
-        masses.push_back(cold ? 0.0F : static_cast<float>(1 + page % 3));
-        norms.push_back(cold ? 0.0F : 1.0F);
-    }
-    page_masses.copy_(at::tensor(masses, at::kFloat).to(device));
-    page_norms.copy_(at::tensor(norms, at::kFloat).to(device));
-    c10::cuda::device_synchronize();
-}
-
-at::Tensor make_page_table() {
-    return at::zeros({mass_table_pages}, at::device(device).dtype(at::kFloat));
-}
-
-std::move_only_function<model_modules()>
-page_mass_modules(const at::Tensor& page_masses, const at::Tensor& page_norms) {
-    return [page_masses, page_norms]() {
-        return model_modules{
-            .model = std::make_unique<page_mass_model>(
-                page_masses,
-                page_norms,
-                page_size,
-                shard_shape().max_decode_tokens
-            ),
-            .lm_head = std::make_unique<successor_head>(),
-            .draft_model = nullptr,
-        };
-    };
-}
-
 /*!
  * @return The history pages that the request of the score test keeps at the cycle end after cycle_end pages. The
  * request evicts by score from its cycle end 6 on. Cycle end 6 evicts the cold page 2. Cycle end 7 evicts the cold
@@ -599,14 +479,6 @@ std::vector<std::size_t> score_kept_pages(std::size_t cycle_end) {
         pages.push_back(page);
     }
     return pages;
-}
-
-std::vector<std::int64_t> successors(std::int64_t first, std::size_t count) {
-    std::vector<std::int64_t> tokens;
-    for (std::size_t i = 0; i < count; i++) {
-        tokens.push_back((first + static_cast<std::int64_t>(i)) % vocabulary);
-    }
-    return tokens;
 }
 
 std::uint64_t store_reads(const block_store& store) {
@@ -912,22 +784,6 @@ void require_overlapping_steps_follow_single_steps(
 }
 
 /*!
- * @brief A policy that evicts no page, with cycles of 2 pages.
- */
-eviction_policy cycle_policy_without_eviction() {
-    return eviction_policy{
-        .n_sink = 0,
-        .n_working = 8,
-        .cycle_tokens = 8,
-        .mass_tokens = std::nullopt,
-        .max_context_capacity = 0,
-        .eviction_threshold = 0.0,
-        .eviction_warmup = 1,
-        .attention_mass_decay = 1.0 / 256,
-    };
-}
-
-/*!
  * @brief A policy that evicts no page, with cycles of 4 pages.
  */
 eviction_policy long_cycle_policy_without_eviction() {
@@ -1228,6 +1084,30 @@ TEST_CASE("a prefill chunk and a decoding request that share a step generate the
         setup->remove(0);
         setup->remove(1);
     }
+}
+
+TEST_CASE(
+    "a request with the largest max_generated_tokens accepts its drafts like a request with a limit that it does not "
+    "reach"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    test_store store(successor_descriptors(model_layouts::kv, true, successor_block_bytes));
+    shard_setup setup(store.store, model_layouts::kv, agreeing_draft_step);
+    const block_store::lease lease = store.store.open_lease();
+    add_request_params unlimited = new_request({3}, setup.descriptors());
+    unlimited.max_generated_tokens = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    setup.add_and_start(0, unlimited, lease);
+    setup.add_and_start(1, new_request({3}, setup.descriptors()), lease);
+    REQUIRE((setup.generate(plan({0, 1}, {1, 1})) == token_lists_type{{4}, {4}}));
+
+    for (std::int64_t step = 0; step < 3; step++) {
+        const std::vector<std::int64_t> expected = successors(5 + 2 * step, 2);
+        REQUIRE((setup.generate(plan({0, 1}, {2, 2})) == token_lists_type{expected, expected}));
+    }
+    setup.remove(0);
+    setup.remove(1);
 }
 
 TEST_CASE("two requests that decode in the same steps each generate their own sequence") {
