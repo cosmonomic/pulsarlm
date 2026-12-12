@@ -49,6 +49,12 @@ struct request_params {
      */
     std::uint64_t mass_tokens;
     /*!
+     * @brief The history position of the first token of the request whose attention adds to the accumulated mass,
+     * which is the number of tokens of the stored state of the request plus the number of its tail tokens. An
+     * input token before this position has the mass weight 0.
+     */
+    std::uint64_t mass_start_position;
+    /*!
      * @brief The number of samples that the density moments of a kv layout have before the layout samples scores,
      * and that its score moments have before the layout evicts by score. At least 2 for a running request.
      */

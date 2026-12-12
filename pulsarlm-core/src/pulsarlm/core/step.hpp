@@ -89,9 +89,10 @@ void add_blocks(request_table& table, const queue_step_params& params, c10::cuda
  * of a request is the block whose RoPE position is the RoPE position of the request rounded down to a multiple of
  * table.page_size. The blocks after it in the list contain the later input tokens, one page per block.
  *
- * The mass weight of an input token is 0 when the request evicts no page by its score, and when the history position
+ * The mass weight of an input token is 0 when the request evicts no page by its score, when the history position
  * of the token is before the start of the mass window of the cycle of the request, which is the mass_tokens of the
- * request before the next cycle end. Otherwise input token i of a prefill chunk of n input tokens has the weight
+ * request before the next cycle end, and when the history position of the token is before the mass_start_position
+ * of the request. Otherwise input token i of a prefill chunk of n input tokens has the weight
  * a x (1 - a)^(n - 1 - i), with a the attention_mass_decay of the request, and an input token of a request that
  * reads its token of the table has the weight 1.
  *

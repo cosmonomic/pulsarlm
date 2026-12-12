@@ -139,25 +139,50 @@ class block_manager {
      * in the block cache when there is one, and otherwise a new block with the content that the manager reads from
      * the store. The request also gets the decode blocks of every recurrent state layout.
      *
+     * The request then takes the hot blocks of the pages of hot_page_digests, which are the blocks of those pages
+     * in the block cache. The request takes the pages in their order, up to the last page for which every layout
+     * with one block per page has a hot block. The manager reads no block of these pages from the store. A block
+     * that the request takes hot and that the manager has not written to the store counts as not written.
+     *
+     * The request can start at n pages after the stored state when the request has taken the first n of these
+     * pages, every sliding window layout has the blocks of the pages that an input token after those n pages can
+     * still attend, and every recurrent state layout has a hot block of the state at the end of page n. The
+     * request can always start at 0 pages.
+     *
      * @param lease The lease of the request in the store.
      * @param block_keys The keys of the blocks of the stored state, one list for each layout in the order of the
      * descriptors. The list of a recurrent state layout has the key of the state at the end of the latest complete
      * page, or no key. Empty lists for a request without a stored state.
      * @param token_count The number of tokens of the request that the stored state contains.
+     * @param hot_page_digests The digests of the pages directly after the stored state that the request can reuse,
+     * in the order of the pages.
      * @pre No request has the id request_id.
      * @pre token_count is a multiple of shape.page_size.
      * @pre The keys of a sliding window layout are those of consecutive pages, the last of which ends at
      * token_count.
-     * @return Nothing once every block has its content, or the error of the first failed allocation, or the error
-     * of the store. After an error the manager has no request with the id request_id.
+     * @return Once every block of the stored state has its content, the numbers of pages after the stored state at
+     * which the request can start, in ascending order and with 0 first. Or the error of the first failed
+     * allocation, or the error of the store. After an error the manager has no request with the id request_id.
      */
-    task<std::expected<void, std::variant<allocation_error, block_store::block_store_io_error>>> add_request(
+    task<std::expected<std::vector<std::uint32_t>, std::variant<allocation_error, block_store::block_store_io_error>>>
+    add_request(
         request_id_type request_id,
         const block_store::lease& lease,
         std::span<const std::vector<block_key>> block_keys,
         std::uint64_t token_count,
+        std::span<const digest> hot_page_digests,
         std::stop_token cancellation
     );
+
+    /*!
+     * @brief Releases the hot blocks that add_request took for the pages after the first kept_page_count pages of
+     * its hot_page_digests. The request then has the blocks of a request that has computed the stored state and
+     * those kept_page_count pages.
+     *
+     * @pre add_request for request_id returned a list that contains kept_page_count, and neither release_hot_pages
+     * nor allocate_blocks was called with the request since.
+     */
+    void release_hot_pages(request_id_type request_id, std::uint32_t kept_page_count);
 
     /*!
      * @brief Allocates the blocks that each request can need for one step. For every layout with one block per page
