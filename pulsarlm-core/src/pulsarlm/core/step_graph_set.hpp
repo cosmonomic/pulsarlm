@@ -17,7 +17,7 @@ namespace pulsarlm::core {
 
 /*!
  * @brief The CUDA graphs of queue_step for one GPU: one graph for every size bucket of a shape, for a step with
- * shape.draft_slots - 1 drafts and for a step without drafts, and for both values of the filter flag.
+ * shape.max_decode_tokens - 1 drafts and for a step without drafts, and for both values of the filter flag.
  *
  * The set has no lock and crosses no thread boundary. The order of the calls of queue is the order of the steps on
  * the stream of the set.
@@ -65,7 +65,7 @@ class step_graph_set {
      * of change, and the copy of the output of the step to output. The call returns before the work runs.
      *
      * @param change The change of the step in pinned host memory, of one of the size buckets of the shape.
-     * @param drafts Whether the step samples shape.draft_slots - 1 drafts for each request that drafts.
+     * @param drafts Whether the step samples shape.max_decode_tokens - 1 drafts for each request that drafts.
      * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
      * @param output Tensors of make_host_step_output, which contain the output of the step once the queued work
      * completes.

@@ -142,10 +142,10 @@ template <typename scalar_type> struct delta_rule_step_params {
     scalar_type* out;
 };
 
-// The input tokens of each request with between 1 and draft_slots input tokens, one after another, the state after
-// each input token t written into slot draft_slots - n + t. One CTA per (request, value head, run of value columns);
-// step_lanes lanes keep a column, lane l of them its rows 32 i + 4 l + e, e < 4. The last CTA of a (request, value
-// head) to finish gates the head's outputs.
+// The input tokens of each request with between 1 and max_decode_tokens input tokens, one after another, the state
+// after each input token t written into the step block at index max_decode_tokens - n + t. One CTA per (request, value
+// head, run of value columns); step_lanes lanes keep a column, lane l of them its rows 32 i + 4 l + e, e < 4. The last
+// CTA of a (request, value head) to finish gates the head's outputs.
 template <typename scalar_type, int key_dim, float (*activation_function)(float)>
 __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule_step_params<scalar_type> step) {
     wait_for_prior_kernels();
@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
 
     float state[quads][4];
     const bool zero = p.blocks.starts_from_zero(block.r);
-    const float* start = block.state(p, p.blocks.last_slot(block.r)) + block_column;
+    const float* start = block.state(p, p.blocks.last_step_block(block.r)) + block_column;
 #pragma unroll
     for (int quad = 0; quad < quads; quad++) {
 #pragma unroll
@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(step_threads) delta_rule_step(const delta_rule
                 state[quad][e] = state[quad][e] * gain + k[quad][e] * delta;
             }
         }
-        store(block.state(p, p.blocks.token_slot(block.r, t)) + block_column, state);
+        store(block.state(p, p.blocks.token_step_block(block.r, t)) + block_column, state);
         if (t + 1 == page_end) {
             store(block.state(p, p.blocks.page_end_block(block.r)) + block_column, state);
         }
@@ -307,8 +307,9 @@ __device__ __forceinline__ float dot(const float4& l, const float4& r) {
     return l.x * r.x + l.y * r.y + l.z * r.z + l.w * r.w;
 }
 
-// The work item (request, value head, run of value columns) of a request with more than draft_slots input tokens, over
-// the input tokens of the request in chunks that end at its page end. With cum_i the summed log decay of the chunk's tokens up to i and S the state before the chunk, its deltas
+// The work item (request, value head, run of value columns) of a request with more than max_decode_tokens input tokens,
+// over the input tokens of the request in chunks that end at its page end. With cum_i the summed log decay of the
+// chunk's tokens up to i and S the state before the chunk, its deltas
 // are u_i = beta_i (v_i - e^cum_i k_i.S - sum_{j < i} e^(cum_i - cum_j) (k_i.k_j) u_j), its outputs
 // o_i = e^cum_i q_i.S + sum_{j <= i} e^(cum_i - cum_j) (q_i.k_j) u_j and the state after it
 // e^cum_last S + sum_j e^(cum_last - cum_j) k_j u_j.
@@ -396,7 +397,7 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
     };
 
     const bool zero = p.blocks.starts_from_zero(block.r);
-    const float* start = block.state(p, p.blocks.last_slot(block.r));
+    const float* start = block.state(p, p.blocks.last_step_block(block.r));
     for_each_index<key_dim * columns / 4, chunk_threads>([&](int i) {
         vector_at(state, 4 * i) = zero ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
                                        : *reinterpret_cast<const float4*>(start + line_index(i));
@@ -600,11 +601,12 @@ __device__ void run_chunked_item(const delta_rule_chunk_params<scalar_type>& chu
         }
         chunk_first = chunk_end;
     }
-    store_state(block.state(p, p.blocks.last_slot(block.r)));
+    store_state(block.state(p, p.blocks.last_step_block(block.r)));
 }
 
-// The CTAs claim the work items (request, value head, run of value columns) of the requests with more than draft_slots
-// input tokens from counters[0] in turn. The list of those requests follows the tile in dynamic shared memory.
+// The CTAs claim the work items (request, value head, run of value columns) of the requests with more than
+// max_decode_tokens input tokens from counters[0] in turn. The list of those requests follows the tile in dynamic
+// shared memory.
 template <typename scalar_type, int key_dim>
 __global__ void __launch_bounds__(
     chunk_threads
@@ -650,7 +652,7 @@ template <typename scalar_type> struct gate_outputs_params {
 };
 
 // One CTA per (input token, value head) of out, gated in place for the input tokens of the requests with more than
-// draft_slots input tokens. blockDim.x is a power of two.
+// max_decode_tokens input tokens. blockDim.x is a power of two.
 template <typename scalar_type, float (*activation_function)(float)>
 __global__ void gate_outputs(const gate_outputs_params<scalar_type> p) {
     wait_for_prior_kernels();
@@ -842,9 +844,9 @@ at::Tensor launch_gated_delta_rule(
                 .out = out_data,
             }
         );
-        // At most tokens / (draft_slots + 1) requests have more than draft_slots input tokens.
-        const int64_t max_chunked_items = std::min(requests_count, tokens / (blocks.draft_slots + 1)) * value_heads *
-            (value_dim / columns);
+        // At most tokens / (max_decode_tokens + 1) requests have more than max_decode_tokens input tokens.
+        const int64_t max_chunked_items = std::min(requests_count, tokens / (blocks.max_decode_tokens + 1)) *
+            value_heads * (value_dim / columns);
         launch<chunk_kernel>(
             dependent,
             std::max<int64_t>(1, std::min(max_chunked_items, resident_ctas<chunk_kernel>(chunk_shape))),

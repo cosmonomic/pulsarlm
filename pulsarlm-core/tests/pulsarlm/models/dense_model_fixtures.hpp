@@ -38,7 +38,7 @@ constexpr std::int64_t vocab_size = 300;
 constexpr std::int64_t page_size = 16;
 constexpr std::int64_t history = 40;
 constexpr std::int64_t requests = 2;
-constexpr std::int64_t draft_slots = 1;
+constexpr std::int64_t max_decode_tokens = 1;
 constexpr std::int64_t max_running_requests = 3;
 constexpr std::int64_t max_context_window = 48;
 constexpr double norm_tolerance = 1e-5;
@@ -135,7 +135,7 @@ inline model_schedule make_dense_schedule() {
         .tokens = {},
         .steps = {},
         .page_size = page_size,
-        .draft_slots = draft_slots,
+        .max_decode_tokens = max_decode_tokens,
         .max_running_requests = max_running_requests,
         .max_context_window = max_context_window,
     };
@@ -284,7 +284,7 @@ inline void check_logits(
     std::vector<at::Tensor> expected;
     for (std::size_t request = 0; request < chunks.size(); request++) {
         const auto [first, last] = chunks[request];
-        const std::int64_t rows = std::min(last - first, dense_sizes::draft_slots);
+        const std::int64_t rows = std::min(last - first, dense_sizes::max_decode_tokens);
         expected.push_back(
             dense[request].logits.slice(0, last - rows, last).slice(1, first_token_id, last_token_id).cpu()
         );
@@ -315,7 +315,7 @@ inline void check_mass(
         std::vector<at::Tensor> actual_norm;
         std::vector<at::Tensor> expected_norm;
         for (std::size_t request = 0; request < chunks.size(); request++) {
-            const std::int64_t columns = defined_mass_columns(chunks[request], draft_slots);
+            const std::int64_t columns = defined_mass_columns(chunks[request], max_decode_tokens);
             const at::Tensor scores = dense[request].scores[static_cast<std::size_t>(layer)].slice(
                 0,
                 kv_head * group + first_column,
@@ -326,15 +326,17 @@ inline void check_mass(
                 chunks[request],
                 step.batch.blocks(layout, request),
                 page_size,
-                draft_slots
+                max_decode_tokens
             );
             actual_mass.push_back(
-                step.batch.request_mass(step.sequence_mass, layout, request, draft_slots, last_column - first_column)
+                step.batch
+                    .request_mass(step.sequence_mass, layout, request, max_decode_tokens, last_column - first_column)
                     .slice(1, 0, columns)
                     .flatten()
             );
             expected_mass.push_back(mass.slice(1, 0, columns).flatten());
-            actual_norm.push_back(step.batch.request_mass_norm(step.sequence_mass_norm, layout, request, draft_slots)
+            actual_norm.push_back(step.batch
+                                      .request_mass_norm(step.sequence_mass_norm, layout, request, max_decode_tokens)
                                       .slice(1, 0, columns)
                                       .flatten());
             expected_norm.push_back(norm.slice(1, 0, columns).flatten());

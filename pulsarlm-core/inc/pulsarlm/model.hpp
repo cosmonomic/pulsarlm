@@ -62,8 +62,8 @@ struct sliding_window_block_descriptor {
 /*!
  * @brief A layout of blocks that contain one recurrent state or one input window of a request.
  *
- * A request has draft_slots blocks of this layout for the step, the block of the state at the end of the head page,
- * and the block of the state at the end of a page that a step crossing that page end writes.
+ * A request has max_decode_tokens blocks of this layout for the step, the block of the state at the end of the head
+ * page, and the block of the state at the end of a page that a step crossing that page end writes.
  */
 struct recurrent_state_block_descriptor {
     std::size_t bytes;
@@ -96,8 +96,8 @@ struct draft_kv_block_descriptor {
  * @brief A layout of blocks that contain the model_output::draft_hidden of the model at the last position of one page,
  * which the draft model reads. The row starts at byte 0 of the block.
  *
- * The model reports this layout only when make_model builds it with a draft model and draft_slots is above 1. A block of
- * this layout stays as long as a block of one of followed_layout_ids for the same page stays.
+ * The model reports this layout only when make_model builds it with a draft model and max_decode_tokens is above 1. A
+ * block of this layout stays as long as a block of one of followed_layout_ids for the same page stays.
  */
 struct hidden_state_block_descriptor {
     std::size_t bytes;
@@ -156,7 +156,7 @@ struct batch {
     /*!
      * @brief The weight of each input token in the attention mass. The weight is the mass window mask, and for the
      * input tokens of a prefill chunk, the weight is the mass window mask times the EMA weight. A prefill chunk with
-     * at most draft_slots input tokens also has these weights.
+     * at most max_decode_tokens input tokens also has these weights.
      */
     at::Tensor request_mass_weights;  // fp32 [input tokens]
     /*!
@@ -186,8 +186,8 @@ struct batch {
      * @brief The blocks of every layout and every request, which sequence_offsets splits.
      *
      * The blocks of a page layout are in page order. The last blocks can lie past the end of the request, and the
-     * kernels stop at the end of the request. The blocks of a recurrent state layout are the draft_slots blocks of
-     * the step, then the block of the state at the end of the head page, and then the block of the state at the end
+     * kernels stop at the end of the request. The blocks of a recurrent state layout are the max_decode_tokens blocks
+     * of the step, then the block of the state at the end of the head page, and then the block of the state at the end
      * of the page that the step crosses, when the step crosses the end of a page. The tensor has padding at the end.
      */
     at::Tensor sequence_block_ptrs;  // int64 [sequence blocks]
@@ -227,15 +227,16 @@ struct model_output {
     /*!
      * @brief The mass of the blocks of every kv layout, one segment per kv layout in the order of the layouts.
      *
-     * The segment of kv layout d starts at batch::sequence_mass_offsets[d, 0] and is [blocks of d, draft_slots,
+     * The segment of kv layout d starts at batch::sequence_mass_offsets[d, 0] and is [blocks of d, max_decode_tokens,
      * query_heads of d], and its blocks are in the order of sequence_offsets. A layout of another kind has no segment.
-     * Column j contains the mass from input token j of a request with at most draft_slots input tokens. For a request
-     * with more input tokens, the mass from all input tokens adds into column 0. When every input token of a request
-     * has the mass weight 0, the rows of the request have undefined contents. The tensor has padding at the end.
+     * Column j contains the mass from input token j of a request with at most max_decode_tokens input tokens. For a
+     * request with more input tokens, the mass from all input tokens adds into column 0. When every input token of a
+     * request has the mass weight 0, the rows of the request have undefined contents. The tensor has padding at the
+     * end.
      */
     at::Tensor sequence_mass;  // fp32 [mass elements]
     /*!
-     * @brief The norm of the mass, one segment [blocks of d, draft_slots] per kv layout d, which starts at
+     * @brief The norm of the mass, one segment [blocks of d, max_decode_tokens] per kv layout d, which starts at
      * batch::sequence_mass_offsets[d, 1]. The norm of a block in a column is the sum of the mass weights of the input
      * tokens of that column that attend the block.
      */
@@ -349,8 +350,8 @@ struct model_modules {
 /*!
  * @param weights The weights with the names of Hugging Face, on the device of the model. When comm has more than one
  * rank, the weights are the slices of the rank of comm.
- * @param draft_slots The largest number of input tokens of one decode request, which is the pending token plus the
- * drafts.
+ * @param max_decode_tokens The largest number of input tokens of one decode request, which is the pending token plus
+ * the drafts.
  * @param max_running_requests The largest number of requests in one batch.
  * @param max_context_window The largest number of tokens in the history of one request. No step computes, writes or
  * lists a position at or past max_context_window, so a request has at most ceil(max_context_window / page_size)
@@ -361,7 +362,7 @@ model_modules make_model(
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
     std::size_t page_size,
-    std::size_t draft_slots,
+    std::size_t max_decode_tokens,
     std::size_t max_running_requests,
     std::size_t max_context_window
 );

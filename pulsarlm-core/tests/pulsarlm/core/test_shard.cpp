@@ -53,7 +53,7 @@ constexpr digest root_digest{.hi = 3, .lo = 5};
 engine_shape shard_shape() {
     return engine_shape{
         .page_size = page_size,
-        .draft_slots = 2,
+        .max_decode_tokens = 2,
         .max_running_requests = 3,
         .max_context_window = 32,
         .max_prefill_tokens = 8,
@@ -424,7 +424,12 @@ std::move_only_function<model_modules()>
 page_mass_modules(const at::Tensor& page_masses, const at::Tensor& page_norms) {
     return [page_masses, page_norms]() {
         return model_modules{
-            .model = std::make_unique<page_mass_model>(page_masses, page_norms, page_size, shard_shape().draft_slots),
+            .model = std::make_unique<page_mass_model>(
+                page_masses,
+                page_norms,
+                page_size,
+                shard_shape().max_decode_tokens
+            ),
             .lm_head = std::make_unique<successor_head>(),
             .draft_model = nullptr,
         };
@@ -762,7 +767,7 @@ TEST_CASE("a decoding request without drafts generates the successor of its prev
 }
 
 TEST_CASE(
-    "a decoding request generates draft_slots tokens per step with a correct draft model and one with a wrong "
+    "a decoding request generates max_decode_tokens tokens per step with a correct draft model and one with a wrong "
     "one"
 ) {
     if (c10::cuda::device_count() == 0) {

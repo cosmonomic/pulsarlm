@@ -47,8 +47,8 @@ template <typename config_type> class qwen3_5_model final : public model {
     /*!
      * @param weights The weights with the names of Hugging Face under model.language_model, sliced for the rank of
      * comm. An fp8 linear has its scales beside it, named with the suffix _scale_inv.
-     * @param writes_hidden_states Whether the model reports a hidden_state_block_descriptor and writes the hidden
-     * state at each page end into it, which make_model sets when it builds a draft model and draft_slots is above 1.
+     * @param writes_hidden_states Whether the model reports a hidden_state_block_descriptor and writes the hidden state
+     * at each page end into it, which make_model sets when it builds a draft model and max_decode_tokens is above 1.
      * @throws std::invalid_argument When a weight is missing or has another shape than config and the size of comm
      * give, when an fp8 weight has no fp8_weight_block in config, or when linear_conv_kernel - 1 exceeds
      * ops::cuda::max_causal_conv_window.
@@ -58,7 +58,7 @@ template <typename config_type> class qwen3_5_model final : public model {
         const std::unordered_map<std::string, at::Tensor>& weights,
         communicator&& comm,
         std::int64_t page_size,
-        std::int64_t draft_slots,
+        std::int64_t max_decode_tokens,
         std::int64_t max_running_requests,
         std::int64_t max_context_window,
         bool writes_hidden_states
@@ -104,7 +104,7 @@ template <typename config_type> class qwen3_5_model final : public model {
     attention_heads heads;
     ops::rope_parameters rope;
     std::int64_t page_size;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::vector<block_descriptor> descriptors;
     std::optional<std::int64_t> hidden_state_row;  // the position of the hidden state layout in descriptors
     vocab_parallel_embedding embed_tokens;

@@ -16,7 +16,7 @@ struct engine_shape {
     /*!
      * @brief The largest number of input tokens of a decode request in one step, which is the number of drafts plus 1.
      */
-    std::size_t draft_slots;
+    std::size_t max_decode_tokens;
     std::size_t max_running_requests;
     /*!
      * @brief The largest number of tokens that a request attends.
@@ -40,9 +40,9 @@ struct engine_shape {
  * The buckets are every power of two and every 1.5 times a power of two below the largest bucket, then the largest
  * bucket, so that the padding of a step is at most one third of its bucket.
  *
- * @pre shape.draft_slots, shape.max_running_requests and shape.max_prefill_tokens are at least 1.
+ * @pre shape.max_decode_tokens, shape.max_running_requests and shape.max_prefill_tokens are at least 1.
  * @return The buckets. The last bucket is the largest number of input tokens of a step: every running request but one
- * with shape.draft_slots input tokens, and one request with the larger of shape.draft_slots and
+ * with shape.max_decode_tokens input tokens, and one request with the larger of shape.max_decode_tokens and
  * shape.max_prefill_tokens.
  */
 std::vector<std::size_t> make_input_size_buckets(const engine_shape& shape);

@@ -172,7 +172,7 @@ qwen4_exp::qwen4_exp(
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
     std::int64_t page_size,
-    std::int64_t draft_slots,
+    std::int64_t max_decode_tokens,
     std::int64_t max_running_requests,
     std::int64_t max_context_window,
     bool writes_hidden_states
@@ -183,7 +183,7 @@ qwen4_exp::qwen4_exp(
   rope(qwen4_exp_rope(config)),
   index_rope(qwen4_exp_index_rope(config)),
   page_size(page_size),
-  draft_slots(draft_slots),
+  max_decode_tokens(max_decode_tokens),
   embed_tokens(embedding_weight(weights, config.vocab_size, this->comm), this->comm),
   final_mixer(make_hyper_connection_mixer(weights, text_weight_name("hyper_connection_mixer."), config)) {
     const at::Tensor embedding = weights.at(text_weight_name("embed_tokens.weight"));
@@ -266,7 +266,7 @@ qwen4_exp::qwen4_exp(
                     this->index_rope,
                     1.0 / std::sqrt(static_cast<double>(config.indexer_head_dim)),
                     config.indexer_budget / config.indexer_compress_ratio,
-                    draft_slots,
+                    max_decode_tokens,
                     max_context_window
                 );
                 return indexed_attention{
@@ -310,7 +310,7 @@ qwen4_exp::qwen4_exp(
                     config.rms_norm_eps,
                     dtype,
                     page_size,
-                    draft_slots,
+                    max_decode_tokens,
                     layout_id,
                     this->descriptors
                 );
@@ -329,7 +329,7 @@ qwen4_exp::qwen4_exp(
                     config.rms_norm_eps,
                     dtype,
                     page_size,
-                    draft_slots,
+                    max_decode_tokens,
                     layout_id_base +
                         static_cast<std::uint32_t>(config.linear_n_value_heads * config.linear_n_value_heads),
                     this->descriptors
@@ -389,10 +389,13 @@ model_output qwen4_exp::operator()(const batch& b, c10::cuda::CUDAStream stream)
     const double eps = c.rms_norm_eps;
     const std::int64_t sequence_blocks = b.sequence_block_ptrs.size(0);
     at::Tensor sequence_mass = at::empty(
-        {sequence_blocks * this->draft_slots * this->heads.local_query_heads_per_kv_head},
+        {sequence_blocks * this->max_decode_tokens * this->heads.local_query_heads_per_kv_head},
         b.request_mass_weights.options()
     );
-    at::Tensor sequence_mass_norm = at::empty({sequence_blocks * this->draft_slots}, b.request_mass_weights.options());
+    at::Tensor sequence_mass_norm = at::empty(
+        {sequence_blocks * this->max_decode_tokens},
+        b.request_mass_weights.options()
+    );
 
     at::Tensor streams = this->embed_tokens(b.request_token_ids, this->comm).repeat({1, c.hc_count});
     std::optional<std::pair<at::Tensor, at::Tensor>> pending;

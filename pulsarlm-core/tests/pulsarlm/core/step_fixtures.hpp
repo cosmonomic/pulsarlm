@@ -132,13 +132,13 @@ class list_recording_model final : public pulsarlm::model {
  * in column j of every block is norm_columns[j].
  *
  * The kv layout has one query head and is the first layout, so that column j of the block at index i of its segment
- * is entry i x draft_slots + j of both sequence_mass and sequence_mass_norm.
+ * is entry i x max_decode_tokens + j of both sequence_mass and sequence_mass_norm.
  */
 class constant_mass_model final : public pulsarlm::model {
   public:
     /*!
-     * @param mass_columns float32 [draft_slots] on the GPU of the step.
-     * @param norm_columns float32 [draft_slots] on the GPU of the step.
+     * @param mass_columns float32 [max_decode_tokens] on the GPU of the step.
+     * @param norm_columns float32 [max_decode_tokens] on the GPU of the step.
      */
     constant_mass_model(const at::Tensor& mass_columns, const at::Tensor& norm_columns)
     : successor(model_layouts::kv),
@@ -160,8 +160,8 @@ class constant_mass_model final : public pulsarlm::model {
 
   private:
     successor_model successor;
-    at::Tensor mass_columns;  // fp32 [draft_slots]
-    at::Tensor norm_columns;  // fp32 [draft_slots]
+    at::Tensor mass_columns;  // fp32 [max_decode_tokens]
+    at::Tensor norm_columns;  // fp32 [max_decode_tokens]
 };
 
 /*!
@@ -169,7 +169,7 @@ class constant_mass_model final : public pulsarlm::model {
  * mass weight of the token times the entry of page_masses at the page of the RoPE position of the block, and whose norm
  * is the weight times the entry of page_norms at that page.
  *
- * Column j of a block of a request with at most draft_slots input tokens contains the mass of input token j, and
+ * Column j of a block of a request with at most max_decode_tokens input tokens contains the mass of input token j, and
  * column 0 of a block of a request with more input tokens contains the sum of the masses of all its input tokens, as
  * accumulate_mass reads them. The test can change page_masses and page_norms between steps, also after the capture of
  * the step graphs.
@@ -184,13 +184,13 @@ class page_mass_model final : public pulsarlm::model {
         const at::Tensor& page_masses,
         const at::Tensor& page_norms,
         std::size_t page_size,
-        std::size_t draft_slots
+        std::size_t max_decode_tokens
     )
     : successor(model_layouts::kv),
       page_masses(page_masses),
       page_norms(page_norms),
       page_size(static_cast<std::int64_t>(page_size)),
-      draft_slots(static_cast<std::int64_t>(draft_slots)) {}
+      max_decode_tokens(static_cast<std::int64_t>(max_decode_tokens)) {}
 
     std::span<const block_descriptor> block_descriptors() const override {
         return this->successor.block_descriptors();
@@ -210,18 +210,21 @@ class page_mass_model final : public pulsarlm::model {
         const at::Tensor input_counts = (request_ends - request_offsets.narrow(0, 0, requests))
                                             .index_select(0, token_requests);
         const at::Tensor columns = at::where(
-                                       input_counts.gt(this->draft_slots),
+                                       input_counts.gt(this->max_decode_tokens),
                                        at::zeros_like(token_indices),
                                        token_indices
         )
-                                       .clamp_max(this->draft_slots - 1);
-        const at::Tensor request_weights = at::zeros({requests * this->draft_slots}, b.request_mass_weights.options())
+                                       .clamp_max(this->max_decode_tokens - 1);
+        const at::Tensor request_weights = at::zeros(
+                                               {requests * this->max_decode_tokens},
+                                               b.request_mass_weights.options()
+        )
                                                .index_add_(
                                                    0,
-                                                   token_requests * this->draft_slots + columns,
+                                                   token_requests * this->max_decode_tokens + columns,
                                                    b.request_mass_weights
                                                )
-                                               .view({requests, this->draft_slots});
+                                               .view({requests, this->max_decode_tokens});
 
         const std::int64_t blocks = b.sequence_block_ptrs.size(0);
         const at::Tensor sequence_offsets = b.sequence_offsets[0].to(at::kLong);
@@ -245,7 +248,7 @@ class page_mass_model final : public pulsarlm::model {
     at::Tensor page_masses;  // fp32 [pages]
     at::Tensor page_norms;  // fp32 [pages]
     std::int64_t page_size;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
 };
 
 /*!
@@ -317,7 +320,7 @@ inline rejection_sampler make_single_gpu_verifier() {
 inline engine_shape step_shape() {
     return engine_shape{
         .page_size = 4,
-        .draft_slots = 2,
+        .max_decode_tokens = 2,
         .max_running_requests = 3,
         .max_context_window = 16,
         .max_prefill_tokens = 8,
@@ -385,7 +388,7 @@ inline request_table copy_table(const request_table& table, at::Device target) {
         .layout_kinds = copy(table.layout_kinds),
         .followed_layouts = copy(table.followed_layouts),
         .replica_layout_indices = copy(table.replica_layout_indices),
-        .draft_slots = table.draft_slots,
+        .max_decode_tokens = table.max_decode_tokens,
         .page_size = table.page_size,
         .context_pages = table.context_pages,
         .has_replica_layouts = table.has_replica_layouts,
@@ -443,7 +446,7 @@ inline std::vector<at::Tensor> table_fields(const request_table& table) {
  * has the bytes of the same tensor of second.
  */
 inline bool bitwise_equal_tables(const request_table& first, const request_table& second) {
-    if (first.draft_slots != second.draft_slots || first.page_size != second.page_size ||
+    if (first.max_decode_tokens != second.max_decode_tokens || first.page_size != second.page_size ||
         first.context_pages != second.context_pages || first.has_replica_layouts != second.has_replica_layouts) {
         return false;
     }

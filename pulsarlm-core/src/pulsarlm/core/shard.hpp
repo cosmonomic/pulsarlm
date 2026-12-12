@@ -32,7 +32,7 @@ namespace pulsarlm::core {
  * @brief One step, as the coordinator sends it to every shard.
  *
  * A request that still has tokens to compute before it generates takes its next input_token_counts[i] of those
- * tokens as a prefill chunk. Another request decodes: with shape.draft_slots input tokens it drafts and verifies,
+ * tokens as a prefill chunk. Another request decodes: with shape.max_decode_tokens input tokens it drafts and verifies,
  * and with 1 input token it does not draft.
  */
 struct step_plan {
@@ -167,12 +167,12 @@ class shard {
      * @pre The plan has at least one request, every request has at least one input token, and the input tokens of
      * the plan fit the largest size bucket of the shape.
      * @pre The input token count of a prefill chunk is at most the number of tokens that its request still computes
-     * before it generates. The input token count of a decoding request is 1 or shape.draft_slots, and the request
+     * before it generates. The input token count of a decoding request is 1 or shape.max_decode_tokens, and the request
      * can still generate a token.
      * @pre No request of the plan is in another step that has not completed, and no task of store_blocks is in
      * progress for a request of the plan whose last input token is directly before a cycle end.
      * @pre No request of the plan has an input token after the next cycle end of the request. A decoding request
-     * has 1 input token when its number of computed tokens plus shape.draft_slots is at or after its next cycle
+     * has 1 input token when its number of computed tokens plus shape.max_decode_tokens is at or after its next cycle
      * end. At most shape.max_evicting_requests requests of the plan have their last input token directly before
      * a cycle end. The cycle ends of a request are the multiples of cycle_tokens of its policy in its history, for
      * a policy that evicts.

@@ -83,7 +83,7 @@ step_graph_set::step_graph_set(
     const at::cuda::MempoolId_t pool = at::cuda::graph_pool_handle();
 
     std::vector<std::int64_t> draft_counts{0};
-    const auto most_drafts = static_cast<std::int64_t>(shape.draft_slots) - 1;
+    const auto most_drafts = static_cast<std::int64_t>(shape.max_decode_tokens) - 1;
     if (drafter != nullptr && most_drafts > 0) {
         draft_counts.push_back(most_drafts);
     }

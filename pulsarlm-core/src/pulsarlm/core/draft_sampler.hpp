@@ -49,7 +49,7 @@ class draft_sampler {
      * before the first input token of each request.
      * @param drafts bool [max_running_requests], whether the call drafts for the request. The draft tokens and the
      * draft logits of the other requests have undefined contents, and the call writes nothing for them.
-     * @param num_drafts At least 1 and at most draft_slots - 1.
+     * @param num_drafts At least 1 and at most max_decode_tokens - 1.
      */
     draft_output draft(
         const batch& b,

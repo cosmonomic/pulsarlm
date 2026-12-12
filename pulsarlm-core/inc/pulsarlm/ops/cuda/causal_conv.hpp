@@ -24,14 +24,16 @@ inline constexpr std::int64_t max_causal_conv_window = 16;
  * of an input window is the newest input, and entry j is the input window - 1 - j tokens before it.
  *
  * Output i of request r is silu(sum over j of weight[c, 0, j] × input at i - (kernel - 1 - j) × dilation) for each
- * channel c, where the inputs before input token 0 come from the input window in slot blocks.draft_slots - 1, and are
- * zero when blocks.request_history_positions[r] is 0. The sum is in fp32 and rounded to the dtype of x before the silu.
+ * channel c, where the inputs before input token 0 come from the input window in the step block at index
+ * blocks.max_decode_tokens - 1, and are zero when blocks.request_history_positions[r] is 0. The sum is in fp32 and
+ * rounded to the dtype of x before the silu.
  *
- * When the request has n_r input tokens and n_r is at most blocks.draft_slots, the op writes the input window after
- * input token t into slot blocks.draft_slots - n_r + t. When n_r is larger, the op writes only the input window after
- * the last input token, into slot blocks.draft_slots - 1. When an input token of the request ends a page, the op also
- * writes the input window after the last such input token into block e + blocks.draft_slots + 1. The op never writes
- * block e + blocks.draft_slots, and writes nothing for requests without input tokens.
+ * When the request has n_r input tokens and n_r is at most blocks.max_decode_tokens, the op writes the input window
+ * after input token t into the step block at index blocks.max_decode_tokens - n_r + t. When n_r is larger, the op
+ * writes only the input window after the last input token, into the step block at index blocks.max_decode_tokens - 1.
+ * When an input token of the request ends a page, the op also writes the input window after the last such input token
+ * into block e + blocks.max_decode_tokens + 1. The op never writes block e + blocks.max_decode_tokens, and writes
+ * nothing for requests without input tokens.
  *
  * @param x [input tokens, channels], float16, bfloat16 or float32. Each row is contiguous, and the rows can lie apart.
  * @param weight [channels, 1, kernel], contiguous, in the dtype of x.

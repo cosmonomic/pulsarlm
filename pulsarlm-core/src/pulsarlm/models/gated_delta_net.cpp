@@ -19,7 +19,7 @@ gated_delta_net<gate_activation>::gated_delta_net(
     double eps,
     at::ScalarType dtype,
     std::int64_t page_size,
-    std::int64_t draft_slots,
+    std::int64_t max_decode_tokens,
     std::uint32_t layout_id,
     std::vector<block_descriptor>& descriptors
 )
@@ -27,7 +27,7 @@ gated_delta_net<gate_activation>::gated_delta_net(
   local_key_heads(local_key_heads),
   eps(eps),
   page_size(page_size),
-  draft_slots(draft_slots),
+  max_decode_tokens(max_decode_tokens),
   row(static_cast<std::int64_t>(descriptors.size())) {
     const std::int64_t channels = this->layer_weights.conv.size(0);
     const std::int64_t window = this->layer_weights.conv.size(2) - 1;
@@ -50,7 +50,7 @@ gated_delta_net<gate_activation>::operator()(const at::Tensor& h, const batch& b
         .sequence_block_ptrs = b.sequence_block_ptrs,
         .sequence_offsets = b.sequence_offsets.narrow(0, this->row, 1),
         .page_size = this->page_size,
-        .draft_slots = this->draft_slots,
+        .max_decode_tokens = this->max_decode_tokens,
     };
     const at::Tensor convolved = ops::cuda::causal_conv(w.in_proj_qkv.apply(h), w.conv, blocks, this->window_offset, 1);
     return ops::cuda::gated_delta_rule<gate_activation>(

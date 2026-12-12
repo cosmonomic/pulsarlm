@@ -20,11 +20,11 @@ std::size_t layout_block_capacity(const block_descriptor& descriptor, const engi
         [&](const auto& kind) -> std::size_t {
             using kind_type = std::decay_t<decltype(kind)>;
             if constexpr (std::is_same_v<kind_type, sliding_window_block_descriptor>) {
-                const std::size_t step_tokens = std::max(shape.draft_slots, shape.max_prefill_tokens);
+                const std::size_t step_tokens = std::max(shape.max_decode_tokens, shape.max_prefill_tokens);
                 const std::size_t window_pages = (kind.window + step_tokens + shape.page_size - 1) / shape.page_size;
                 return std::min(context_pages, window_pages + 1);
             } else if constexpr (std::is_same_v<kind_type, recurrent_state_block_descriptor>) {
-                return shape.draft_slots + 2;
+                return shape.max_decode_tokens + 2;
             } else {
                 return context_pages;
             }
@@ -159,7 +159,7 @@ request_table make_request_table(
     const communicator& comm,
     at::Device device
 ) {
-    assert(shape.draft_slots >= 1);
+    assert(shape.max_decode_tokens >= 1);
     assert(shape.max_running_requests >= 1);
     assert(check_block_descriptors(descriptors));
 
@@ -184,8 +184,8 @@ request_table make_request_table(
         layout_offsets.push_back(layout_offsets.back() + static_cast<std::int32_t>(capacity));
         if (const auto* kv = std::get_if<kv_block_descriptor>(&descriptor)) {
             const auto layout_query_heads = static_cast<std::int64_t>(kv->query_heads);
-            layout_mass_widths.push_back(static_cast<std::int64_t>(shape.draft_slots) * layout_query_heads);
-            layout_mass_widths.push_back(static_cast<std::int64_t>(shape.draft_slots));
+            layout_mass_widths.push_back(static_cast<std::int64_t>(shape.max_decode_tokens) * layout_query_heads);
+            layout_mass_widths.push_back(static_cast<std::int64_t>(shape.max_decode_tokens));
             mass_columns += static_cast<std::int64_t>(capacity) * layout_query_heads;
             kv_blocks += static_cast<std::int64_t>(capacity);
             query_heads += layout_query_heads;
@@ -249,7 +249,7 @@ request_table make_request_table(
         .layout_kinds = make_layout_kinds(descriptors, device),
         .followed_layouts = make_followed_layouts(descriptors, device),
         .replica_layout_indices = make_replica_layout_indices(gathered_ids, kv_layouts, comm, device),
-        .draft_slots = shape.draft_slots,
+        .max_decode_tokens = shape.max_decode_tokens,
         .page_size = shape.page_size,
         .context_pages = (shape.max_context_window + shape.page_size - 1) / shape.page_size,
         .has_replica_layouts = find_replica_layouts(gathered_ids, kv_layouts, static_cast<std::int64_t>(comm.size())),

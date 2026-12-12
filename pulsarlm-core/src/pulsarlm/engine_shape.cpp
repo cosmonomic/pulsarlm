@@ -8,12 +8,12 @@
 namespace pulsarlm {
 
 std::vector<std::size_t> make_input_size_buckets(const engine_shape& shape) {
-    assert(shape.draft_slots >= 1);
+    assert(shape.max_decode_tokens >= 1);
     assert(shape.max_running_requests >= 1);
     assert(shape.max_prefill_tokens >= 1);
 
-    const std::size_t largest = (shape.max_running_requests - 1) * shape.draft_slots +
-        std::max(shape.draft_slots, shape.max_prefill_tokens);
+    const std::size_t largest = (shape.max_running_requests - 1) * shape.max_decode_tokens +
+        std::max(shape.max_decode_tokens, shape.max_prefill_tokens);
 
     std::vector<std::size_t> buckets;
     for (std::size_t power = 1; power < largest; power *= 2) {

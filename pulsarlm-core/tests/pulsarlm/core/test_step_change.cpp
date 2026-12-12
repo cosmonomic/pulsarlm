@@ -18,7 +18,7 @@ namespace {
 engine_shape make_shape() {
     return engine_shape{
         .page_size = 16,
-        .draft_slots = 3,
+        .max_decode_tokens = 3,
         .max_running_requests = 4,
         .max_context_window = 100,
         .max_prefill_tokens = 8,

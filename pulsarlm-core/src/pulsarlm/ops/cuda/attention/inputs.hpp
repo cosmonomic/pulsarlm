@@ -175,7 +175,7 @@ inline void check_mass(
         ": counters must be contiguous int32 [counters]"
     );
     const std::int64_t group = q.size(1) / n_kv_heads;
-    TORCH_CHECK(mass.draft_slots >= 1, op, ": draft_slots must be at least 1");
+    TORCH_CHECK(mass.max_decode_tokens >= 1, op, ": max_decode_tokens must be at least 1");
     TORCH_CHECK(
         mass.mass_head_offset >= 0 && mass.mass_head_offset + group <= mass.mass_column_stride,
         op,

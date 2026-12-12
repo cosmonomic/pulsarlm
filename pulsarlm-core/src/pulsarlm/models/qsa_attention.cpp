@@ -13,7 +13,7 @@ qsa_attention::qsa_attention(
     const ops::rope_parameters& index_rope,
     double index_scale,
     std::int64_t top_key_groups,
-    std::int64_t draft_slots,
+    std::int64_t max_decode_tokens,
     std::int64_t max_context_window
 )
 : rope(rope),
@@ -21,7 +21,7 @@ qsa_attention::qsa_attention(
   index_rope(index_rope),
   index_scale(index_scale),
   top_key_groups(top_key_groups),
-  draft_slots(draft_slots),
+  max_decode_tokens(max_decode_tokens),
   max_context_window(max_context_window),
   reader(layouts.add_reader(descriptors)) {}
 
@@ -39,7 +39,7 @@ at::Tensor qsa_attention::operator()(
     ops::cuda::mass_output mass{
         .request_mass_weights = b.request_mass_weights,
         .sequence_mass_offsets = b.sequence_mass_offsets.narrow(0, layouts.first_row(), heads.local_kv_heads),
-        .draft_slots = this->draft_slots,
+        .max_decode_tokens = this->max_decode_tokens,
         .mass_head_offset = this->reader * heads.local_query_heads_per_kv_head,
         .mass_column_stride = layouts.readers() * heads.local_query_heads_per_kv_head,
         .sequence_mass = sequence_mass,

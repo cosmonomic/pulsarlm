@@ -20,7 +20,7 @@ per_layer_embedding::per_layer_embedding(
     double eps,
     at::ScalarType dtype,
     std::int64_t page_size,
-    std::int64_t draft_slots,
+    std::int64_t max_decode_tokens,
     std::uint32_t layout_id,
     std::vector<block_descriptor>& descriptors
 )
@@ -29,7 +29,7 @@ per_layer_embedding::per_layer_embedding(
   ngram_size(this->layer_weights.hash.multipliers.size(0)),
   eps(eps),
   page_size(page_size),
-  draft_slots(draft_slots),
+  max_decode_tokens(max_decode_tokens),
   row(static_cast<std::int64_t>(descriptors.size())) {
     const std::int64_t channels = this->layer_weights.conv.size(0);
     const std::int64_t window = (this->layer_weights.conv.size(2) - 1) * this->ngram_size;
@@ -53,7 +53,7 @@ at::Tensor per_layer_embedding::operator()(const at::Tensor& streams, const batc
         .sequence_block_ptrs = b.sequence_block_ptrs,
         .sequence_offsets = b.sequence_offsets.narrow(0, this->row, 1),
         .page_size = this->page_size,
-        .draft_slots = this->draft_slots,
+        .max_decode_tokens = this->max_decode_tokens,
     };
     const at::Tensor ids = ops::cuda::ngram_ids(b.request_token_ids, w.hash, blocks, this->token_window_offset);
     const at::Tensor embeddings = w.table(ids.flatten(), comm).view({tokens, -1});

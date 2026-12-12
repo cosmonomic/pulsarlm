@@ -46,7 +46,7 @@ using density_rows = std::vector<std::vector<double>>;  // [blocks, query heads]
 engine_shape eviction_shape(std::size_t max_evicting_requests) {
     return engine_shape{
         .page_size = static_cast<std::size_t>(page_size),
-        .draft_slots = 1,
+        .max_decode_tokens = 1,
         .max_running_requests = 3,
         .max_context_window = 64,
         .max_prefill_tokens = 8,

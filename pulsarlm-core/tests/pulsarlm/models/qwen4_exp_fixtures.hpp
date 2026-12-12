@@ -58,7 +58,7 @@ inline constexpr std::int64_t ratio = 4;
 inline constexpr std::int64_t page_size = 16;
 inline constexpr std::int64_t history = 40;
 inline constexpr std::int64_t requests = 2;
-inline constexpr std::int64_t draft_slots = 2;
+inline constexpr std::int64_t max_decode_tokens = 2;
 inline constexpr std::int64_t max_running_requests = 3;
 inline constexpr std::int64_t max_context_window = 48;
 inline constexpr double norm_tolerance = 1e-5;
@@ -415,7 +415,7 @@ inline model_schedule make_schedule() {
         .tokens = {},
         .steps = {},
         .page_size = page_size,
-        .draft_slots = draft_slots,
+        .max_decode_tokens = max_decode_tokens,
         .max_running_requests = max_running_requests,
         .max_context_window = max_context_window,
     };
@@ -896,8 +896,9 @@ inline qwen4_exp_output reference_qwen4_exp(
 }
 
 /*!
- * @brief The expected mass fp64 [blocks, draft_slots, query heads] and norm fp64 [blocks, draft_slots] of the blocks
- * of one request in one kv layout of an indexed attention layer, where block b starts at position b × page_size.
+ * @brief The expected mass fp64 [blocks, max_decode_tokens, query heads] and norm fp64 [blocks, max_decode_tokens] of
+ * the blocks of one request in one kv layout of an indexed attention layer, where block b starts at position b ×
+ * page_size.
  *
  * An input token attends a block when it attends a key of the block. For each block it attends, the input token adds
  * its chunk_mass_weight times its largest score over the keys of the block that it attends into the mass of its
@@ -916,9 +917,9 @@ inline std::pair<at::Tensor, at::Tensor> indexed_block_mass(
     const at::Tensor host_scores = scores.cpu().to(at::kDouble);
     const at::Tensor host_attends = attends.cpu();
     const auto [first, last] = chunk;
-    at::Tensor mass = at::zeros({blocks, draft_slots, host_scores.size(0)}, at::dtype(at::kDouble));
-    at::Tensor norm = at::zeros({blocks, draft_slots}, at::dtype(at::kDouble));
-    const bool per_token = last - first <= draft_slots;
+    at::Tensor mass = at::zeros({blocks, max_decode_tokens, host_scores.size(0)}, at::dtype(at::kDouble));
+    at::Tensor norm = at::zeros({blocks, max_decode_tokens}, at::dtype(at::kDouble));
+    const bool per_token = last - first <= max_decode_tokens;
     for (std::int64_t position = first; position < last; position++) {
         const std::int64_t column = per_token ? position - first : 0;
         const double weight = chunk_mass_weight(position, last);

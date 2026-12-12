@@ -43,7 +43,7 @@ inline constexpr double eps = 1e-6;
 inline constexpr std::int64_t page_size = 16;
 inline constexpr std::int64_t history = 40;
 inline constexpr std::int64_t requests = 2;
-inline constexpr std::int64_t draft_slots = 2;
+inline constexpr std::int64_t max_decode_tokens = 2;
 inline constexpr std::int64_t max_running_requests = 3;
 inline constexpr std::int64_t max_context_window = 48;
 inline constexpr double norm_tolerance = 1e-5;
@@ -52,8 +52,8 @@ inline constexpr std::int64_t shared_intermediate = 64;
 inline const std::string text_prefix = "model.language_model.";
 
 /*!
- * @brief The layers of a model under test, whether it has an MTP layer, and the number of routed experts of its MoE MLPs
- * and how many each token takes, or 0 for SwiGLU MLPs.
+ * @brief The layers of a model under test, whether it has an MTP layer, and the number of routed experts of its MoE
+ * MLPs and how many each token takes, or 0 for SwiGLU MLPs.
  */
 struct test_model {
     std::vector<qwen3_5_layer_type> layer_types;
@@ -349,9 +349,9 @@ inline std::optional<std::pair<std::int64_t, ranges>> weight_cut(
 }
 
 /*!
- * @brief The weights of rank among size ranks, with the routed experts held whole by expert when expert_parallel is set:
- * each weight cut by weight_cut, its fp8 scales cut along the same ranges
- * in blocks of block, and embed_tokens and lm_head with local_vocab_rows rows each, the rows past the vocabulary zero.
+ * @brief The weights of rank among size ranks, with the routed experts held whole by expert when expert_parallel is
+ * set: each weight cut by weight_cut, its fp8 scales cut along the same ranges in blocks of block, and embed_tokens and
+ * lm_head with local_vocab_rows rows each, the rows past the vocabulary zero.
  */
 inline weight_map rank_weights(
     const weight_map& weights,
@@ -394,7 +394,7 @@ inline model_schedule make_schedule() {
         .tokens = {},
         .steps = {},
         .page_size = page_size,
-        .draft_slots = draft_slots,
+        .max_decode_tokens = max_decode_tokens,
         .max_running_requests = max_running_requests,
         .max_context_window = max_context_window,
     };

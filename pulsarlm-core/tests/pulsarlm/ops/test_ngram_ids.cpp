@@ -120,7 +120,7 @@ std::int64_t random_token(std::mt19937_64& rng) {
 
 /*!
  * @brief The block memory of an ngram_ids batch filled with random bytes, the token history of each request with its
- * token window in the last slot of the request, and the bytes that the memory starts with.
+ * token window in the last step block of the request, and the bytes that the memory starts with.
  *
  * Every odd request with history tokens has eos at a place of its token window that depends on the request.
  */
@@ -143,7 +143,7 @@ class ngram_batch {
                 history[static_cast<std::size_t>(eos_place)] = eos;
             }
             if (first > 0) {
-                this->window_in(this->blocks.memory.bytes(), request, c.draft_slots - 1)
+                this->window_in(this->blocks.memory.bytes(), request, c.max_decode_tokens - 1)
                     .copy_(at::tensor(window_before(history, first, window), at::kLong));
             }
             this->histories.push_back(history);
@@ -182,7 +182,7 @@ class ngram_batch {
                 .sequence_block_ptrs = this->blocks.sequence.block_ptrs,
                 .sequence_offsets = this->blocks.sequence_offsets(),
                 .page_size = this->c.page_size,
-                .draft_slots = this->c.draft_slots,
+                .max_decode_tokens = this->c.max_decode_tokens,
             },
             window_offset
         );
@@ -233,16 +233,16 @@ void check_ngram_ids(const recurrent_case& c, std::int64_t ngram_size) {
         auto expect_window = [&](std::int64_t block, std::int64_t count) {
             b.window_in(expected, request, block).copy_(at::tensor(window_before(history, first + count, window)));
         };
-        if (n <= c.draft_slots) {
+        if (n <= c.max_decode_tokens) {
             for (std::int64_t t = 0; t < n; t++) {
-                expect_window(c.draft_slots - n + t, t + 1);
+                expect_window(c.max_decode_tokens - n + t, t + 1);
             }
         } else {
-            expect_window(c.draft_slots - 1, n);
+            expect_window(c.max_decode_tokens - 1, n);
         }
         const std::int64_t page_end = c.page_end_tokens(request);
         if (page_end > 0) {
-            expect_window(c.draft_slots + 1, page_end);
+            expect_window(c.max_decode_tokens + 1, page_end);
         }
     }
     REQUIRE(negative_mixes > 0);
@@ -251,13 +251,15 @@ void check_ngram_ids(const recurrent_case& c, std::int64_t ngram_size) {
 
 }  // namespace
 
-TEST_CASE("ngram_ids continues each request from its last slot and writes the windows of its slots and page end") {
+TEST_CASE(
+    "ngram_ids continues each request from its last step block and writes the windows of its step blocks and page end"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::int64_t ngram_size = GENERATE(2, 3, 4);
     const recurrent_case c = GENERATE(decode_case(1), decode_case(3), mixed_case(), prefill_case());
-    CAPTURE(ngram_size, c.draft_slots, c.token_counts);
+    CAPTURE(ngram_size, c.max_decode_tokens, c.token_counts);
     check_ngram_ids(c, ngram_size);
 }
 

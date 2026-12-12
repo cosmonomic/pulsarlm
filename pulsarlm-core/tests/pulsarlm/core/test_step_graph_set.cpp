@@ -203,7 +203,7 @@ class graph_setup {
             this->drafter.has_value() ? &*this->drafter : nullptr,
             communicator(),
             this->stop_tokens,
-            drafts ? static_cast<std::int64_t>(step_shape().draft_slots) - 1 : 0,
+            drafts ? static_cast<std::int64_t>(step_shape().max_decode_tokens) - 1 : 0,
             filters,
             this->stream
         );
@@ -549,7 +549,7 @@ TEST_CASE("the host step output has the shapes of the shape, is pinned and conta
 }
 
 TEST_CASE(
-    "a replayed step whose draft is rejected turns the draft slots of a recurrent state layout like the eager "
+    "a replayed step whose draft is rejected turns the step blocks of a recurrent state layout like the eager "
     "step"
 ) {
     if (c10::cuda::device_count() == 0) {

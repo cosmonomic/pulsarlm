@@ -40,8 +40,8 @@ constexpr double rms_norm_eps = 1e-6;
 
 // One of the two page sizes that the attention kernels support.
 constexpr std::int64_t page_size = 32;
-// A single draft slot, as without speculative decoding.
-constexpr std::int64_t draft_slots = 1;
+// A single step block, as without speculative decoding.
+constexpr std::int64_t max_decode_tokens = 1;
 // The positions before each decode token.
 constexpr std::int64_t decode_history = 4095;
 // A bound above every position of the batches.
@@ -300,7 +300,7 @@ void bench_routed_experts() {
     }
 }
 
-// The blocks of a recurrent layer. Each request has its draft slots and the block of its head page end, and one more
+// The blocks of a recurrent layer. Each request has its step blocks and the block of its head page end, and one more
 // block when its input tokens cross a page end.
 struct recurrent_batch {
     at::Tensor memory;
@@ -322,7 +322,7 @@ make_recurrent_batch(std::span<const std::int64_t> token_counts, std::int64_t hi
         for (std::int64_t position = history; position < history + token_count; position++) {
             crosses = crosses || (position + 1) % page_size == 0;
         }
-        blocks += draft_slots + 1 + (crosses ? 1 : 0);
+        blocks += max_decode_tokens + 1 + (crosses ? 1 : 0);
         sequence_offsets.push_back(blocks);
         request_offsets.push_back(request_offsets.back() + token_count);
         history_positions.push_back(history);
@@ -348,7 +348,7 @@ cuda_ops::recurrent_state_block_list recurrent_blocks(const recurrent_batch& bat
         .sequence_block_ptrs = batch.block_ptrs,
         .sequence_offsets = batch.sequence_offsets,
         .page_size = page_size,
-        .draft_slots = draft_slots,
+        .max_decode_tokens = max_decode_tokens,
     };
 }
 
@@ -467,8 +467,8 @@ attention_batch make_attention_batch(const request_shape& s, std::int64_t rows, 
             }
             sequence_offsets.push_back(row * row_blocks + (r + 1) * request_blocks);
         }
-        mass_offsets.push_back(row * row_blocks * draft_slots * group);
-        mass_offsets.push_back(row * row_blocks * draft_slots);
+        mass_offsets.push_back(row * row_blocks * max_decode_tokens * group);
+        mass_offsets.push_back(row * row_blocks * max_decode_tokens);
     }
     for (std::int64_t r = 0; r < s.requests; r++) {
         request_offsets.push_back(request_offsets.back() + s.tokens_per_request);
@@ -534,11 +534,11 @@ void bench_gqa() {
         cuda_ops::mass_output mass{
             .request_mass_weights = mass_weights,
             .sequence_mass_offsets = batch.mass_offsets,
-            .draft_slots = draft_slots,
+            .max_decode_tokens = max_decode_tokens,
             .mass_head_offset = 0,
             .mass_column_stride = group,
-            .sequence_mass = at::zeros({batch.blocks * draft_slots * group + 5}, on_gpu(at::kFloat)),
-            .sequence_mass_norm = at::zeros({batch.blocks * draft_slots + 5}, on_gpu(at::kFloat)),
+            .sequence_mass = at::zeros({batch.blocks * max_decode_tokens * group + 5}, on_gpu(at::kFloat)),
+            .sequence_mass_norm = at::zeros({batch.blocks * max_decode_tokens + 5}, on_gpu(at::kFloat)),
         };
         const cuda_ops::token_list tokens = attention_tokens(batch);
         const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets);
@@ -639,11 +639,11 @@ void bench_qsa() {
         cuda_ops::mass_output mass{
             .request_mass_weights = at::ones({batch.tokens}, on_gpu(at::kFloat)),
             .sequence_mass_offsets = batch.mass_offsets.narrow(0, 0, kv_heads),
-            .draft_slots = draft_slots,
+            .max_decode_tokens = max_decode_tokens,
             .mass_head_offset = 0,
             .mass_column_stride = group,
-            .sequence_mass = at::zeros({batch.blocks * draft_slots * group + 5}, on_gpu(at::kFloat)),
-            .sequence_mass_norm = at::zeros({batch.blocks * draft_slots + 5}, on_gpu(at::kFloat)),
+            .sequence_mass = at::zeros({batch.blocks * max_decode_tokens * group + 5}, on_gpu(at::kFloat)),
+            .sequence_mass_norm = at::zeros({batch.blocks * max_decode_tokens + 5}, on_gpu(at::kFloat)),
         };
         time_op("qsa", s.phase, s.name, [&] {
             cuda_ops::attention::qsa(

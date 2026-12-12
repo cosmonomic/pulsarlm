@@ -38,7 +38,7 @@ constexpr std::int64_t moe_intermediate = 32;
 constexpr std::int64_t page_size = 16;
 constexpr std::int64_t history = 40;
 constexpr std::int64_t requests = 2;
-constexpr std::int64_t draft_slots = 1;
+constexpr std::int64_t max_decode_tokens = 1;
 constexpr std::int64_t max_running_requests = 3;
 constexpr std::int64_t max_context_window = 48;
 constexpr double norm_tolerance = 1e-5;
@@ -478,7 +478,7 @@ model_schedule make_schedule() {
         .tokens = {},
         .steps = {},
         .page_size = page_size,
-        .draft_slots = draft_slots,
+        .max_decode_tokens = max_decode_tokens,
         .max_running_requests = max_running_requests,
         .max_context_window = max_context_window,
     };
@@ -581,7 +581,7 @@ void check_hidden_and_logits(
             step.hidden.slice(0, step.batch.request_offsets[request], step.batch.request_offsets[request + 1])
         );
         expected_hidden.push_back(reference[request].hidden.slice(0, first, last).cpu());
-        const std::int64_t rows = std::min(last - first, draft_slots);
+        const std::int64_t rows = std::min(last - first, max_decode_tokens);
         expected_logits.push_back(
             reference[request].logits.slice(0, last - rows, last).slice(1, first_token_id, last_token_id).cpu()
         );
@@ -624,10 +624,10 @@ void check_mass(
         std::vector<at::Tensor> actual_norm;
         std::vector<at::Tensor> expected_norm;
         for (std::size_t request = 0; request < chunks.size(); request++) {
-            const std::int64_t columns = defined_mass_columns(chunks[request], draft_slots);
-            const at::Tensor mass = step.batch
-                                        .request_mass(step.sequence_mass, layout, request, draft_slots, query_heads)
-                                        .slice(1, 0, columns);
+            const std::int64_t columns = defined_mass_columns(chunks[request], max_decode_tokens);
+            const at::Tensor
+                mass = step.batch.request_mass(step.sequence_mass, layout, request, max_decode_tokens, query_heads)
+                           .slice(1, 0, columns);
             for (std::size_t reader = 0; reader < layers.size(); reader++) {
                 const std::int64_t first_head = expected.first_kv_head * group;
                 const at::Tensor scores = reference[request].scores[static_cast<std::size_t>(layers[reader])].slice(
@@ -640,16 +640,17 @@ void check_mass(
                     chunks[request],
                     step.batch.blocks(layout, request),
                     page_size,
-                    draft_slots
+                    max_decode_tokens
                 );
                 const auto first = static_cast<std::int64_t>(reader) * local_query_heads_per_kv_head;
                 actual_mass.push_back(mass.slice(2, first, first + local_query_heads_per_kv_head).flatten());
                 expected_mass.push_back(reader_mass.slice(1, 0, columns).flatten());
                 if (reader == 0) {
-                    actual_norm.push_back(step.batch
-                                              .request_mass_norm(step.sequence_mass_norm, layout, request, draft_slots)
-                                              .slice(1, 0, columns)
-                                              .flatten());
+                    actual_norm.push_back(
+                        step.batch.request_mass_norm(step.sequence_mass_norm, layout, request, max_decode_tokens)
+                            .slice(1, 0, columns)
+                            .flatten()
+                    );
                     expected_norm.push_back(norm.slice(1, 0, columns).flatten());
                 }
             }

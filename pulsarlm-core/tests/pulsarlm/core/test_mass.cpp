@@ -26,7 +26,7 @@ namespace {
 constexpr std::size_t size_bucket = 8;
 constexpr std::int32_t scratch_request_id = 3;
 constexpr std::int64_t used_request_ids = 3;
-constexpr std::int64_t draft_slots = 3;
+constexpr std::int64_t max_decode_tokens = 3;
 constexpr std::int64_t layouts = 3;
 constexpr double no_threshold = -std::numeric_limits<double>::infinity();
 const std::vector<std::int32_t> idle_block_counts{2, 1, 2};
@@ -34,7 +34,7 @@ const std::vector<std::int32_t> idle_block_counts{2, 1, 2};
 engine_shape make_shape(std::size_t max_context_window) {
     return engine_shape{
         .page_size = 4,
-        .draft_slots = static_cast<std::size_t>(draft_slots),
+        .max_decode_tokens = static_cast<std::size_t>(max_decode_tokens),
         .max_running_requests = static_cast<std::size_t>(used_request_ids),
         .max_context_window = max_context_window,
         .max_prefill_tokens = 8,
@@ -103,17 +103,17 @@ std::int64_t decay_tokens(const mass_request& request) {
  * read.
  */
 std::vector<double> column_coefficients(const mass_request& request) {
-    std::vector<double> coefficients(draft_slots, 0.0);
+    std::vector<double> coefficients(max_decode_tokens, 0.0);
     if (!takes_part(request)) {
         return coefficients;
     }
     const double a = request.decay;
-    for (std::int64_t j = 0; j < draft_slots; j++) {
+    for (std::int64_t j = 0; j < max_decode_tokens; j++) {
         if (request.reads_table_token) {
             if (j < request.kept_tokens) {
                 coefficients[j] = a * std::pow(1.0 - a, static_cast<double>(request.kept_tokens - 1 - j));
             }
-        } else if (request.input_tokens <= draft_slots ? j < request.input_tokens : j == 0) {
+        } else if (request.input_tokens <= max_decode_tokens ? j < request.input_tokens : j == 0) {
             coefficients[j] = 1.0;
         }
     }
@@ -240,10 +240,10 @@ class mass_setup {
                     const std::int64_t segment_block = first_entry - segment_start + i;
                     const std::int64_t norm_cell = request.request_id * this->kv_blocks() + mass_offsets[2 * d + 1] + i;
                     double norm = expected_norms[norm_cell] * factor;
-                    for (std::int64_t j = 0; j < draft_slots; j++) {
+                    for (std::int64_t j = 0; j < max_decode_tokens; j++) {
                         if (coefficients[j] != 0.0) {
                             norm += coefficients[j] *
-                                step_norm[sequence_mass_offsets[2 * d + 1] + segment_block * draft_slots + j];
+                                step_norm[sequence_mass_offsets[2 * d + 1] + segment_block * max_decode_tokens + j];
                         }
                     }
                     expected_norms[norm_cell] = norm;
@@ -251,12 +251,12 @@ class mass_setup {
                         const std::int64_t sum_cell = request.request_id * this->mass_columns() + mass_offsets[2 * d] +
                             i * q_count + q;
                         double sum = expected_sums[sum_cell] * factor;
-                        for (std::int64_t j = 0; j < draft_slots; j++) {
+                        for (std::int64_t j = 0; j < max_decode_tokens; j++) {
                             if (coefficients[j] != 0.0) {
                                 sum += coefficients[j] *
                                     step_mass
-                                        [sequence_mass_offsets[2 * d] + (segment_block * draft_slots + j) * q_count +
-                                         q];
+                                        [sequence_mass_offsets[2 * d] +
+                                         (segment_block * max_decode_tokens + j) * q_count + q];
                             }
                         }
                         expected_sums[sum_cell] = sum;
@@ -350,16 +350,16 @@ class mass_setup {
                 const std::int64_t end_entry = sequence_offsets[d * offset_columns + static_cast<std::int64_t>(r) + 1];
                 for (std::int64_t e = first_entry; e < end_entry && q_count > 0; e++) {
                     const std::int64_t segment_block = e - segment_start;
-                    for (std::int64_t j = 0; j < draft_slots; j++) {
+                    for (std::int64_t j = 0; j < max_decode_tokens; j++) {
                         if (!is_column_read(request, j)) {
                             continue;
                         }
-                        step_norm[sequence_mass_offsets[2 * d + 1] + segment_block * draft_slots + j] = values(
+                        step_norm[sequence_mass_offsets[2 * d + 1] + segment_block * max_decode_tokens + j] = values(
                             generator
                         );
                         for (std::int64_t q = 0; q < q_count; q++) {
                             step_mass
-                                [sequence_mass_offsets[2 * d] + (segment_block * draft_slots + j) * q_count +
+                                [sequence_mass_offsets[2 * d] + (segment_block * max_decode_tokens + j) * q_count +
                                  q] = values(generator);
                         }
                     }
@@ -452,7 +452,7 @@ mass_request table_token_request(std::int32_t input_tokens, std::int32_t kept_to
 
 }  // namespace
 
-TEST_CASE("a prefill chunk with more input tokens than draft slots adds column 0") {
+TEST_CASE("a prefill chunk with more input tokens than max_decode_tokens adds column 0") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -461,7 +461,7 @@ TEST_CASE("a prefill chunk with more input tokens than draft slots adds column 0
     require_reference(setup);
 }
 
-TEST_CASE("a prefill chunk with at most draft slots input tokens adds the sum of its columns") {
+TEST_CASE("a prefill chunk with at most max_decode_tokens input tokens adds the sum of its columns") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }

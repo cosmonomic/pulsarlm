@@ -32,17 +32,19 @@ struct ngram_hash {
  * Context token 0 of an input token is the input token itself. For k from 1 to ngram_size - 1, context token k is the
  * token k positions before the input token, or hash.eos_token_id when one of the k tokens before the input token is
  * hash.eos_token_id or lies before history position 0. The tokens before input token 0 come from the token window in
- * slot blocks.draft_slots - 1, and the op reads no token window when blocks.request_history_positions[r] is 0.
+ * the step block at index blocks.max_decode_tokens - 1, and the op reads no token window when
+ * blocks.request_history_positions[r] is 0.
  *
  * The mix of order n is the XOR over k below n of context token k times hash.multipliers[k], with the products
  * wrapping modulo 2^64. Id h of group n - 2 is the remainder of the mix divided by hash.head_vocab_sizes[h], rounded
  * towards negative infinity so that the remainder is not negative, plus hash.head_offsets[h].
  *
- * When the request has n_r input tokens and n_r is at most blocks.draft_slots, the op writes the token window after
- * input token t into slot blocks.draft_slots - n_r + t. When n_r is larger, the op writes only the token window after
- * the last input token, into slot blocks.draft_slots - 1. When an input token of the request ends a page, the op also
- * writes the token window after the last such input token into block e + blocks.draft_slots + 1. The op never writes
- * block e + blocks.draft_slots, and writes nothing for requests without input tokens.
+ * When the request has n_r input tokens and n_r is at most blocks.max_decode_tokens, the op writes the token window
+ * after input token t into the step block at index blocks.max_decode_tokens - n_r + t. When n_r is larger, the op
+ * writes only the token window after the last input token, into the step block at index blocks.max_decode_tokens - 1.
+ * When an input token of the request ends a page, the op also writes the token window after the last such input token
+ * into block e + blocks.max_decode_tokens + 1. The op never writes block e + blocks.max_decode_tokens, and writes
+ * nothing for requests without input tokens.
  *
  * @param tokens [input tokens], contiguous int64.
  * @param hash The hash of the layer, with contiguous int64 tensors on the device of tokens.

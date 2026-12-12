@@ -16,8 +16,8 @@ namespace pulsarlm::core {
  */
 struct verification_inputs {
     /*!
-     * @brief The logits of the last min(n_r, draft_slots) input tokens of each request in request order, where n_r is
-     * the number of input tokens of request r.
+     * @brief The logits of the last min(n_r, max_decode_tokens) input tokens of each request in request order, where
+     * n_r is the number of input tokens of request r.
      */
     at::Tensor logits;  // [rows, vocabulary rows of this GPU]
     /*!

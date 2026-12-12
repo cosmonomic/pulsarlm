@@ -47,7 +47,7 @@ class per_layer_embedding {
         double eps,
         at::ScalarType dtype,
         std::int64_t page_size,
-        std::int64_t draft_slots,
+        std::int64_t max_decode_tokens,
         std::uint32_t layout_id,
         std::vector<block_descriptor>& descriptors
     );
@@ -65,7 +65,7 @@ class per_layer_embedding {
     std::int64_t ngram_size;
     double eps;
     std::int64_t page_size;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::int64_t row;
     std::int64_t token_window_offset;
     std::int64_t conv_window_offset;

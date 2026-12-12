@@ -388,7 +388,7 @@ at::Tensor actual_rows(const step_result& step, const at::Tensor& per_token, std
 }
 
 /*!
- * @brief The logit rows of the reference: the last min(n_r, draft_slots) input tokens of each request.
+ * @brief The logit rows of the reference: the last min(n_r, max_decode_tokens) input tokens of each request.
  */
 at::Tensor logit_reference(
     const std::vector<request_chunk>& chunks,
@@ -398,7 +398,7 @@ at::Tensor logit_reference(
     std::vector<at::Tensor> rows;
     for (std::size_t request = 0; request < chunks.size(); request++) {
         const auto [first, last] = chunks[request];
-        const std::int64_t count = std::min(last - first, draft_slots);
+        const std::int64_t count = std::min(last - first, max_decode_tokens);
         rows.push_back(
             logits[request].slice(0, last - count, last).slice(1, vocab_rows.first, vocab_rows.second).cpu()
         );
@@ -434,7 +434,7 @@ void check_mass(
         std::vector<at::Tensor> actual_norm;
         std::vector<at::Tensor> expected_norm;
         for (std::size_t request = 0; request < chunks.size(); request++) {
-            const std::int64_t columns = defined_mass_columns(chunks[request], draft_slots);
+            const std::int64_t columns = defined_mass_columns(chunks[request], max_decode_tokens);
             const std::int64_t first_head = expected.first_head * group;
             const at::Tensor scores = reference[request]
                                           .scores.at(static_cast<std::size_t>(expected.layer))
@@ -444,15 +444,17 @@ void check_mass(
                 chunks[request],
                 step.batch.blocks(layout, request),
                 page_size,
-                draft_slots
+                max_decode_tokens
             );
             actual_mass.push_back(
-                step.batch.request_mass(step.sequence_mass, layout, request, draft_slots, last_column - first_column)
+                step.batch
+                    .request_mass(step.sequence_mass, layout, request, max_decode_tokens, last_column - first_column)
                     .slice(1, 0, columns)
                     .flatten()
             );
             expected_mass.push_back(mass.slice(1, 0, columns).flatten());
-            actual_norm.push_back(step.batch.request_mass_norm(step.sequence_mass_norm, layout, request, draft_slots)
+            actual_norm.push_back(step.batch
+                                      .request_mass_norm(step.sequence_mass_norm, layout, request, max_decode_tokens)
                                       .slice(1, 0, columns)
                                       .flatten());
             expected_norm.push_back(norm.slice(1, 0, columns).flatten());
@@ -551,11 +553,12 @@ void check_blocks(
                     {2 * key_dim + rank * value_dim / size, 2 * key_dim + (rank + 1) * value_dim / size},
                 }
             );
-            // Slot draft_slots - 1 holds the state after the last token, and the block after the head page end block
-            // holds the state after token 31, the last that ends a page.
-            for (const auto& [slot, token] :
-                 {std::pair<std::size_t, std::int64_t>{draft_slots - 1, history - 1}, {draft_slots + 1, 31}}) {
-                const std::int64_t block_offset = blocks[slot].first;
+            // Step block max_decode_tokens - 1 holds the state after the last token, and the block after the head page
+            // end block holds the state after token 31, the last that ends a page.
+            for (const auto& [step_block, token] :
+                 {std::pair<std::size_t, std::int64_t>{max_decode_tokens - 1, history - 1},
+                  {max_decode_tokens + 1, 31}}) {
+                const std::int64_t block_offset = blocks[step_block].first;
                 actual.push_back(stored(
                                      result,
                                      block_offset,
@@ -659,7 +662,7 @@ model_modules make_model_with_conv_kernel(std::int64_t conv_kernel) {
         weights,
         communicator(),
         static_cast<std::size_t>(page_size),
-        static_cast<std::size_t>(draft_slots),
+        static_cast<std::size_t>(max_decode_tokens),
         static_cast<std::size_t>(max_running_requests),
         static_cast<std::size_t>(max_context_window)
     );

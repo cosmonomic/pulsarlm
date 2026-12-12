@@ -29,7 +29,7 @@ struct mass_output {
     float* norm;
     const std::int64_t* offsets;  // [rows, 2]
     std::int32_t* counters;  // [2 + blocks of all rows]
-    int draft_slots;
+    int max_decode_tokens;
     int head_offset;
     int column_stride;
 };
@@ -56,13 +56,13 @@ __device__ __forceinline__ float*
 mass_entries(const mass_output& output, const cuda::kernel::request_block_list& request, int block, int column) {
     const std::int64_t segment_block = request.segment_block + block;
     return output.values + output.offsets[request.row * 2] +
-        (segment_block * output.draft_slots + column) * output.column_stride + output.head_offset;
+        (segment_block * output.max_decode_tokens + column) * output.column_stride + output.head_offset;
 }
 
 __device__ __forceinline__ float*
 norm_entry(const mass_output& output, const cuda::kernel::request_block_list& request, int block, int column) {
     const std::int64_t segment_block = request.segment_block + block;
-    return output.norm + output.offsets[request.row * 2 + 1] + segment_block * output.draft_slots + column;
+    return output.norm + output.offsets[request.row * 2 + 1] + segment_block * output.max_decode_tokens + column;
 }
 
 /*!
@@ -280,7 +280,8 @@ __device__ __forceinline__ void copy_chunk(scalar_type* destination, const scala
 }
 
 /*!
- * @brief Rotates in place the rows m below tile_rows of a swizzled tile of row_elems columns for which rotated(m) holds.
+ * @brief Rotates in place the rows m below tile_rows of a swizzled tile of row_elems columns for which rotated(m)
+ * holds.
  *
  * Thread t calls rotate(m, lo, hi) on the columns [p, p + 8) in lo and [p + row_elems / 2, p + row_elems / 2 + 8) in
  * hi of its rows m, where p = first_rotated_pair<row_elems>(t) is the same in every row of the thread, and writes lo
@@ -317,7 +318,8 @@ __device__ __forceinline__ float add_products(const float4& a, const float4& b, 
 
 /*!
  * @brief Adds to scores the dot products of the rows row and row + 8 of the swizzled float tile sQ with the rows key
- * and key + 1 of the swizzled float tile sK, in the order (row, key), (row, key + 1), (row + 8, key), (row + 8, key + 1).
+ * and key + 1 of the swizzled float tile sK, in the order (row, key), (row, key + 1), (row + 8, key), (row + 8, key +
+ * 1).
  */
 template <int row_elems>
 __device__ __forceinline__ void
@@ -385,7 +387,7 @@ tile_scores(const scalar_type* sQ, const scalar_type* sK, float* sS, int used_bl
  * @brief Writes the mass and the norm of the blocks [first_block, end_block) of one query tile, one block per thread.
  *
  * The maxima of block blocks[i] are block_maxima[i × rows + m] for row m of the tile, for i below emitted, and the
- * tile attends no key of the other blocks. A request with at most draft_slots input tokens takes the mass of each
+ * tile attends no key of the other blocks. A request with at most max_decode_tokens input tokens takes the mass of each
  * input token in its own column. Column 0 of a longer request takes the contribution of the tile to block b after
  * block_counters[b] reaches the number of earlier tiles that reach block b, and the last tile of the request sets
  * block_counters[b] to 0.
@@ -408,7 +410,7 @@ __device__ __noinline__ void settle_mass(
     int first_block,
     int end_block
 ) {
-    const bool per_token = request.tokens <= output.draft_slots;
+    const bool per_token = request.tokens <= output.max_decode_tokens;
     const int first_key_of_request = request.key_count - request.tokens;
     const int last_tile = (request.tokens - 1) / tokens_per_tile;
     for (int block = first_block + static_cast<int>(threadIdx.x); block < end_block; block += blockDim.x) {
@@ -1078,7 +1080,7 @@ __device__ __forceinline__ void clear_unread_mass(
     const query_tile& tile,
     int last_block
 ) {
-    const bool per_token = request.tokens <= output.draft_slots;
+    const bool per_token = request.tokens <= output.max_decode_tokens;
     const int first_unread = per_token ? last_block + 1 : (request.key_count - 1) / page_size + 1;
     const int columns = per_token ? tile.tokens : tile.in_request == 0 ? 1 : 0;
     for (int i = threadIdx.x; i < (request.blocks - first_unread) * columns; i += attention_threads) {
@@ -1177,7 +1179,7 @@ inline kernel::mass_output make_mass_output(const mass_output& mass, at::Tensor&
         .norm = mass.sequence_mass_norm.data_ptr<float>(),
         .offsets = mass.sequence_mass_offsets.data_ptr<std::int64_t>(),
         .counters = counters.data_ptr<std::int32_t>(),
-        .draft_slots = static_cast<int>(mass.draft_slots),
+        .max_decode_tokens = static_cast<int>(mass.max_decode_tokens),
         .head_offset = static_cast<int>(mass.mass_head_offset),
         .column_stride = static_cast<int>(mass.mass_column_stride),
     };

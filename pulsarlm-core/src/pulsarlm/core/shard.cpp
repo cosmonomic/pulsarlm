@@ -381,9 +381,9 @@ void shard_state::write_row(shard::request_id_type request_id, const add_request
         std::ranges::copy(layout_blocks, block_ptrs.begin() + offset);
         if (std::holds_alternative<recurrent_state_block_descriptor>(this->descriptors[position])) {
             // The ops address the page-end block of the head page and the pending page-end block by their index after
-            // the draft slots, so the count covers both. Steps leave these two entries naming blocks that the manager
+            // the step blocks, so the count covers both. Steps leave these two entries naming blocks that the manager
             // has released since, and no op reads or writes them unless a step replaces the pending one.
-            block_counts.push_back(static_cast<std::int32_t>(this->shape.draft_slots + 2));
+            block_counts.push_back(static_cast<std::int32_t>(this->shape.max_decode_tokens + 2));
         } else {
             const std::vector<std::int32_t>& rope_positions = params.state.layout_states[position].rope_positions;
             assert(rope_positions.size() == layout_blocks.size());
@@ -476,17 +476,17 @@ void shard_state::write_eviction_state(std::int64_t request_id, const state_reco
 }
 
 void shard_state::copy_resumed_state(shard::request_id_type request_id) {
-    const std::size_t draft_slots = this->shape.draft_slots;
+    const std::size_t max_decode_tokens = this->shape.max_decode_tokens;
     for (const block_descriptor& descriptor : this->descriptors) {
         const std::span<const std::int64_t> layout_blocks = this->manager.block_ptrs(
             request_id,
             descriptor_layout_id(descriptor)
         );
         if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor) &&
-            layout_blocks.size() > draft_slots) {
+            layout_blocks.size() > max_decode_tokens) {
             copy_device_bytes(
-                layout_blocks[draft_slots - 1],
-                layout_blocks[draft_slots],
+                layout_blocks[max_decode_tokens - 1],
+                layout_blocks[max_decode_tokens],
                 descriptor_bytes(descriptor),
                 this->compute_stream
             );
@@ -617,7 +617,7 @@ void shard_state::fill_step_change(
         request_ids[i] = static_cast<std::int32_t>(plan.request_ids[i]);
         input_token_counts[i] = static_cast<std::int32_t>(count);
         reads_table_tokens[i] = decodes;
-        drafts[i] = decodes && count == this->shape.draft_slots && this->shape.draft_slots > 1;
+        drafts[i] = decodes && count == this->shape.max_decode_tokens && this->shape.max_decode_tokens > 1;
         generates[i] = decodes || count == request.prefill_tokens.size();
         const std::uint64_t pages = (token_counts[i] + page_size - 1) / page_size;
         written_block_counts[i] = static_cast<std::int32_t>(pages - request.token_count / page_size);
@@ -673,7 +673,8 @@ void shard_state::fill_step_change(
         }
         const std::uint32_t layout = new_blocks.pending_layout_indices[j];
         replaced_request_ids[j] = static_cast<std::int32_t>(plan.request_ids[new_blocks.pending_request_indices[j]]);
-        replaced_indices[j] = this->layout_offsets[layout] + static_cast<std::int32_t>(this->shape.draft_slots) + 1;
+        replaced_indices[j] = this->layout_offsets[layout] + static_cast<std::int32_t>(this->shape.max_decode_tokens) +
+            1;
         replaced_ptrs[j] = new_blocks.pending_block_ptrs[j];
     }
 
@@ -690,15 +691,15 @@ void shard_state::fill_step_change(
 std::vector<block_manager::request_change>
 shard_state::keep_step_tokens(const step_plan& plan, const step_output& output, step_result& result) {
     const std::size_t page_size = this->shape.page_size;
-    const std::size_t draft_slots = this->shape.draft_slots;
+    const std::size_t max_decode_tokens = this->shape.max_decode_tokens;
     const std::int32_t* generated_counts = output.generated_counts.data_ptr<std::int32_t>();
     const std::int64_t* generated_tokens = output.generated_tokens.data_ptr<std::int64_t>();
     std::vector<block_manager::request_change> changes(plan.request_ids.size());
     for (std::size_t i = 0; i < plan.request_ids.size(); i++) {
         request_record& request = this->record(plan.request_ids[i]);
         const auto generated_count = static_cast<std::size_t>(generated_counts[i]);
-        const std::int64_t* generated = generated_tokens + i * draft_slots;
-        assert(generated_count <= draft_slots);
+        const std::int64_t* generated = generated_tokens + i * max_decode_tokens;
+        assert(generated_count <= max_decode_tokens);
 
         std::vector<std::int64_t> kept_tokens;
         if (request.prefill_tokens.empty()) {
@@ -888,9 +889,9 @@ task<std::expected<step_result, shard_state::allocation_error>> shard_state::ste
         const std::uint32_t count = plan.input_token_counts[i];
         assert(count >= 1);
         if (request.prefill_tokens.empty()) {
-            assert(count == 1 || count == this->shape.draft_slots);
+            assert(count == 1 || count == this->shape.max_decode_tokens);
             assert(request.remaining_tokens >= 1);
-            drafts = drafts || (count == this->shape.draft_slots && this->shape.draft_slots > 1);
+            drafts = drafts || (count == this->shape.max_decode_tokens && this->shape.max_decode_tokens > 1);
         } else {
             assert(count <= request.prefill_tokens.size());
         }

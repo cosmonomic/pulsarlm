@@ -92,7 +92,7 @@ struct conv_batch {
                 .sequence_block_ptrs = this->blocks.sequence.block_ptrs,
                 .sequence_offsets = this->blocks.sequence_offsets(),
                 .page_size = this->c.page_size,
-                .draft_slots = this->c.draft_slots,
+                .max_decode_tokens = this->c.max_decode_tokens,
             },
             window_offset,
             this->dilation
@@ -136,21 +136,22 @@ void check_conv(const recurrent_case& c, at::ScalarType dtype, std::int64_t dila
         if (n == 0) {
             continue;
         }
-        const at::Tensor old = c.history_positions[request] == 0 ? at::zeros({channels, window_of(dilation)}, options)
-                                                                 : b.window_in(b.before, request, c.draft_slots - 1);
+        const at::Tensor old = c.history_positions[request] == 0
+            ? at::zeros({channels, window_of(dilation)}, options)
+            : b.window_in(b.before, request, c.max_decode_tokens - 1);
         const conv_reference reference = reference_conv(x.narrow(0, first, n), weight, old, dilation);
         CAPTURE(request);
         REQUIRE(at::allclose(out.narrow(0, first, n), reference.out, tolerance, tolerance));
-        if (n <= c.draft_slots) {
+        if (n <= c.max_decode_tokens) {
             for (std::int64_t t = 0; t < n; t++) {
-                b.window_in(expected, request, c.draft_slots - n + t).copy_(reference.windows[t]);
+                b.window_in(expected, request, c.max_decode_tokens - n + t).copy_(reference.windows[t]);
             }
         } else {
-            b.window_in(expected, request, c.draft_slots - 1).copy_(reference.windows[n - 1]);
+            b.window_in(expected, request, c.max_decode_tokens - 1).copy_(reference.windows[n - 1]);
         }
         const std::int64_t page_end = c.page_end_tokens(request);
         if (page_end > 0) {
-            b.window_in(expected, request, c.draft_slots + 1).copy_(reference.windows[page_end - 1]);
+            b.window_in(expected, request, c.max_decode_tokens + 1).copy_(reference.windows[page_end - 1]);
         }
         first += n;
     }
@@ -159,14 +160,16 @@ void check_conv(const recurrent_case& c, at::ScalarType dtype, std::int64_t dila
 
 }  // namespace
 
-TEST_CASE("causal_conv continues each request from its last slot and writes the windows of its slots and page end") {
+TEST_CASE(
+    "causal_conv continues each request from its last step block and writes the windows of its step blocks and page end"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const at::ScalarType dtype = GENERATE(at::kFloat, at::kBFloat16, at::kHalf);
     const std::int64_t dilation = GENERATE(1, 3);
     const recurrent_case c = GENERATE(decode_case(1), decode_case(3), mixed_case(), prefill_case());
-    CAPTURE(dtype, dilation, c.draft_slots, c.token_counts);
+    CAPTURE(dtype, dilation, c.max_decode_tokens, c.token_counts);
     at::manual_seed(1);
     check_conv(c, dtype, dilation);
 }

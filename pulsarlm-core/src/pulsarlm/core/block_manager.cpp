@@ -128,7 +128,7 @@ struct block_manager::implementation_type {
     std::vector<std::size_t> sliding_window_layout_positions;
     std::vector<std::size_t> sliding_windows;  // [sliding window layouts]
     std::size_t page_size;
-    std::size_t draft_slots;
+    std::size_t max_decode_tokens;
     block_cache cache;
     block_store& store;
     c10::cuda::CUDAStream copy_stream;
@@ -190,7 +190,7 @@ block_manager::implementation_type::implementation_type(
   sliding_window_layout_positions(),
   sliding_windows(),
   page_size(shape.page_size),
-  draft_slots(shape.draft_slots),
+  max_decode_tokens(shape.max_decode_tokens),
   cache(device, descriptors, capacity_bytes),
   store(store),
   copy_stream(copy_stream),
@@ -402,7 +402,7 @@ block_manager::implementation_type::add_request(
     }
     for (const std::size_t position : this->recurrent_state_layout_positions) {
         assert(block_keys[position].size() <= 1);
-        for (std::size_t slot = 0; slot < this->draft_slots; slot++) {
+        for (std::size_t step_block = 0; step_block < this->max_decode_tokens; step_block++) {
             const block_cache::allocation_result block = this->cache.allocate(this->layout_ids[position]);
             if (!block.has_value()) {
                 this->discard_request(request_id);
@@ -563,14 +563,18 @@ task<std::expected<void, block_manager::allocation_error>> block_manager::implem
             for (std::size_t r = 0; r < growth_pending_blocks.size(); r++) {
                 const std::size_t position = this->recurrent_state_layout_positions[r];
                 block_list_type& list = request.lists[position];
-                if (list.block_ptrs.size() > this->draft_slots) {
-                    this->cache.release(static_cast<ptr_type>(list.block_ptrs[this->draft_slots]));
-                    list.block_ptrs[this->draft_slots] = static_cast<std::int64_t>(growth_pending_blocks[r]);
-                    list.pages[this->draft_slots] = std::nullopt;
+                if (list.block_ptrs.size() > this->max_decode_tokens) {
+                    this->cache.release(static_cast<ptr_type>(list.block_ptrs[this->max_decode_tokens]));
+                    list.block_ptrs[this->max_decode_tokens] = static_cast<std::int64_t>(growth_pending_blocks[r]);
+                    list.pages[this->max_decode_tokens] = std::nullopt;
                 } else {
                     this->append_entry(list, growth_pending_blocks[r], std::nullopt, std::nullopt, false);
                 }
-                this->set_key(list, this->draft_slots, block_key{page_digests.back(), this->layout_ids[position]});
+                this->set_key(
+                    list,
+                    this->max_decode_tokens,
+                    block_key{page_digests.back(), this->layout_ids[position]}
+                );
             }
         }
         if (!changes[i].kept_block_ptrs.empty()) {

@@ -47,7 +47,8 @@ class qwen4_exp final : public model {
      * @param weights The weights with the names of Hugging Face under model.language_model, sliced for the rank of
      * comm.
      * @param writes_hidden_states Whether the model reports a hidden_state_block_descriptor and writes the draft hidden
-     * state at each page end into it, which make_model sets when it builds a draft model and draft_slots is above 1.
+     * state at each page end into it, which make_model sets when it builds a draft model and max_decode_tokens is above
+     * 1.
      * @throws std::invalid_argument When a weight is missing or has another shape than config and the size of comm
      * give, when the value heads are not a multiple of the key heads, or when linear_conv_kernel - 1 or the
      * convolution window of a per-layer embedding exceeds ops::cuda::max_causal_conv_window.
@@ -57,7 +58,7 @@ class qwen4_exp final : public model {
         const std::unordered_map<std::string, at::Tensor>& weights,
         communicator&& comm,
         std::int64_t page_size,
-        std::int64_t draft_slots,
+        std::int64_t max_decode_tokens,
         std::int64_t max_running_requests,
         std::int64_t max_context_window,
         bool writes_hidden_states
@@ -114,7 +115,7 @@ class qwen4_exp final : public model {
     ops::rope_parameters rope;
     ops::rope_parameters index_rope;
     std::int64_t page_size;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::vector<block_descriptor> descriptors;
     std::optional<std::int64_t> hidden_state_row;  // the position of the hidden state layout in descriptors
     vocab_parallel_embedding embed_tokens;

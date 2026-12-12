@@ -31,7 +31,7 @@ class gqa_attention {
         const ops::rope_parameters& rope,
         double scale,
         const std::optional<at::Tensor>& k_norm_weight,
-        std::int64_t draft_slots,
+        std::int64_t max_decode_tokens,
         std::int64_t max_context_window
     );
 
@@ -60,7 +60,7 @@ class gqa_attention {
     ops::rope_parameters rope;
     double scale;
     std::optional<at::Tensor> k_norm_weight;  // [head_dim]
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::int64_t max_context_window;
     std::int64_t reader;
 };

@@ -41,11 +41,11 @@ struct accumulate_mass_params {
     std::int64_t kv_blocks;
     int layouts;
     int requests;
-    int draft_slots;
+    int max_decode_tokens;
 };
 
 // One CTA per layout along x and request of the step along y. The dynamic shared memory contains the coefficient of
-// each column of the output, [draft_slots].
+// each column of the output, [max_decode_tokens].
 __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const accumulate_mass_params p) {
     extern __shared__ float coefficients[];
     ops::cuda::wait_for_prior_kernels();
@@ -69,7 +69,7 @@ __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const acc
     const double a = p.attention_mass_decays[request_id];
     const bool reads_table_token = p.reads_table_tokens[r];
     const std::int64_t n = p.input_token_counts[r];
-    const std::int64_t columns = reads_table_token ? k : (n <= p.draft_slots ? n : 1);
+    const std::int64_t columns = reads_table_token ? k : (n <= p.max_decode_tokens ? n : 1);
     for (std::int64_t j = threadIdx.x; j < columns; j += mass_threads) {
         coefficients[j] = reads_table_token ? static_cast<float>(a * pow(1.0 - a, static_cast<double>(k - 1 - j)))
                                             : 1.0F;
@@ -78,7 +78,7 @@ __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const acc
 
     const std::int64_t t = h + k - (h > window_start ? h : cycle_end - c);
     const auto factor = static_cast<float>(pow(1.0 - a, static_cast<double>(t)));
-    const std::int64_t query_heads = p.layout_mass_widths[d * 2] / p.draft_slots;
+    const std::int64_t query_heads = p.layout_mass_widths[d * 2] / p.max_decode_tokens;
     const std::int64_t mass_entries = blocks * query_heads;
     const std::int32_t* layout_sequence_offsets = p.sequence_offsets + d * (p.requests + 1);
     const std::int64_t first_segment_block = layout_sequence_offsets[r] - layout_sequence_offsets[0];
@@ -91,8 +91,8 @@ __global__ void __launch_bounds__(mass_threads) accumulate_mass_blocks(const acc
         const std::int64_t q = norm ? 0 : entry % query_heads;
         const std::int64_t segment_block = first_segment_block + i;
         const float* values = norm
-            ? p.sequence_mass_norm + p.sequence_mass_offsets[d * 2 + 1] + segment_block * p.draft_slots
-            : p.sequence_mass + p.sequence_mass_offsets[d * 2] + segment_block * p.draft_slots * query_heads + q;
+            ? p.sequence_mass_norm + p.sequence_mass_offsets[d * 2 + 1] + segment_block * p.max_decode_tokens
+            : p.sequence_mass + p.sequence_mass_offsets[d * 2] + segment_block * p.max_decode_tokens * query_heads + q;
         const std::int64_t column_stride = norm ? 1 : query_heads;
         float step = 0.0F;
         for (std::int64_t j = 0; j < columns; j++) {
@@ -126,7 +126,7 @@ void accumulate_mass(
     ops::cuda::launch<&accumulate_mass_blocks>(
         ops::cuda::dependent,
         ops::cuda::cta_grid(dim3(static_cast<unsigned>(layouts), static_cast<unsigned>(requests))),
-        ops::cuda::cta_shape{.threads = mass_threads, .smem = table.draft_slots * sizeof(float)},
+        ops::cuda::cta_shape{.threads = mass_threads, .smem = table.max_decode_tokens * sizeof(float)},
         accumulate_mass_params{
             .mass_sums = table.mass_sums.data_ptr<float>(),
             .mass_norms = table.mass_norms.data_ptr<float>(),
@@ -150,7 +150,7 @@ void accumulate_mass(
             .kv_blocks = kv_blocks,
             .layouts = static_cast<int>(layouts),
             .requests = static_cast<int>(requests),
-            .draft_slots = static_cast<int>(table.draft_slots),
+            .max_decode_tokens = static_cast<int>(table.max_decode_tokens),
         }
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();

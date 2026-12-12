@@ -160,7 +160,7 @@ struct delta_batch {
                 .sequence_block_ptrs = this->blocks.sequence.block_ptrs,
                 .sequence_offsets = this->blocks.sequence_offsets(),
                 .page_size = this->c.page_size,
-                .draft_slots = this->c.draft_slots,
+                .max_decode_tokens = this->c.max_decode_tokens,
             },
             state_offset,
             key_heads,
@@ -208,7 +208,7 @@ void check_delta_rule(const recurrent_case& c, at::ScalarType dtype, std::int64_
         }
         const at::Tensor start = c.history_positions[request] == 0
             ? at::zeros({value_heads, key_dim, value_dim}, at::device(device).dtype(at::kFloat))
-            : b.state_in(b.before, request, c.draft_slots - 1).clone();
+            : b.state_in(b.before, request, c.max_decode_tokens - 1).clone();
         const delta_reference reference = reference_delta_rule(
             in.x.narrow(0, first, n),
             in.a.narrow(0, first, n),
@@ -221,16 +221,16 @@ void check_delta_rule(const recurrent_case& c, at::ScalarType dtype, std::int64_
             gated = reference_output_gate(reference.out, in.z.narrow(0, first, n), in.norm_weight, gate_activation);
         CAPTURE(request);
         REQUIRE(at::allclose(out.narrow(0, first, n), gated, tolerance, tolerance));
-        if (n <= c.draft_slots) {
+        if (n <= c.max_decode_tokens) {
             for (std::int64_t t = 0; t < n; t++) {
-                b.state_in(expected, request, c.draft_slots - n + t).copy_(reference.states[t]);
+                b.state_in(expected, request, c.max_decode_tokens - n + t).copy_(reference.states[t]);
             }
         } else {
-            b.state_in(expected, request, c.draft_slots - 1).copy_(reference.states[n - 1]);
+            b.state_in(expected, request, c.max_decode_tokens - 1).copy_(reference.states[n - 1]);
         }
         const std::int64_t page_end = c.page_end_tokens(request);
         if (page_end > 0) {
-            b.state_in(expected, request, c.draft_slots + 1).copy_(reference.states[page_end - 1]);
+            b.state_in(expected, request, c.max_decode_tokens + 1).copy_(reference.states[page_end - 1]);
         }
         first += n;
     }
@@ -249,7 +249,8 @@ void check_delta_rule(const recurrent_case& c, at::ScalarType dtype, std::int64_
 }  // namespace
 
 TEST_CASE(
-    "gated_delta_rule continues each request from its last slot, writes the states of its slots and page end, "
+    "gated_delta_rule continues each request from its last step block, writes the states of its step blocks and page "
+    "end, "
     "and gates the outputs"
 ) {
     if (c10::cuda::device_count() == 0) {
@@ -259,7 +260,7 @@ TEST_CASE(
     const std::int64_t key_dim = GENERATE(32, 128, 256);
     const recurrent_case c = GENERATE(decode_case(1), decode_case(3), mixed_case(), prefill_case());
     const activation gate_activation = GENERATE(activation::silu, activation::sigmoid);
-    CAPTURE(dtype, key_dim, c.draft_slots, c.token_counts);
+    CAPTURE(dtype, key_dim, c.max_decode_tokens, c.token_counts);
     at::manual_seed(3);
     check_delta_rule(c, dtype, key_dim, gate_activation);
 }

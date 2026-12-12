@@ -60,7 +60,7 @@ gemma4::gemma4(
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
     std::int64_t page_size,
-    std::int64_t draft_slots,
+    std::int64_t max_decode_tokens,
     std::int64_t max_running_requests,
     std::int64_t max_context_window
 )
@@ -68,7 +68,7 @@ gemma4::gemma4(
   comm(std::move(comm)),
   sliding_heads(config.n_heads, config.n_kv_heads, this->comm),
   full_heads(config.n_heads, config.global_n_kv_heads, this->comm),
-  draft_slots(draft_slots),
+  max_decode_tokens(max_decode_tokens),
   embed_tokens(
       vocabulary_table(weights, text_weight_name("embed_tokens.weight"), config.vocab_size, this->comm),
       this->comm
@@ -214,7 +214,7 @@ gemma4::gemma4(
                                 .to(at::kFloat)
                         )
                       : std::nullopt,
-                  draft_slots,
+                  max_decode_tokens,
                   max_context_window
               );
 
@@ -330,10 +330,13 @@ model_output gemma4::operator()(const batch& b, c10::cuda::CUDAStream stream) {
     }
     const std::int64_t sequence_blocks = b.sequence_block_ptrs.size(0);
     at::Tensor sequence_mass = at::empty(
-        {sequence_blocks * this->draft_slots * static_cast<std::int64_t>(max_query_heads)},
+        {sequence_blocks * this->max_decode_tokens * static_cast<std::int64_t>(max_query_heads)},
         b.request_mass_weights.options()
     );
-    at::Tensor sequence_mass_norm = at::empty({sequence_blocks * this->draft_slots}, b.request_mass_weights.options());
+    at::Tensor sequence_mass_norm = at::empty(
+        {sequence_blocks * this->max_decode_tokens},
+        b.request_mass_weights.options()
+    );
 
     at::Tensor x = scaled(
         this->embed_tokens(b.request_token_ids, this->comm),

@@ -67,7 +67,7 @@ struct attention_case {
     std::int64_t kv_heads;
     std::int64_t group;
     std::size_t max_running_requests;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::vector<std::int64_t> token_counts;
     std::int64_t padding_tokens;
     std::vector<std::int64_t> rope_positions;  // [max_running_requests]
@@ -135,7 +135,7 @@ inline attention_case generated_case(
     std::int64_t kv_heads,
     std::int64_t group,
     std::int64_t rows,
-    std::int64_t draft_slots,
+    std::int64_t max_decode_tokens,
     std::size_t max_running_requests,
     const std::vector<request_spec>& requests,
     std::int64_t padding_tokens,
@@ -148,7 +148,7 @@ inline attention_case generated_case(
         kv_heads,
         group,
         max_running_requests,
-        draft_slots,
+        max_decode_tokens,
         {},
         padding_tokens,
         std::vector<std::int64_t>(max_running_requests, 0),
@@ -639,13 +639,15 @@ inline expected_mass make_expected_mass(const attention_batch& b) {
     expected_mass expected;
     expected.mass_starts.push_back(0);
     expected.norm_starts.push_back(0);
-    expected.mass_starts.push_back(lead_blocks * c.draft_slots * c.mass_column_stride);
-    expected.norm_starts.push_back(lead_blocks * c.draft_slots);
+    expected.mass_starts.push_back(lead_blocks * c.max_decode_tokens * c.mass_column_stride);
+    expected.norm_starts.push_back(lead_blocks * c.max_decode_tokens);
     for (std::int64_t row = 0; row < c.rows(); row++) {
         const auto& offsets = b.sequence.host_offsets[static_cast<std::size_t>(1 + row)];
         const std::int64_t blocks = offsets.back() - offsets.front();
-        expected.mass_starts.push_back(expected.mass_starts.back() + blocks * c.draft_slots * c.mass_column_stride);
-        expected.norm_starts.push_back(expected.norm_starts.back() + blocks * c.draft_slots);
+        expected.mass_starts.push_back(
+            expected.mass_starts.back() + blocks * c.max_decode_tokens * c.mass_column_stride
+        );
+        expected.norm_starts.push_back(expected.norm_starts.back() + blocks * c.max_decode_tokens);
     }
     const std::int64_t padding = 5;
     expected.mass.assign(static_cast<std::size_t>(expected.mass_starts.back() + padding), 0.0);
@@ -704,7 +706,7 @@ reference_attention(const attention_batch& b, double scale, const mask_function&
             }
             const std::int64_t request_blocks = row_offsets[request + 1] - row_offsets[request];
             const std::int64_t first_block = row_offsets[request] - row_offsets.front();
-            const bool per_token = count <= c.draft_slots;
+            const bool per_token = count <= c.max_decode_tokens;
             const std::int64_t columns = per_token ? count : 1;
             const at::Tensor block_index = keys.request_blocks.view({1, 1, -1}).expand_as(masked);
             const at::Tensor block_max = at::full(
@@ -743,14 +745,14 @@ reference_attention(const attention_batch& b, double scale, const mask_function&
             for (std::int64_t block = 0; block < request_blocks; block++) {
                 for (std::int64_t column = 0; column < columns; column++) {
                     const auto norm_index = static_cast<std::size_t>(
-                        expected.norm_starts[1 + row] + (first_block + block) * c.draft_slots + column
+                        expected.norm_starts[1 + row] + (first_block + block) * c.max_decode_tokens + column
                     );
                     expected.norm[norm_index] = norm_values[column][block];
                     expected.norm_kinds[norm_index] = expected_mass::kind_type::value;
                     for (std::int64_t g = 0; g < c.group; g++) {
                         const auto mass_index = static_cast<std::size_t>(
                             expected.mass_starts[1 + row] +
-                            ((first_block + block) * c.draft_slots + column) * c.mass_column_stride +
+                            ((first_block + block) * c.max_decode_tokens + column) * c.mass_column_stride +
                             c.mass_head_offset + g
                         );
                         expected.mass[mass_index] = mass_values[column][g][block];
@@ -874,7 +876,7 @@ make_mass_output(const attention_batch& b, const expected_mass& layout, const me
     return cuda::mass_output{
         .request_mass_weights = b.weights,
         .sequence_mass_offsets = layout.offsets().narrow(0, 1, b.c.rows()),
-        .draft_slots = b.c.draft_slots,
+        .max_decode_tokens = b.c.max_decode_tokens,
         .mass_head_offset = b.c.mass_head_offset,
         .mass_column_stride = b.c.mass_column_stride,
         .sequence_mass = measured.mass,

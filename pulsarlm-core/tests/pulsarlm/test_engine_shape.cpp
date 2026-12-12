@@ -10,7 +10,7 @@ namespace pulsarlm::testing {
 TEST_CASE("the largest bucket is the input tokens of every request but one decoding and one request prefilling") {
     const engine_shape shape{
         .page_size = 16,
-        .draft_slots = 2,
+        .max_decode_tokens = 2,
         .max_running_requests = 64,
         .max_context_window = 4096,
         .max_prefill_tokens = 512,
@@ -26,7 +26,7 @@ TEST_CASE("the largest bucket is the input tokens of every request but one decod
 TEST_CASE("a single request without drafts and with one prefill token has the one bucket 1") {
     const engine_shape shape{
         .page_size = 16,
-        .draft_slots = 1,
+        .max_decode_tokens = 1,
         .max_running_requests = 1,
         .max_context_window = 4096,
         .max_prefill_tokens = 1,
@@ -36,10 +36,10 @@ TEST_CASE("a single request without drafts and with one prefill token has the on
     REQUIRE((buckets == std::vector<std::size_t>{1}));
 }
 
-TEST_CASE("the draft slots give the largest bucket when they exceed the prefill tokens") {
+TEST_CASE("max_decode_tokens gives the largest bucket when it exceeds the prefill tokens") {
     const engine_shape shape{
         .page_size = 16,
-        .draft_slots = 5,
+        .max_decode_tokens = 5,
         .max_running_requests = 1,
         .max_context_window = 4096,
         .max_prefill_tokens = 2,
@@ -52,7 +52,7 @@ TEST_CASE("the draft slots give the largest bucket when they exceed the prefill 
 TEST_CASE("a largest bucket of 4 follows 1, 2 and 3 directly") {
     const engine_shape shape{
         .page_size = 16,
-        .draft_slots = 1,
+        .max_decode_tokens = 1,
         .max_running_requests = 1,
         .max_context_window = 4096,
         .max_prefill_tokens = 4,
@@ -65,7 +65,7 @@ TEST_CASE("a largest bucket of 4 follows 1, 2 and 3 directly") {
 TEST_CASE("a largest bucket between 6 and 8 follows 6") {
     const engine_shape shape{
         .page_size = 16,
-        .draft_slots = 1,
+        .max_decode_tokens = 1,
         .max_running_requests = 4,
         .max_context_window = 4096,
         .max_prefill_tokens = 4,
@@ -78,7 +78,7 @@ TEST_CASE("a largest bucket between 6 and 8 follows 6") {
 TEST_CASE("the buckets do not depend on the page size or the context window") {
     const engine_shape shape{
         .page_size = 16,
-        .draft_slots = 2,
+        .max_decode_tokens = 2,
         .max_running_requests = 64,
         .max_context_window = 4096,
         .max_prefill_tokens = 512,
@@ -86,7 +86,7 @@ TEST_CASE("the buckets do not depend on the page size or the context window") {
     };
     const engine_shape other_shape{
         .page_size = 64,
-        .draft_slots = 2,
+        .max_decode_tokens = 2,
         .max_running_requests = 64,
         .max_context_window = 131072,
         .max_prefill_tokens = 512,
@@ -100,7 +100,7 @@ TEST_CASE("the buckets do not depend on the page size or the context window") {
 TEST_CASE("the buckets ascend strictly") {
     const engine_shape shape{
         .page_size = 16,
-        .draft_slots = 2,
+        .max_decode_tokens = 2,
         .max_running_requests = 64,
         .max_context_window = 4096,
         .max_prefill_tokens = 512,

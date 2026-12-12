@@ -32,7 +32,7 @@ namespace pulsarlm::core {
  * A request has one list of blocks for each layout. The list of a layout with one block per page contains the blocks of
  * the pages of the request in the order of the pages. The list of a sliding window layout contains only the blocks of
  * the pages that an input token of the request can still attend. The list of a recurrent state layout contains the
- * draft slots of the request, followed by the block of the state at the end of the latest complete page when the
+ * step blocks of the request, followed by the block of the state at the end of the latest complete page when the
  * request has a complete page. Every block of a list has one reference in the block cache, from the call that adds the
  * block until the call that removes the block from the list or remove_request. A block that the manager removes from a
  * list and that has a key remains in the block cache with its key and its content until the cache gives its memory to
@@ -136,7 +136,7 @@ class block_manager {
     /*!
      * @brief Adds a request with the blocks of a stored state. For each key, the request gets the block of the key
      * in the block cache when there is one, and otherwise a new block with the content that the manager reads from
-     * the store. The request also gets the draft slots of every recurrent state layout.
+     * the store. The request also gets the step blocks of every recurrent state layout.
      *
      * @param lease The lease of the request in the store.
      * @param block_keys The keys of the blocks of the stored state, one list for each layout in the order of the
@@ -223,7 +223,7 @@ class block_manager {
 
     /*!
      * @return The key of each block of block_ptrs(request_id, layout_id), or nothing for a block whose page is not
-     * complete and for a draft slot.
+     * complete and for a step block.
      */
     std::span<const std::optional<block_key>> block_keys(request_id_type request_id, std::uint32_t layout_id) const;
 

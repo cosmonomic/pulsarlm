@@ -25,8 +25,9 @@ namespace pulsarlm::ops::cuda::kernel {
  * @brief The input tokens and the blocks of the requests of a recurrent op.
  *
  * The input tokens of request r are [request_offsets[r], request_offsets[r + 1]), and the first of them has the history
- * position history_positions[r]. The blocks of request r start at block_ptrs[sequence_offsets[r]]: the draft_slots
- * slots, then the block of the head page end, and then the block of the page end that the input tokens cross.
+ * position history_positions[r]. The blocks of request r start at block_ptrs[sequence_offsets[r]]: the
+ * max_decode_tokens step blocks, then the block of the head page end, and then the block of the page end that the input
+ * tokens cross.
  */
 struct recurrent_state_block_list {
     const std::int32_t* request_offsets;  // [requests + 1]
@@ -35,7 +36,7 @@ struct recurrent_state_block_list {
     const std::int32_t* sequence_offsets;  // [requests + 1]
     int requests;
     int page_size;
-    int draft_slots;
+    int max_decode_tokens;
 
     __device__ int first_token(int r) const {
         return this->request_offsets[r];
@@ -46,54 +47,55 @@ struct recurrent_state_block_list {
     }
 
     /*!
-     * @return Whether the step kernel of the op runs request r, which has between 1 and draft_slots input tokens.
+     * @return Whether the step kernel of the op runs request r, which has between 1 and max_decode_tokens input tokens.
      */
     __device__ bool stepped(int r) const {
         const int n = this->token_count(r);
-        return n >= 1 && n <= this->draft_slots;
+        return n >= 1 && n <= this->max_decode_tokens;
     }
 
     /*!
-     * @return Whether the chunked kernel of the op runs request r, which has more than draft_slots input tokens.
+     * @return Whether the chunked kernel of the op runs request r, which has more than max_decode_tokens input tokens.
      */
     __device__ bool chunked(int r) const {
-        return this->token_count(r) > this->draft_slots;
+        return this->token_count(r) > this->max_decode_tokens;
     }
 
     /*!
-     * @return Whether request r starts from the zero state instead of the state in its last slot.
+     * @return Whether request r starts from the zero state instead of the state in its last step block.
      */
     __device__ bool starts_from_zero(int r) const {
         return this->history_positions[r] == 0;
     }
 
     /*!
-     * @return The block at index among the blocks of request r, counted from the first slot.
+     * @return The block at index among the blocks of request r, counted from the first step block.
      */
     __device__ std::int64_t block(int r, int index) const {
         return this->block_ptrs[this->sequence_offsets[r] + index];
     }
 
     /*!
-     * @return The last slot of request r, which contains the state before the input tokens and receives the state after
-     * the last input token.
+     * @return The last step block of request r, which contains the state before the input tokens and receives the state
+     * after the last input token.
      */
-    __device__ std::int64_t last_slot(int r) const {
-        return this->block(r, this->draft_slots - 1);
+    __device__ std::int64_t last_step_block(int r) const {
+        return this->block(r, this->max_decode_tokens - 1);
     }
 
     /*!
-     * @return The slot that receives the state after input token t of request r with at most draft_slots input tokens.
+     * @return The step block that receives the state after input token t of request r with at most max_decode_tokens
+     * input tokens.
      */
-    __device__ std::int64_t token_slot(int r, int t) const {
-        return this->block(r, this->draft_slots - this->token_count(r) + t);
+    __device__ std::int64_t token_step_block(int r, int t) const {
+        return this->block(r, this->max_decode_tokens - this->token_count(r) + t);
     }
 
     /*!
      * @return The block of the page end that the input tokens of request r cross.
      */
     __device__ std::int64_t page_end_block(int r) const {
-        return this->block(r, this->draft_slots + 1);
+        return this->block(r, this->max_decode_tokens + 1);
     }
 
     /*!
@@ -173,10 +175,11 @@ inline kernel::recurrent_state_block_list check_recurrent_state_block_list(
         ": sequence_offsets must be contiguous int32 [1, max_running_requests + 1]"
     );
     TORCH_CHECK(
-        blocks.page_size >= 1 && blocks.page_size <= int32_max && blocks.draft_slots >= 1 &&
-            blocks.draft_slots <= int32_max && content_offset >= 0,
+        blocks.page_size >= 1 && blocks.page_size <= int32_max && blocks.max_decode_tokens >= 1 &&
+            blocks.max_decode_tokens <= int32_max && content_offset >= 0,
         op,
-        ": page_size and draft_slots must be positive and fit 32 bits, and the offset in a block must not be negative"
+        ": page_size and max_decode_tokens must be positive and fit 32 bits, and the offset in a block must not be "
+        "negative"
     );
     return kernel::recurrent_state_block_list{
         .request_offsets = request_offsets.data_ptr<std::int32_t>(),
@@ -185,7 +188,7 @@ inline kernel::recurrent_state_block_list check_recurrent_state_block_list(
         .sequence_offsets = sequence_offsets.data_ptr<std::int32_t>(),
         .requests = static_cast<int>(requests),
         .page_size = static_cast<int>(blocks.page_size),
-        .draft_slots = static_cast<int>(blocks.draft_slots),
+        .max_decode_tokens = static_cast<int>(blocks.max_decode_tokens),
     };
 }
 

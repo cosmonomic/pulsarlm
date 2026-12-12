@@ -26,8 +26,8 @@ namespace {
 using namespace models::testing;
 using namespace models::testing::qwen3_5_fixtures;
 
-constexpr std::int64_t slots = 3;
-constexpr std::int64_t num_drafts = slots - 1;
+constexpr std::int64_t max_decode_tokens = 3;
+constexpr std::int64_t num_drafts = max_decode_tokens - 1;
 constexpr double tolerance = 1e-2;
 
 /*!
@@ -106,7 +106,7 @@ sampling_inputs greedy_inputs() {
 
 model_schedule make_three_request_schedule() {
     model_schedule schedule = make_schedule();
-    schedule.draft_slots = slots;
+    schedule.max_decode_tokens = max_decode_tokens;
     const at::Tensor tokens = at::randint(qwen3_5_fixtures::vocab_size, {history}, at::dtype(at::kLong));
     schedule.tokens.emplace_back(tokens.data_ptr<std::int64_t>(), tokens.data_ptr<std::int64_t>() + history);
     return schedule;
@@ -146,7 +146,7 @@ template <typename body_type> void on_every_model_rank(std::int64_t size, body_t
             sliced[rank],
             std::move(communicators[rank]),
             page_size,
-            slots,
+            max_decode_tokens,
             max_running_requests,
             max_context_window
         );

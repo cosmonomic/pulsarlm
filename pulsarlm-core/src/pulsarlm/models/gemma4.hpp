@@ -53,7 +53,7 @@ class gemma4 final : public model {
         const std::unordered_map<std::string, at::Tensor>& weights,
         communicator&& comm,
         std::int64_t page_size,
-        std::int64_t draft_slots,
+        std::int64_t max_decode_tokens,
         std::int64_t max_running_requests,
         std::int64_t max_context_window
     );
@@ -107,7 +107,7 @@ class gemma4 final : public model {
     communicator comm;
     attention_heads sliding_heads;
     attention_heads full_heads;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::vector<block_descriptor> descriptors;
     std::vector<kv_layout_group> full_layouts;
     std::vector<sliding_window_layout> sliding_layouts;

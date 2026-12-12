@@ -53,11 +53,11 @@ struct written_block_list {
  * contains page_size positions, and input token i ends a page when its history position plus 1 is a multiple of
  * page_size.
  *
- * The blocks of request r are sequence_block_ptrs[e .. sequence_offsets[0, r + 1]) with e = sequence_offsets[0, r].
- * The blocks start with the draft_slots slots e .. e + draft_slots - 1 of the request, followed by the block of the
- * head page end at e + draft_slots. When the input tokens of the request cross the end of a page, the block of that
- * page end follows at e + draft_slots + 1. The one row of sequence_offsets is the row of the recurrent state layout of
- * the layer.
+ * The blocks of request r are sequence_block_ptrs[e .. sequence_offsets[0, r + 1]) with e = sequence_offsets[0, r]. The
+ * blocks start with the max_decode_tokens step blocks e .. e + max_decode_tokens - 1 of the request, followed by the
+ * block of the head page end at e + max_decode_tokens. When the input tokens of the request cross the end of a page,
+ * the block of that page end follows at e + max_decode_tokens + 1. The one row of sequence_offsets is the row of the
+ * recurrent state layout of the layer.
  */
 struct recurrent_state_block_list {
     at::Tensor request_offsets;  // int32 [max_running_requests + 1]
@@ -65,25 +65,25 @@ struct recurrent_state_block_list {
     at::Tensor sequence_block_ptrs;  // int64 [sequence blocks]
     at::Tensor sequence_offsets;  // int32 [1, max_running_requests + 1]
     std::int64_t page_size;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
 };
 
 /*!
  * @brief The attention mass that an attention op writes for the blocks of a block_list.
  *
- * Column j of request r is input token j when the request has at most draft_slots input tokens, and column 0 for every
- * input token of a request with more input tokens. Each block has draft_slots mass columns, and one mass column of a
- * block starts mass_column_stride elements after the previous mass column. For row k of the block_list, the mass
- * segment starts at sequence_mass_offsets[k, 0] in sequence_mass and is [blocks, draft_slots, mass_column_stride], and
- * the norm segment starts at sequence_mass_offsets[k, 1] in sequence_mass_norm and is [blocks, draft_slots], with the
- * blocks of the segments in the order of the sequence_offsets of the block_list. The mass of query head g of KV head
- * k on this GPU, counted from 0, lies at index mass_head_offset + g of a mass column. The mass weight of input token t
- * is request_mass_weights[t], which is not negative.
+ * Column j of request r is input token j when the request has at most max_decode_tokens input tokens, and column 0 for
+ * every input token of a request with more input tokens. Each block has max_decode_tokens mass columns, and one mass
+ * column of a block starts mass_column_stride elements after the previous mass column. For row k of the block_list, the
+ * mass segment starts at sequence_mass_offsets[k, 0] in sequence_mass and is [blocks, max_decode_tokens,
+ * mass_column_stride], and the norm segment starts at sequence_mass_offsets[k, 1] in sequence_mass_norm and is [blocks,
+ * max_decode_tokens], with the blocks of the segments in the order of the sequence_offsets of the block_list. The mass
+ * of query head g of KV head k on this GPU, counted from 0, lies at index mass_head_offset + g of a mass column. The
+ * mass weight of input token t is request_mass_weights[t], which is not negative.
  */
 struct mass_output {
     at::Tensor request_mass_weights;  // fp32 [input tokens]
     at::Tensor sequence_mass_offsets;  // int64 [rows, 2]
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::int64_t mass_head_offset;
     std::int64_t mass_column_stride;
     at::Tensor sequence_mass;  // fp32 [mass elements]

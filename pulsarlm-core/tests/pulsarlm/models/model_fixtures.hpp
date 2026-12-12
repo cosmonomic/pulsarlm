@@ -199,7 +199,7 @@ struct model_schedule {
     std::vector<std::vector<std::int64_t>> tokens;  // [requests][history positions]
     std::vector<std::vector<request_chunk>> steps;  // [steps][requests]
     std::int64_t page_size;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::int64_t max_running_requests;
     std::int64_t max_context_window;
 
@@ -209,11 +209,11 @@ struct model_schedule {
 };
 
 /*!
- * @brief The number of blocks that a request holds in a recurrent state layout: its draft_slots slots, the block of the
- * head page end and the block of a page end that a step crosses.
+ * @brief The number of blocks that a request holds in a recurrent state layout: its max_decode_tokens step blocks, the
+ * block of the head page end and the block of a page end that a step crosses.
  */
 inline std::int64_t recurrent_blocks(const model_schedule& schedule) {
-    return schedule.draft_slots + 2;
+    return schedule.max_decode_tokens + 2;
 }
 
 /*!
@@ -303,35 +303,40 @@ struct model_batch {
     }
 
     /*!
-     * @brief The mass of the blocks of request in kv layout, a view [blocks, draft_slots, query_heads] of mass.
+     * @brief The mass of the blocks of request in kv layout, a view [blocks, max_decode_tokens, query_heads] of mass.
      */
     at::Tensor request_mass(
         const at::Tensor& mass,
         std::size_t layout,
         std::size_t request,
-        std::int64_t draft_slots,
+        std::int64_t max_decode_tokens,
         std::int64_t query_heads
     ) const {
         const std::int64_t start = this->mass_starts[layout] +
-            this->first_block(layout, request) * draft_slots * query_heads;
+            this->first_block(layout, request) * max_decode_tokens * query_heads;
         const std::int64_t blocks = this->blocks(layout, request);
-        return mass.narrow(0, start, blocks * draft_slots * query_heads).view({blocks, draft_slots, query_heads});
+        return mass.narrow(0, start, blocks * max_decode_tokens * query_heads)
+            .view({blocks, max_decode_tokens, query_heads});
     }
 
     /*!
-     * @brief The norm of the blocks of request in kv layout, a view [blocks, draft_slots] of norm.
+     * @brief The norm of the blocks of request in kv layout, a view [blocks, max_decode_tokens] of norm.
      */
-    at::Tensor
-    request_mass_norm(const at::Tensor& norm, std::size_t layout, std::size_t request, std::int64_t draft_slots) const {
-        const std::int64_t start = this->norm_starts[layout] + this->first_block(layout, request) * draft_slots;
+    at::Tensor request_mass_norm(
+        const at::Tensor& norm,
+        std::size_t layout,
+        std::size_t request,
+        std::int64_t max_decode_tokens
+    ) const {
+        const std::int64_t start = this->norm_starts[layout] + this->first_block(layout, request) * max_decode_tokens;
         const std::int64_t blocks = this->blocks(layout, request);
-        return norm.narrow(0, start, blocks * draft_slots).view({blocks, draft_slots});
+        return norm.narrow(0, start, blocks * max_decode_tokens).view({blocks, max_decode_tokens});
     }
 };
 
 /*!
  * @brief batch::request_block_offsets of a step: for each page layout the block of the first input token of each
- * request, and 0 for a recurrent state layout, whose blocks the step finds by the slots.
+ * request, and 0 for a recurrent state layout, whose blocks the step finds by the step blocks.
  */
 inline at::Tensor make_request_block_offsets(
     std::span<const block_descriptor> descriptors,
@@ -413,7 +418,7 @@ inline model_batch make_model_batch(
             const auto [first, last] = step[request];
             // An input token at position p ends a page when p + 1 is a multiple of page_size.
             const bool crosses_page_end = last / schedule.page_size > first / schedule.page_size;
-            const auto listed = static_cast<std::size_t>(schedule.draft_slots + (crosses_page_end ? 2 : 1));
+            const auto listed = static_cast<std::size_t>(schedule.max_decode_tokens + (crosses_page_end ? 2 : 1));
             step_lists[layout][request].assign(
                 lists[layout][request].begin(),
                 lists[layout][request].begin() + static_cast<std::ptrdiff_t>(listed)
@@ -432,8 +437,8 @@ inline model_batch make_model_batch(
         std::int64_t mass_elements = 0;
         std::int64_t norm_elements = 0;
         if (const auto* kv = std::get_if<kv_block_descriptor>(&descriptors[layout])) {
-            mass_elements = blocks * schedule.draft_slots * static_cast<std::int64_t>(kv->query_heads);
-            norm_elements = blocks * schedule.draft_slots;
+            mass_elements = blocks * schedule.max_decode_tokens * static_cast<std::int64_t>(kv->query_heads);
+            norm_elements = blocks * schedule.max_decode_tokens;
         }
         mass_starts.push_back(mass_starts.back() + mass_elements);
         norm_starts.push_back(norm_starts.back() + norm_elements);
@@ -477,15 +482,15 @@ inline model_batch make_model_batch(
 }
 
 /*!
- * @brief The indices in model_output::hidden of the logit rows of a batch: the last min(n_r, draft_slots) input
+ * @brief The indices in model_output::hidden of the logit rows of a batch: the last min(n_r, max_decode_tokens) input
  * tokens of each request r, in request order.
  */
 inline std::vector<std::int64_t>
-logit_rows(const std::vector<std::int64_t>& request_offsets, std::int64_t draft_slots) {
+logit_rows(const std::vector<std::int64_t>& request_offsets, std::int64_t max_decode_tokens) {
     std::vector<std::int64_t> rows;
     for (std::size_t request = 0; request + 1 < request_offsets.size(); request++) {
         const std::int64_t count = request_offsets[request + 1] - request_offsets[request];
-        for (std::int64_t row = request_offsets[request + 1] - std::min(count, draft_slots);
+        for (std::int64_t row = request_offsets[request + 1] - std::min(count, max_decode_tokens);
              row < request_offsets[request + 1];
              row++) {
             rows.push_back(row);
@@ -582,7 +587,7 @@ run_schedule(const any_model_config& config, const std::vector<weight_map>& weig
             weights[rank],
             std::move(communicators[rank]),
             static_cast<std::size_t>(schedule.page_size),
-            static_cast<std::size_t>(schedule.draft_slots),
+            static_cast<std::size_t>(schedule.max_decode_tokens),
             static_cast<std::size_t>(schedule.max_running_requests),
             static_cast<std::size_t>(schedule.max_context_window)
         );
@@ -604,7 +609,9 @@ run_schedule(const any_model_config& config, const std::vector<weight_map>& weig
         for (const std::vector<request_chunk>& step : schedule.steps) {
             model_batch batch = make_model_batch(descriptors, memory, result.lists, schedule, step);
             const model_output output = (*modules.model)(batch.b, stream);
-            const at::Tensor rows = ops::testing::int64_device(logit_rows(batch.request_offsets, schedule.draft_slots));
+            const at::Tensor rows = ops::testing::int64_device(
+                logit_rows(batch.request_offsets, schedule.max_decode_tokens)
+            );
             const at::Tensor logits = (*modules.lm_head)(output.hidden, rows, stream);
             at::Tensor draft_hidden;
             at::Tensor draft_model_draft_hidden;
@@ -700,8 +707,8 @@ struct dense_output {
 };
 
 /*!
- * @brief The expected mass fp64 [blocks, draft_slots, query heads] and norm fp64 [blocks, draft_slots] of the blocks
- * of one request in one kv layout, where block b starts at position b × page_size.
+ * @brief The expected mass fp64 [blocks, max_decode_tokens, query heads] and norm fp64 [blocks, max_decode_tokens] of
+ * the blocks of one request in one kv layout, where block b starts at position b × page_size.
  *
  * The mass of a block and a column sums, over the input tokens of the column that attend the block, the
  * chunk_mass_weight of the input token times the largest score of the input token over the keys of the block that it
@@ -715,13 +722,13 @@ inline std::pair<at::Tensor, at::Tensor> reference_block_mass(
     const request_chunk& chunk,
     std::int64_t blocks,
     std::int64_t page_size,
-    std::int64_t draft_slots
+    std::int64_t max_decode_tokens
 ) {
     const at::Tensor host_scores = scores.cpu().to(at::kDouble);
     const auto [first, last] = chunk;
-    at::Tensor mass = at::zeros({blocks, draft_slots, host_scores.size(0)}, at::dtype(at::kDouble));
-    at::Tensor norm = at::zeros({blocks, draft_slots}, at::dtype(at::kDouble));
-    const bool per_token = last - first <= draft_slots;
+    at::Tensor mass = at::zeros({blocks, max_decode_tokens, host_scores.size(0)}, at::dtype(at::kDouble));
+    at::Tensor norm = at::zeros({blocks, max_decode_tokens}, at::dtype(at::kDouble));
+    const bool per_token = last - first <= max_decode_tokens;
     for (std::int64_t position = first; position < last; position++) {
         const std::int64_t column = per_token ? position - first : 0;
         const double weight = chunk_mass_weight(position, last);
@@ -739,9 +746,9 @@ inline std::pair<at::Tensor, at::Tensor> reference_block_mass(
 /*!
  * @brief The number of columns of the mass of a request with defined values.
  */
-inline std::int64_t defined_mass_columns(const request_chunk& chunk, std::int64_t draft_slots) {
+inline std::int64_t defined_mass_columns(const request_chunk& chunk, std::int64_t max_decode_tokens) {
     const std::int64_t count = chunk.second - chunk.first;
-    return count <= draft_slots ? count : 1;
+    return count <= max_decode_tokens ? count : 1;
 }
 
 /*!

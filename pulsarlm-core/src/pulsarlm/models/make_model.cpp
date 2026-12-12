@@ -30,7 +30,7 @@ std::unique_ptr<model> make_dense(
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
     std::size_t page_size,
-    std::size_t draft_slots,
+    std::size_t max_decode_tokens,
     std::size_t max_running_requests,
     std::size_t max_context_window
 ) {
@@ -39,7 +39,7 @@ std::unique_ptr<model> make_dense(
         weights,
         std::move(comm),
         static_cast<std::int64_t>(page_size),
-        static_cast<std::int64_t>(draft_slots),
+        static_cast<std::int64_t>(max_decode_tokens),
         static_cast<std::int64_t>(max_running_requests),
         static_cast<std::int64_t>(max_context_window)
     );
@@ -51,7 +51,7 @@ model_modules make_qwen3_5(
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
     std::size_t page_size,
-    std::size_t draft_slots,
+    std::size_t max_decode_tokens,
     std::size_t max_running_requests,
     std::size_t max_context_window
 ) {
@@ -66,10 +66,10 @@ model_modules make_qwen3_5(
         weights,
         std::move(comm),
         static_cast<std::int64_t>(page_size),
-        static_cast<std::int64_t>(draft_slots),
+        static_cast<std::int64_t>(max_decode_tokens),
         static_cast<std::int64_t>(max_running_requests),
         static_cast<std::int64_t>(max_context_window),
-        drafts && draft_slots > 1
+        drafts && max_decode_tokens > 1
     );
     std::unique_ptr<pulsarlm::draft_model> draft = drafts ? std::make_unique<models::qwen3_5_mtp_model<config_type>>(
                                                                 config,
@@ -92,7 +92,7 @@ model_modules make_qwen4_exp(
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
     std::size_t page_size,
-    std::size_t draft_slots,
+    std::size_t max_decode_tokens,
     std::size_t max_running_requests,
     std::size_t max_context_window
 ) {
@@ -107,10 +107,10 @@ model_modules make_qwen4_exp(
         weights,
         std::move(comm),
         static_cast<std::int64_t>(page_size),
-        static_cast<std::int64_t>(draft_slots),
+        static_cast<std::int64_t>(max_decode_tokens),
         static_cast<std::int64_t>(max_running_requests),
         static_cast<std::int64_t>(max_context_window),
-        drafts && draft_slots > 1
+        drafts && max_decode_tokens > 1
     );
     std::unique_ptr<pulsarlm::draft_model> draft = drafts ? std::make_unique<models::qwen4_exp_mtp>(
                                                                 config,
@@ -133,7 +133,7 @@ model_modules make_dense_model(
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
     std::size_t page_size,
-    std::size_t draft_slots,
+    std::size_t max_decode_tokens,
     std::size_t max_running_requests,
     std::size_t max_context_window
 ) {
@@ -149,7 +149,7 @@ model_modules make_dense_model(
             weights,
             std::move(comm),
             page_size,
-            draft_slots,
+            max_decode_tokens,
             max_running_requests,
             max_context_window
         );
@@ -159,7 +159,7 @@ model_modules make_dense_model(
             weights,
             std::move(comm),
             page_size,
-            draft_slots,
+            max_decode_tokens,
             max_running_requests,
             max_context_window
         );
@@ -169,7 +169,7 @@ model_modules make_dense_model(
             weights,
             std::move(comm),
             page_size,
-            draft_slots,
+            max_decode_tokens,
             max_running_requests,
             max_context_window
         );
@@ -203,7 +203,7 @@ model_modules make_model(
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
     std::size_t page_size,
-    std::size_t draft_slots,
+    std::size_t max_decode_tokens,
     std::size_t max_running_requests,
     std::size_t max_context_window
 ) {
@@ -213,7 +213,7 @@ model_modules make_model(
             weights,
             std::move(comm),
             page_size,
-            draft_slots,
+            max_decode_tokens,
             max_running_requests,
             max_context_window
         );
@@ -231,7 +231,7 @@ model_modules make_model(
                 weights,
                 std::move(comm),
                 static_cast<std::int64_t>(page_size),
-                static_cast<std::int64_t>(draft_slots),
+                static_cast<std::int64_t>(max_decode_tokens),
                 static_cast<std::int64_t>(max_running_requests),
                 static_cast<std::int64_t>(max_context_window)
             ),
@@ -245,7 +245,7 @@ model_modules make_model(
             weights,
             std::move(comm),
             page_size,
-            draft_slots,
+            max_decode_tokens,
             max_running_requests,
             max_context_window
         );
@@ -256,7 +256,7 @@ model_modules make_model(
             weights,
             std::move(comm),
             page_size,
-            draft_slots,
+            max_decode_tokens,
             max_running_requests,
             max_context_window
         );
@@ -266,7 +266,7 @@ model_modules make_model(
         weights,
         std::move(comm),
         page_size,
-        draft_slots,
+        max_decode_tokens,
         max_running_requests,
         max_context_window
     );

@@ -34,7 +34,7 @@ class qsa_attention {
         const ops::rope_parameters& index_rope,
         double index_scale,
         std::int64_t top_key_groups,
-        std::int64_t draft_slots,
+        std::int64_t max_decode_tokens,
         std::int64_t max_context_window
     );
 
@@ -69,7 +69,7 @@ class qsa_attention {
     ops::rope_parameters index_rope;
     double index_scale;
     std::int64_t top_key_groups;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::int64_t max_context_window;
     std::int64_t reader;
 };

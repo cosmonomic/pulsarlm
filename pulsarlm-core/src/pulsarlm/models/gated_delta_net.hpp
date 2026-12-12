@@ -43,7 +43,7 @@ template <ops::activation gate_activation> class gated_delta_net {
         double eps,
         at::ScalarType dtype,
         std::int64_t page_size,
-        std::int64_t draft_slots,
+        std::int64_t max_decode_tokens,
         std::uint32_t layout_id,
         std::vector<block_descriptor>& descriptors
     );
@@ -61,7 +61,7 @@ template <ops::activation gate_activation> class gated_delta_net {
     std::int64_t local_key_heads;
     double eps;
     std::int64_t page_size;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::int64_t row;
     std::int64_t state_offset;
     std::int64_t window_offset;

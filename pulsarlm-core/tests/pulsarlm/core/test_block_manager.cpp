@@ -37,7 +37,7 @@ using change_list_type = std::vector<block_manager::request_change>;
 using lease_list_type = std::vector<std::reference_wrapper<const block_store::lease>>;
 
 constexpr std::size_t page_size = 4;
-constexpr std::size_t draft_slots = 2;
+constexpr std::size_t max_decode_tokens = 2;
 constexpr std::uint32_t kv_layout = 10;
 constexpr std::uint32_t wide_kv_layout = 11;
 constexpr std::uint32_t recurrent_layout = 12;
@@ -68,7 +68,7 @@ std::vector<block_descriptor> manager_descriptors() {
 engine_shape manager_shape() {
     return engine_shape{
         .page_size = page_size,
-        .draft_slots = draft_slots,
+        .max_decode_tokens = max_decode_tokens,
         .max_running_requests = 4,
         .max_context_window = 1024,
         .max_prefill_tokens = 64,
@@ -277,12 +277,12 @@ task<void> request_without_state(manager_fixture& f) {
         REQUIRE(f.manager.block_ptrs(1, layout).empty());
         REQUIRE(f.manager.block_keys(1, layout).empty());
     }
-    const std::vector<std::int64_t> slots = ptrs(f.manager, 1, recurrent_layout);
-    REQUIRE(slots.size() == draft_slots);
-    REQUIRE(slots[0] != 0);
-    REQUIRE(slots[1] != 0);
-    REQUIRE(slots[0] != slots[1]);
-    REQUIRE((keys(f.manager, 1, recurrent_layout) == std::vector<std::optional<block_key>>(draft_slots)));
+    const std::vector<std::int64_t> step_blocks = ptrs(f.manager, 1, recurrent_layout);
+    REQUIRE(step_blocks.size() == max_decode_tokens);
+    REQUIRE(step_blocks[0] != 0);
+    REQUIRE(step_blocks[1] != 0);
+    REQUIRE(step_blocks[0] != step_blocks[1]);
+    REQUIRE((keys(f.manager, 1, recurrent_layout) == std::vector<std::optional<block_key>>(max_decode_tokens)));
     REQUIRE(store_reads(f.front) == 0);
 }
 
@@ -300,8 +300,11 @@ task<void> hot_keys_read_nothing(manager_fixture& f) {
     for (const std::uint32_t layout : page_layouts) {
         REQUIRE((ptrs(f.manager, 2, layout) == ptrs(f.manager, 1, layout)));
     }
-    REQUIRE(ptrs(f.manager, 2, recurrent_layout).size() == draft_slots + 1);
-    REQUIRE(ptrs(f.manager, 2, recurrent_layout)[draft_slots] == ptrs(f.manager, 1, recurrent_layout)[draft_slots]);
+    REQUIRE(ptrs(f.manager, 2, recurrent_layout).size() == max_decode_tokens + 1);
+    REQUIRE(
+        ptrs(f.manager, 2, recurrent_layout)[max_decode_tokens] ==
+        ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens]
+    );
     const core::block_cache::statistics_type after = f.manager.statistics();
     for (std::size_t position = 0; position < 4; position++) {
         REQUIRE(after.cache_hits[position] == before.cache_hits[position] + 1);
@@ -327,12 +330,12 @@ task<void> cold_keys_read_from_store(manager_fixture& f) {
 
     REQUIRE(block_contains_only(ptrs(f.manager, 1, kv_layout)[0], kv_layout, 0x51));
     REQUIRE(block_contains_only(ptrs(f.manager, 1, wide_kv_layout)[0], wide_kv_layout, 0x52));
-    REQUIRE(block_contains_only(ptrs(f.manager, 1, recurrent_layout)[draft_slots], recurrent_layout, 0x53));
+    REQUIRE(block_contains_only(ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens], recurrent_layout, 0x53));
     REQUIRE(block_contains_only(ptrs(f.manager, 1, hidden_layout)[0], hidden_layout, 0x54));
     for (const std::uint32_t layout : page_layouts) {
         REQUIRE((keys(f.manager, 1, layout) == std::vector<std::optional<block_key>>{key(5, layout)}));
     }
-    REQUIRE(keys(f.manager, 1, recurrent_layout)[draft_slots] == key(5, recurrent_layout));
+    REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(5, recurrent_layout));
 
     const std::uint64_t reads_before = store_reads(f.front);
     const add_result_type second = co_await f.manager.add_request(2, a, lists, 4, std::stop_token{});
@@ -341,10 +344,13 @@ task<void> cold_keys_read_from_store(manager_fixture& f) {
     for (const std::uint32_t layout : page_layouts) {
         REQUIRE((ptrs(f.manager, 2, layout) == ptrs(f.manager, 1, layout)));
     }
-    REQUIRE(ptrs(f.manager, 2, recurrent_layout)[draft_slots] == ptrs(f.manager, 1, recurrent_layout)[draft_slots]);
+    REQUIRE(
+        ptrs(f.manager, 2, recurrent_layout)[max_decode_tokens] ==
+        ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens]
+    );
 }
 
-task<void> recurrent_key_follows_draft_slots(manager_fixture& f) {
+task<void> recurrent_key_follows_step_blocks(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     const bool written = co_await write_stored_block(f.front, a, key(7, recurrent_layout), 0x71);
     REQUIRE(written);
@@ -355,8 +361,8 @@ task<void> recurrent_key_follows_draft_slots(manager_fixture& f) {
     REQUIRE(added.has_value());
 
     const std::vector<std::int64_t> list = ptrs(f.manager, 1, recurrent_layout);
-    REQUIRE(list.size() == draft_slots + 1);
-    REQUIRE(block_contains_only(list[draft_slots], recurrent_layout, 0x71));
+    REQUIRE(list.size() == max_decode_tokens + 1);
+    REQUIRE(block_contains_only(list[max_decode_tokens], recurrent_layout, 0x71));
     const std::vector<std::optional<block_key>> expected{std::nullopt, std::nullopt, key(7, recurrent_layout)};
     REQUIRE((keys(f.manager, 1, recurrent_layout) == expected));
     for (const std::uint32_t layout : page_layouts) {
@@ -409,7 +415,7 @@ task<void> failing_read_leaves_no_request(manager_fixture& f) {
 
     co_await add_empty(f.manager, 1, a);
     REQUIRE(f.manager.block_ptrs(1, kv_layout).empty());
-    REQUIRE(f.manager.block_ptrs(1, recurrent_layout).size() == draft_slots);
+    REQUIRE(f.manager.block_ptrs(1, recurrent_layout).size() == max_decode_tokens);
 }
 
 task<void> add_that_does_not_fit(manager_fixture& f) {
@@ -510,7 +516,7 @@ task<void> page_end_gets_pending_blocks(manager_fixture& f) {
     REQUIRE((seen->pending_layout_indices == std::vector<std::uint32_t>{2}));
     REQUIRE(seen->pending_block_ptrs.size() == 1);
     REQUIRE(seen->pending_block_ptrs[0] != 0);
-    REQUIRE(recurrent_list_during_work.size() == draft_slots);
+    REQUIRE(recurrent_list_during_work.size() == max_decode_tokens);
     REQUIRE(recurrent_list_during_work[0] != seen->pending_block_ptrs[0]);
     REQUIRE(recurrent_list_during_work[1] != seen->pending_block_ptrs[0]);
 }
@@ -535,7 +541,7 @@ task<void> completed_page_gets_keys(manager_fixture& f) {
 task<void> pending_block_becomes_state_block(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
-    const std::vector<std::int64_t> slots = ptrs(f.manager, 1, recurrent_layout);
+    const std::vector<std::int64_t> step_blocks = ptrs(f.manager, 1, recurrent_layout);
 
     std::optional<block_manager::new_block_list> first_seen;
     const std::vector<block_manager::request_id_type> ids{1};
@@ -550,8 +556,10 @@ task<void> pending_block_becomes_state_block(manager_fixture& f) {
     );
     REQUIRE(first.has_value());
     const std::int64_t first_pending = first_seen->pending_block_ptrs.at(0);
-    REQUIRE((ptrs(f.manager, 1, recurrent_layout) == std::vector<std::int64_t>{slots[0], slots[1], first_pending}));
-    REQUIRE(keys(f.manager, 1, recurrent_layout)[draft_slots] == key(1, recurrent_layout));
+    REQUIRE((
+        ptrs(f.manager, 1, recurrent_layout) == std::vector<std::int64_t>{step_blocks[0], step_blocks[1], first_pending}
+    ));
+    REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(1, recurrent_layout));
 
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
     std::optional<block_manager::new_block_list> second_seen;
@@ -567,7 +575,10 @@ task<void> pending_block_becomes_state_block(manager_fixture& f) {
     REQUIRE(second.has_value());
     const std::int64_t second_pending = second_seen->pending_block_ptrs.at(0);
     REQUIRE(second_pending != first_pending);
-    REQUIRE((ptrs(f.manager, 1, recurrent_layout) == std::vector<std::int64_t>{slots[0], slots[1], second_pending}));
+    REQUIRE(
+        (ptrs(f.manager, 1, recurrent_layout) ==
+         std::vector<std::int64_t>{step_blocks[0], step_blocks[1], second_pending})
+    );
     const std::vector<std::optional<block_key>> expected{std::nullopt, std::nullopt, key(2, recurrent_layout)};
     REQUIRE((keys(f.manager, 1, recurrent_layout) == expected));
     REQUIRE(f.manager.statistics().referenced_blocks == referenced_before + page_layouts.size());
@@ -600,15 +611,15 @@ task<void> no_digest_releases_pending_block(manager_fixture& f) {
         REQUIRE(f.manager.block_ptrs(1, layout).size() == 1);
         REQUIRE((keys(f.manager, 1, layout) == std::vector<std::optional<block_key>>(1)));
     }
-    REQUIRE(f.manager.block_ptrs(1, recurrent_layout).size() == draft_slots);
+    REQUIRE(f.manager.block_ptrs(1, recurrent_layout).size() == max_decode_tokens);
 }
 
 task<void> growth_that_does_not_fit(manager_fixture& f) {
     const block_store::lease a = f.front.open_lease();
     co_await add_empty(f.manager, 1, a);
     co_await add_empty(f.manager, 2, a);
-    const std::vector<std::int64_t> first_slots = ptrs(f.manager, 1, recurrent_layout);
-    const std::vector<std::int64_t> second_slots = ptrs(f.manager, 2, recurrent_layout);
+    const std::vector<std::int64_t> first_step_blocks = ptrs(f.manager, 1, recurrent_layout);
+    const std::vector<std::int64_t> second_step_blocks = ptrs(f.manager, 2, recurrent_layout);
     const std::size_t referenced_before = f.manager.statistics().referenced_blocks;
 
     bool work_ran = false;
@@ -633,8 +644,8 @@ task<void> growth_that_does_not_fit(manager_fixture& f) {
         REQUIRE(f.manager.block_ptrs(1, layout).empty());
         REQUIRE(f.manager.block_ptrs(2, layout).empty());
     }
-    REQUIRE((ptrs(f.manager, 1, recurrent_layout) == first_slots));
-    REQUIRE((ptrs(f.manager, 2, recurrent_layout) == second_slots));
+    REQUIRE((ptrs(f.manager, 1, recurrent_layout) == first_step_blocks));
+    REQUIRE((ptrs(f.manager, 2, recurrent_layout) == second_step_blocks));
 
     std::optional<block_manager::new_block_list> seen;
     const std::vector<block_manager::request_id_type> later_ids{1};
@@ -708,9 +719,9 @@ task<void> overlapping_growths_settle_in_order(manager_fixture& f) {
         const std::vector<std::optional<block_key>> expected{key(1, layout), key(2, layout)};
         REQUIRE((keys(f.manager, 1, layout) == expected));
     }
-    REQUIRE(ptrs(f.manager, 1, recurrent_layout).size() == draft_slots + 1);
-    REQUIRE(ptrs(f.manager, 1, recurrent_layout)[draft_slots] == second_seen->pending_block_ptrs[0]);
-    REQUIRE(keys(f.manager, 1, recurrent_layout)[draft_slots] == key(2, recurrent_layout));
+    REQUIRE(ptrs(f.manager, 1, recurrent_layout).size() == max_decode_tokens + 1);
+    REQUIRE(ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens] == second_seen->pending_block_ptrs[0]);
+    REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(2, recurrent_layout));
 }
 
 task<void> fill_new_blocks(const block_manager::new_block_list& blocks, const std::vector<block_descriptor>& layouts) {
@@ -801,7 +812,7 @@ task<void> removed_request_releases_blocks(manager_fixture& f) {
     for (const std::uint32_t layout : page_layouts) {
         page_ptrs.push_back(ptrs(f.manager, 1, layout));
     }
-    const std::int64_t state_ptr = ptrs(f.manager, 1, recurrent_layout)[draft_slots];
+    const std::int64_t state_ptr = ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens];
 
     f.manager.remove_request(1);
     REQUIRE(f.manager.statistics().referenced_blocks == referenced_before);
@@ -813,7 +824,7 @@ task<void> removed_request_releases_blocks(manager_fixture& f) {
     for (std::size_t i = 0; i < page_layouts.size(); i++) {
         REQUIRE((ptrs(f.manager, 2, page_layouts[i]) == page_ptrs[i]));
     }
-    REQUIRE(ptrs(f.manager, 2, recurrent_layout)[draft_slots] == state_ptr);
+    REQUIRE(ptrs(f.manager, 2, recurrent_layout)[max_decode_tokens] == state_ptr);
 }
 
 task<void> same_page_in_two_requests(manager_fixture& f) {
@@ -854,9 +865,9 @@ task<void> same_page_in_two_requests(manager_fixture& f) {
         REQUIRE((keys(f.manager, 1, page_layouts[i]) == expected));
         REQUIRE((keys(f.manager, 2, page_layouts[i]) == expected));
     }
-    REQUIRE(ptrs(f.manager, 1, recurrent_layout)[draft_slots] == first_seen->pending_block_ptrs[0]);
-    REQUIRE(ptrs(f.manager, 2, recurrent_layout)[draft_slots] == second_seen->pending_block_ptrs[0]);
-    REQUIRE(keys(f.manager, 2, recurrent_layout)[draft_slots] == key(1, recurrent_layout));
+    REQUIRE(ptrs(f.manager, 1, recurrent_layout)[max_decode_tokens] == first_seen->pending_block_ptrs[0]);
+    REQUIRE(ptrs(f.manager, 2, recurrent_layout)[max_decode_tokens] == second_seen->pending_block_ptrs[0]);
+    REQUIRE(keys(f.manager, 2, recurrent_layout)[max_decode_tokens] == key(1, recurrent_layout));
 
     const core::block_cache::statistics_type after = f.manager.statistics();
     for (std::size_t position = 0; position < 4; position++) {
@@ -1177,7 +1188,7 @@ task<void> growth_after_removal(manager_fixture& f) {
              key(6, wide_kv_layout)
          })
     );
-    REQUIRE(keys(f.manager, 1, recurrent_layout)[draft_slots] == key(6, recurrent_layout));
+    REQUIRE(keys(f.manager, 1, recurrent_layout)[max_decode_tokens] == key(6, recurrent_layout));
 }
 
 constexpr std::uint32_t short_window_layout = 20;
@@ -1317,12 +1328,12 @@ task<void> window_lists_follow_history(window_fixture& f) {
 
     for (std::uint64_t h = 0; h < 40; h++) {
         std::optional<block_manager::new_block_list> seen;
-        const grow_result_type grown = co_await grow_window_request(f.manager, 1, a, h, draft_slots, 1, seen);
+        const grow_result_type grown = co_await grow_window_request(f.manager, 1, a, h, max_decode_tokens, 1, seen);
         REQUIRE(grown.has_value());
         for (std::size_t i = 0; i < seen->appended_block_ptrs.size(); i++) {
             page_blocks[seen->appended_layout_indices[i]][seen->appended_pages[i]] = seen->appended_block_ptrs[i];
         }
-        allocated_pages = (h + draft_slots + page_size - 1) / page_size;
+        allocated_pages = (h + max_decode_tokens + page_size - 1) / page_size;
 
         const std::uint64_t short_dropped = first_window_page(h, short_window) -
             (h == 0 ? 0 : first_window_page(h - 1, short_window));
@@ -1574,7 +1585,7 @@ task<void> drop_and_eviction_in_one_growth(window_fixture& f) {
 
 }  // namespace
 
-TEST_CASE("a request without a stored state has only its draft slots") {
+TEST_CASE("a request without a stored state has only its step blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -1598,12 +1609,12 @@ TEST_CASE("a request added with keys that are not hot reads their blocks from th
     run(cold_keys_read_from_store(f));
 }
 
-TEST_CASE("a request added with a recurrent key gets the state block after its draft slots") {
+TEST_CASE("a request added with a recurrent key gets the state block after its step blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     manager_fixture f;
-    run(recurrent_key_follows_draft_slots(f));
+    run(recurrent_key_follows_step_blocks(f));
 }
 
 TEST_CASE("add_request with a failing store returns the store error and leaves no request and no referenced block") {
@@ -1646,7 +1657,7 @@ TEST_CASE("the blocks of a page that work completes get the keys of the page and
     run(completed_page_gets_keys(f));
 }
 
-TEST_CASE("the pending block of a completed page replaces the state block after the draft slots") {
+TEST_CASE("the pending block of a completed page replaces the state block after the step blocks") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }

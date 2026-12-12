@@ -182,7 +182,7 @@ at::Tensor actual_rows(const step_result& step, const at::Tensor& per_token, std
 }
 
 /*!
- * @brief The logit rows of the reference: the last min(n_r, draft_slots) input tokens of each request.
+ * @brief The logit rows of the reference: the last min(n_r, max_decode_tokens) input tokens of each request.
  */
 at::Tensor logit_reference(
     const std::vector<request_chunk>& chunks,
@@ -192,7 +192,7 @@ at::Tensor logit_reference(
     std::vector<at::Tensor> rows;
     for (std::size_t request = 0; request < chunks.size(); request++) {
         const auto [first, last] = chunks[request];
-        const std::int64_t count = std::min(last - first, draft_slots);
+        const std::int64_t count = std::min(last - first, max_decode_tokens);
         rows.push_back(
             logits[request].slice(0, last - count, last).slice(1, vocab_rows.first, vocab_rows.second).cpu()
         );
@@ -226,7 +226,7 @@ void check_mass(
         std::vector<at::Tensor> actual_norm;
         std::vector<at::Tensor> expected_norm;
         for (std::size_t request = 0; request < chunks.size(); request++) {
-            const std::int64_t columns = defined_mass_columns(chunks[request], draft_slots);
+            const std::int64_t columns = defined_mass_columns(chunks[request], max_decode_tokens);
             const std::int64_t first_head = expected.first_head * group;
             const indexed_attention_output& attention = reference[request].attention.at(expected.layer);
             const auto [mass, norm] = indexed_block_mass(
@@ -236,12 +236,14 @@ void check_mass(
                 step.batch.blocks(layout, request)
             );
             actual_mass.push_back(
-                step.batch.request_mass(step.sequence_mass, layout, request, draft_slots, last_column - first_column)
+                step.batch
+                    .request_mass(step.sequence_mass, layout, request, max_decode_tokens, last_column - first_column)
                     .slice(1, 0, columns)
                     .flatten()
             );
             expected_mass.push_back(mass.slice(1, 0, columns).flatten());
-            actual_norm.push_back(step.batch.request_mass_norm(step.sequence_mass_norm, layout, request, draft_slots)
+            actual_norm.push_back(step.batch
+                                      .request_mass_norm(step.sequence_mass_norm, layout, request, max_decode_tokens)
                                       .slice(1, 0, columns)
                                       .flatten());
             expected_norm.push_back(norm.slice(1, 0, columns).flatten());
@@ -325,12 +327,12 @@ void add_index_key_pages(
 }
 
 /*!
- * @brief Slot draft_slots - 1 contains the state after the last token, and the block after the head page end block
- * the state after token 31, the last that ends a page.
+ * @brief Step block max_decode_tokens - 1 contains the state after the last token, and the block after the head page
+ * end block the state after token 31, the last that ends a page.
  */
 const std::array<std::pair<std::size_t, std::int64_t>, 2> state_blocks{
-    std::pair<std::size_t, std::int64_t>{draft_slots - 1, history - 1},
-    {draft_slots + 1, 31},
+    std::pair<std::size_t, std::int64_t>{max_decode_tokens - 1, history - 1},
+    {max_decode_tokens + 1, 31},
 };
 
 /*!
@@ -402,8 +404,8 @@ void check_blocks(
                         {2 * key_dim + rank * value_dim / size, 2 * key_dim + (rank + 1) * value_dim / size},
                     }
                 );
-                for (const auto& [slot, token] : state_blocks) {
-                    const std::int64_t block_offset = blocks[slot].first;
+                for (const auto& [step_block, token] : state_blocks) {
+                    const std::int64_t block_offset = blocks[step_block].first;
                     actual.push_back(stored(
                                          result,
                                          block_offset,
@@ -429,8 +431,8 @@ void check_blocks(
                 const std::array<std::size_t, 3> offsets = per_layer_embedding_offsets(model, dtype);
                 const std::int64_t window = ple_window(model);
                 const std::vector<std::int64_t>& tokens = schedule.tokens[request];
-                for (const auto& [slot, token] : state_blocks) {
-                    const std::int64_t block_offset = blocks[slot].first;
+                for (const auto& [step_block, token] : state_blocks) {
+                    const std::int64_t block_offset = blocks[step_block].first;
                     std::vector<std::int64_t> token_window;
                     for (std::int64_t position = token - (model.ngram_size - 2); position <= token; position++) {
                         token_window.push_back(
@@ -535,7 +537,7 @@ model_modules make_one_gpu_model(const test_model& model) {
         rank_weights(make_weights(model), 0, 1, false),
         communicator(),
         static_cast<std::size_t>(page_size),
-        static_cast<std::size_t>(draft_slots),
+        static_cast<std::size_t>(max_decode_tokens),
         static_cast<std::size_t>(max_running_requests),
         static_cast<std::size_t>(max_context_window)
     );

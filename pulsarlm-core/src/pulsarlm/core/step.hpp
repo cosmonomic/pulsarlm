@@ -163,7 +163,7 @@ struct step_output {
      * @brief The tokens that each request generated in the step: its accepted draft tokens, then its next token. The
      * entries after generated_counts tokens have undefined contents.
      */
-    at::Tensor generated_tokens;  // int64 [max_running_requests, draft_slots]
+    at::Tensor generated_tokens;  // int64 [max_running_requests, max_decode_tokens]
     /*!
      * @brief The number of tokens of generated_tokens that are valid. 0 for a request that does not generate.
      */
@@ -191,8 +191,8 @@ step_output make_host_step_output(const engine_shape& shape);
  * its positions, its draw count, its remaining tokens and the draft hidden state of its last kept token, to the row
  * of the request in table.
  *
- * For every recurrent state layout, the call also turns the draft slots of each request of the step, so that the
- * block of the state after the last kept input token is the block of the last draft slot. The call changes no other
+ * For every recurrent state layout, the call also turns the step blocks of each request of the step, so that the
+ * block of the state after the last kept input token is the last step block. The call changes no other
  * block of a recurrent state layout.
  *
  * @param change The change of the step on the GPU of table.
@@ -204,7 +204,7 @@ step_output make_host_step_output(const engine_shape& shape);
  * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
  * @pre The step has at least one request, and every request of the step has at least one input token and at least
  * one remaining token.
- * @pre num_drafts is at most the draft slots of table minus 1, and 0 when drafter is null.
+ * @pre num_drafts is at most table.max_decode_tokens minus 1, and 0 when drafter is null.
  * @pre No request of the step has an input token after its next cycle end.
  * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one input
  * token, and change.evicting_request_ids names its request id. change.evicting_request_ids names no other request id.

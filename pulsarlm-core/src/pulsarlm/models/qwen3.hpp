@@ -40,7 +40,7 @@ class qwen3 final : public model {
         const std::unordered_map<std::string, at::Tensor>& weights,
         communicator&& comm,
         std::int64_t page_size,
-        std::int64_t draft_slots,
+        std::int64_t max_decode_tokens,
         std::int64_t max_running_requests,
         std::int64_t max_context_window
     );
@@ -68,7 +68,7 @@ class qwen3 final : public model {
     dense_config config;
     communicator comm;
     attention_heads heads;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::vector<block_descriptor> descriptors;
     vocab_parallel_embedding embed_tokens;
     at::Tensor norm;  // [hidden dim], the weight of the final RMSNorm

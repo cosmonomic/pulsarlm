@@ -12,14 +12,14 @@
 namespace pulsarlm::ops::testing {
 
 /*!
- * @brief A batch of a recurrent op: the input tokens and the history position of each request, the slots of a request
- * and the page size.
+ * @brief A batch of a recurrent op: the input tokens and the history position of each request, the step blocks of a
+ * request and the page size.
  */
 struct recurrent_case {
     std::vector<std::int64_t> token_counts;
     std::vector<std::int64_t> history_positions;  // [max_running_requests]
     std::int64_t padding_tokens;
-    std::int64_t draft_slots;
+    std::int64_t max_decode_tokens;
     std::int64_t page_size;
 
     std::size_t max_running_requests() const {
@@ -49,23 +49,23 @@ struct recurrent_case {
     }
 
     /*!
-     * @return The blocks of request in the row: the slots, the head page end, and the page end that the input tokens
-     * cross when they cross one.
+     * @return The blocks of request in the row: the step blocks, the head page end, and the page end that the input
+     * tokens cross when they cross one.
      */
     std::int64_t block_count(std::size_t request) const {
-        return this->draft_slots + 1 + (this->page_end_tokens(request) > 0 ? 1 : 0);
+        return this->max_decode_tokens + 1 + (this->page_end_tokens(request) > 0 ? 1 : 0);
     }
 };
 
 /*!
  * @brief A decode token in each request, two of them at the last position of a page, and one at history position 0.
  */
-inline recurrent_case decode_case(std::int64_t draft_slots) {
-    return recurrent_case{{1, 1, 1, 1, 1}, {3, 15, 0, 31, 46}, 0, draft_slots, 16};
+inline recurrent_case decode_case(std::int64_t max_decode_tokens) {
+    return recurrent_case{{1, 1, 1, 1, 1}, {3, 15, 0, 31, 46}, 0, max_decode_tokens, 16};
 }
 
 /*!
- * @brief Requests of the step kernel and of the chunked kernel for 3 draft slots in one batch, with requests at
+ * @brief Requests of the step kernel and of the chunked kernel for 3 step blocks in one batch, with requests at
  * history position 0, requests that cross one or two page ends, requests without input tokens and padding tokens.
  */
 inline recurrent_case mixed_case() {
@@ -97,7 +97,7 @@ class recurrent_blocks {
       request_offsets(int32_device(make_request_offsets(c.token_counts, c.max_running_requests()))) {}
 
     /*!
-     * @return The byte offset in memory of the content of block of request, counted from the first slot.
+     * @return The byte offset in memory of the content of block of request, counted from the first step block.
      */
     std::int64_t content(std::size_t request, std::int64_t block) const {
         return this->lists[0][request][static_cast<std::size_t>(block)].first + this->content_offset;

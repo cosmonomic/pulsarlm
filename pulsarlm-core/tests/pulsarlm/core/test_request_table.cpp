@@ -23,7 +23,7 @@ namespace {
 engine_shape make_shape() {
     return engine_shape{
         .page_size = 16,
-        .draft_slots = 3,
+        .max_decode_tokens = 3,
         .max_running_requests = 4,
         .max_context_window = 100,
         .max_prefill_tokens = 8,
@@ -156,9 +156,9 @@ TEST_CASE("a sliding window layout has one block for each page of its window and
     );
 }
 
-TEST_CASE("a sliding window layout counts the draft slots when a step has more of them than prefill tokens") {
+TEST_CASE("a sliding window layout counts max_decode_tokens when it exceeds the prefill tokens") {
     engine_shape shape = make_shape();
-    shape.draft_slots = 20;
+    shape.max_decode_tokens = 20;
     REQUIRE(
         layout_block_capacity(sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 16}, shape) == 4
     );
@@ -173,7 +173,7 @@ TEST_CASE("a sliding window layout has no more blocks than the context window ha
     );
 }
 
-TEST_CASE("a recurrent state layout has the draft slots and two page-end blocks") {
+TEST_CASE("a recurrent state layout has the step blocks and two page-end blocks") {
     REQUIRE(layout_block_capacity(recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2}, make_shape()) == 5);
 }
 
@@ -312,7 +312,7 @@ TEST_CASE("every tensor of the table is on the device of the shard") {
     REQUIRE(table.recurrent_layout_offsets.device() == device);
 }
 
-TEST_CASE("the mass widths of a kv layout are its query heads times the draft slots, and the draft slots") {
+TEST_CASE("the mass widths of a kv layout are its query heads times max_decode_tokens, and max_decode_tokens") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -417,13 +417,13 @@ TEST_CASE("a table of an engine without a draft model has no draft hidden states
     REQUIRE(table.draft_hidden.size(1) == 0);
 }
 
-TEST_CASE("the table has the draft slots of its shape") {
+TEST_CASE("the table has the max_decode_tokens of its shape") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::vector<block_descriptor> descriptors = make_descriptors();
     const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
-    REQUIRE(table.draft_slots == 3);
+    REQUIRE(table.max_decode_tokens == 3);
 }
 
 }  // namespace pulsarlm::core::testing

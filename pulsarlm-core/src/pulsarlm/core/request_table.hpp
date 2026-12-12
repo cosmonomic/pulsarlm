@@ -147,8 +147,8 @@ struct request_table {
     at::Tensor layout_offsets;  // int32 [layouts + 1]
     /*!
      * @brief For each layout, the number of entries of model_output::sequence_mass and of
-     * model_output::sequence_mass_norm that one block of the layout has: draft_slots times query_heads, and
-     * draft_slots, for a kv layout, and 0 for a layout of another kind. The shard never changes this tensor.
+     * model_output::sequence_mass_norm that one block of the layout has: max_decode_tokens times query_heads, and
+     * max_decode_tokens, for a kv layout, and 0 for a layout of another kind. The shard never changes this tensor.
      */
     at::Tensor layout_mass_widths;  // int64 [layouts, 2]
     /*!
@@ -192,9 +192,9 @@ struct request_table {
     at::Tensor replica_layout_indices;  // int64 [kv layouts, ranks]
     /*!
      * @brief The largest number of input tokens of a request in a step that the step can generate from, which is
-     * shape.draft_slots. The shard never changes this value.
+     * shape.max_decode_tokens. The shard never changes this value.
      */
-    std::size_t draft_slots;
+    std::size_t max_decode_tokens;
     /*!
      * @brief The number of tokens of a page, which is shape.page_size. The shard never changes this value.
      */
@@ -215,11 +215,11 @@ struct request_table {
  * @brief The largest number of blocks of a layout that one request has.
  *
  * A layout of blocks that contain one page each has one block for each page of shape.max_context_window. A sliding
- * window layout has one block for each page of its window and of the largest number of input tokens of one request
- * in a step together, which is the larger of shape.draft_slots and shape.max_prefill_tokens, plus one, and at most
- * one block for each page of shape.max_context_window. A recurrent state layout has
- * shape.draft_slots blocks for the step, the block of the state at the end of the head page, and the block of the
- * state at the end of a page that a step writes.
+ * window layout has one block for each page of its window and of the largest number of input tokens of one request in a
+ * step together, which is the larger of shape.max_decode_tokens and shape.max_prefill_tokens, plus one, and at most one
+ * block for each page of shape.max_context_window. A recurrent state layout has shape.max_decode_tokens blocks for the
+ * step, the block of the state at the end of the head page, and the block of the state at the end of a page that a step
+ * writes.
  *
  * @pre shape.page_size is at least 1.
  */
@@ -238,7 +238,7 @@ std::size_t layout_block_capacity(const block_descriptor& descriptor, const engi
  * @pre check_block_descriptors(descriptors) is true.
  * @pre Every GPU of comm calls make_request_table at the same time with as many kv layouts, and no GPU queues
  * another collective of comm meanwhile.
- * @pre shape.draft_slots and shape.max_running_requests are at least 1.
+ * @pre shape.max_decode_tokens and shape.max_running_requests are at least 1.
  */
 request_table make_request_table(
     const engine_shape& shape,

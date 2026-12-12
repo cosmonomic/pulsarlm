@@ -48,11 +48,11 @@ template <typename scalar_type> struct gqa_params {
  * @brief The causal attention of the input tokens of a batch and the mass of each query tile on the blocks of its
  * request, one CTA per (query tile, KV head, split).
  *
- * Query tile t of a request holds its input tokens [t × tokens_per_tile, (t + 1) × tokens_per_tile). Each CTA takes
- * its index i from claim_cta, and handles split i % splits of KV head i / splits % KV heads of query tile
- * i / splits / KV heads. A split owns the blocks between the blocks of its first and its end key, split 0 from block 0.
- * The mass of a column of one input token has one writer. The mass of column 0 of a request with more than draft_slots
- * input tokens takes the contributions of the tiles in tile order, through the counter of each block.
+ * Query tile t of a request holds its input tokens [t × tokens_per_tile, (t + 1) × tokens_per_tile). Each CTA takes its
+ * index i from claim_cta, and handles split i % splits of KV head i / splits % KV heads of query tile i / splits / KV
+ * heads. A split owns the blocks between the blocks of its first and its end key, split 0 from block 0. The mass of a
+ * column of one input token has one writer. The mass of column 0 of a request with more than max_decode_tokens input
+ * tokens takes the contributions of the tiles in tile order, through the counter of each block.
  */
 template <typename scalar_type, int page_size, int head_dim, bool bf16, int row_blocks>
 __global__ void __launch_bounds__(attention_threads, attention_ctas_per_sm<scalar_type>(head_dim)) gqa(

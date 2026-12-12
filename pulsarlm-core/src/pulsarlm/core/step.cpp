@@ -312,10 +312,10 @@ batch make_batch(const request_table& table, const step_change& change, c10::cud
 
 step_output make_host_step_output(const engine_shape& shape) {
     const auto requests = static_cast<std::int64_t>(shape.max_running_requests);
-    const auto draft_slots = static_cast<std::int64_t>(shape.draft_slots);
+    const auto max_decode_tokens = static_cast<std::int64_t>(shape.max_decode_tokens);
     return step_output{
         .generated_tokens = at::zeros(
-            {requests, draft_slots},
+            {requests, max_decode_tokens},
             at::TensorOptions().dtype(at::kLong).pinned_memory(true)
         ),
         .generated_counts = at::zeros({requests}, at::TensorOptions().dtype(at::kInt).pinned_memory(true)),
@@ -332,11 +332,11 @@ at::Tensor make_logit_rows(
     const at::Tensor& request_offsets,
     const at::Tensor& logit_offsets,
     const at::Tensor& logit_row_counts,
-    std::int64_t draft_slots,
+    std::int64_t max_decode_tokens,
     std::int64_t tokens
 ) {
     const std::int64_t requests = logit_row_counts.size(0);
-    const std::int64_t row_count = std::min(tokens, requests * draft_slots);
+    const std::int64_t row_count = std::min(tokens, requests * max_decode_tokens);
     const at::Tensor logit_row_ids = at::arange(row_count, logit_offsets.options());
     const at::Tensor row_requests = at::searchsorted(logit_offsets.narrow(0, 1, requests), logit_row_ids, false, true)
                                         .clamp_max(requests - 1);
@@ -384,12 +384,12 @@ at::Tensor insert_draft_tokens(const batch& b, const at::Tensor& draft_tokens, c
     return at::where(at_draft, draft_tokens.reshape({-1}).index_select(0, draft_cells), b.request_token_ids);
 }
 
-void turn_draft_slots(
+void turn_step_blocks(
     request_table& table,
     const at::Tensor& request_ids,
     const at::Tensor& input_token_counts,
     const at::Tensor& kept_counts,
-    std::int64_t draft_slots
+    std::int64_t max_decode_tokens
 ) {
     if (table.recurrent_layout_offsets.size(0) == 0) {
         return;
@@ -397,13 +397,13 @@ void turn_draft_slots(
     const std::int64_t request_blocks = table.block_ptrs.size(1);
     const at::Tensor counts = input_token_counts.to(at::kLong);
     const at::Tensor shifts = at::where(
-        counts <= draft_slots,
+        counts <= max_decode_tokens,
         counts - kept_counts.to(at::kLong),
         at::zeros_like(counts)
     );
 
-    const at::Tensor columns = at::arange(draft_slots, counts.options());
-    const at::Tensor source_columns = at::remainder(columns.unsqueeze(0) - shifts.unsqueeze(1), draft_slots);
+    const at::Tensor columns = at::arange(max_decode_tokens, counts.options());
+    const at::Tensor source_columns = at::remainder(columns.unsqueeze(0) - shifts.unsqueeze(1), max_decode_tokens);
 
     const at::Tensor row_starts = (request_ids.to(at::kLong) * request_blocks).view({-1, 1, 1});
     const at::Tensor layout_starts = row_starts + table.recurrent_layout_offsets.view({1, -1, 1});
@@ -460,12 +460,12 @@ step_output queue_step(
     c10::cuda::CUDAStream stream
 ) {
     c10::cuda::CUDAStreamGuard guard(stream);
-    const auto draft_slots = static_cast<std::int64_t>(table.draft_slots);
+    const auto max_decode_tokens = static_cast<std::int64_t>(table.max_decode_tokens);
     const std::int64_t tokens = change.prefill_tokens.size(0);
     const std::int64_t requests = change.request_ids.size(0);
     const at::Tensor& request_ids = change.request_ids;
     const at::Tensor& input_token_counts = change.input_token_counts;
-    assert(num_drafts >= 0 && num_drafts <= draft_slots - 1);
+    assert(num_drafts >= 0 && num_drafts <= max_decode_tokens - 1);
     assert(num_drafts == 0 || drafter != nullptr);
 
     apply_step_change(table, change, stream);
@@ -475,7 +475,7 @@ step_output queue_step(
     const at::Tensor first_tokens = table.tokens.index_select(0, request_ids);
     const at::Tensor hidden_before = table.draft_hidden.index_select(0, request_ids);
     const at::Tensor
-        max_accepted = table.remaining_tokens.index_select(0, request_ids).clamp_max(draft_slots).to(at::kInt);
+        max_accepted = table.remaining_tokens.index_select(0, request_ids).clamp_max(max_decode_tokens).to(at::kInt);
 
     const draft_output drafted = num_drafts > 0
         ? drafter->draft(b, first_tokens, hidden_before, change.drafts, sampling, num_drafts, stream)
@@ -485,9 +485,10 @@ step_output queue_step(
     }
 
     const model_output output = model(b, stream);
-    const at::Tensor logit_row_counts = input_token_counts.clamp_max(draft_slots);
+    const at::Tensor logit_row_counts = input_token_counts.clamp_max(max_decode_tokens);
     const at::Tensor logit_offsets = make_logit_offsets(logit_row_counts);
-    const at::Tensor rows = make_logit_rows(b.request_offsets, logit_offsets, logit_row_counts, draft_slots, tokens);
+    const at::Tensor
+        rows = make_logit_rows(b.request_offsets, logit_offsets, logit_row_counts, max_decode_tokens, tokens);
     const at::Tensor logits = head(output.hidden, rows, stream);
 
     const verification_output verification = verifier(
@@ -512,12 +513,12 @@ step_output queue_step(
     accumulate_mass(table, change, b, output, kept_counts, stream);
 
     at::Tensor generated_tokens = at::cat(
-        {drafted.draft_tokens, at::zeros({requests, draft_slots - num_drafts}, drafted.draft_tokens.options())},
+        {drafted.draft_tokens, at::zeros({requests, max_decode_tokens - num_drafts}, drafted.draft_tokens.options())},
         1
     );
     generated_tokens.scatter_(1, accepted_counts.to(at::kLong).unsqueeze(1), verification.next_tokens.unsqueeze(1));
 
-    turn_draft_slots(table, request_ids, input_token_counts, kept_counts, draft_slots);
+    turn_step_blocks(table, request_ids, input_token_counts, kept_counts, max_decode_tokens);
 
     if (drafter != nullptr) {
         drafter->write_keys(b, output.draft_hidden, hidden_before, kept_counts, stream);
