@@ -1152,12 +1152,6 @@ block_cache::statistics_type shard_state::statistics() const {
     return this->manager.statistics();
 }
 
-struct shard::implementation_type {
-    event_loop loop;
-    std::thread thread;
-    std::unique_ptr<shard_state> state;
-};
-
 shard::shard(
     at::Device device,
     std::move_only_function<model_modules()> make_modules,
@@ -1167,70 +1161,66 @@ shard::shard(
     std::size_t block_capacity_bytes,
     block_store& store,
     retry_policy store_retry_policy
-)
-: implementation(std::make_unique<implementation_type>()) {
+) {
     std::promise<void> setup;
     std::future<void> setup_done = setup.get_future();
-    implementation_type& shared = *this->implementation;
-    this->implementation->thread = std::thread(
-        [&shared,
-         device,
-         make_modules = std::move(make_modules),
-         comm = std::move(comm),
-         shape,
-         stop_tokens = std::vector<std::int64_t>(stop_tokens.begin(), stop_tokens.end()),
-         block_capacity_bytes,
-         &store,
-         store_retry_policy,
-         setup = std::move(setup)]() mutable {
-            c10::cuda::CUDAGuard device_guard(device);
-            try {
-                const c10::cuda::CUDAStream compute_stream = c10::cuda::getStreamFromPool(false, device.index());
-                const c10::cuda::CUDAStream copy_stream = make_stream_other_than(compute_stream);
-                c10::cuda::CUDAStreamGuard stream_guard(compute_stream);
-                shared.state = std::make_unique<shard_state>(
-                    device,
-                    compute_stream,
-                    copy_stream,
-                    make_modules(),
-                    comm,
-                    shape,
-                    stop_tokens,
-                    block_capacity_bytes,
-                    store,
-                    store_retry_policy
-                );
-            } catch (...) {
-                setup.set_exception(std::current_exception());
-                return;
-            }
-            setup.set_value();
-            const std::exception_ptr panic = shared.loop.run();
-            if (panic != nullptr) {
-                std::rethrow_exception(panic);
-            }
-            shared.state.reset();
+    this->shard_thread = std::thread([this,
+                                      device,
+                                      make_modules = std::move(make_modules),
+                                      comm = std::move(comm),
+                                      shape,
+                                      stop_tokens = std::vector<std::int64_t>(stop_tokens.begin(), stop_tokens.end()),
+                                      block_capacity_bytes,
+                                      &store,
+                                      store_retry_policy,
+                                      setup = std::move(setup)]() mutable {
+        c10::cuda::CUDAGuard device_guard(device);
+        try {
+            const c10::cuda::CUDAStream compute_stream = c10::cuda::getStreamFromPool(false, device.index());
+            const c10::cuda::CUDAStream copy_stream = make_stream_other_than(compute_stream);
+            c10::cuda::CUDAStreamGuard stream_guard(compute_stream);
+            this->state = std::make_unique<shard_state>(
+                device,
+                compute_stream,
+                copy_stream,
+                make_modules(),
+                comm,
+                shape,
+                stop_tokens,
+                block_capacity_bytes,
+                store,
+                store_retry_policy
+            );
+        } catch (...) {
+            setup.set_exception(std::current_exception());
+            return;
         }
-    );
+        setup.set_value();
+        const std::exception_ptr panic = this->shard_loop.run();
+        if (panic != nullptr) {
+            std::rethrow_exception(panic);
+        }
+        this->state.reset();
+    });
     try {
         setup_done.get();
     } catch (...) {
-        this->implementation->thread.join();
+        this->shard_thread.join();
         throw;
     }
 }
 
 shard::~shard() {
-    this->implementation->loop.stop();
-    this->implementation->thread.join();
+    this->shard_loop.stop();
+    this->shard_thread.join();
 }
 
 event_loop& shard::loop() noexcept {
-    return this->implementation->loop;
+    return this->shard_loop;
 }
 
 std::span<const block_descriptor> shard::block_descriptors() const noexcept {
-    return this->implementation->state->block_descriptors();
+    return this->state->block_descriptors();
 }
 
 task<std::expected<
@@ -1242,32 +1232,32 @@ shard::add_request(
     const block_store::lease& lease,
     std::stop_token cancellation
 ) {
-    return this->implementation->state->add_request(request_slot, std::move(params), lease, std::move(cancellation));
+    return this->state->add_request(request_slot, std::move(params), lease, std::move(cancellation));
 }
 
 task<void> shard::start_request(std::uint32_t request_slot, std::uint32_t hot_page_count) {
-    return this->implementation->state->start_request(request_slot, hot_page_count);
+    return this->state->start_request(request_slot, hot_page_count);
 }
 
 task<std::vector<std::uint32_t>> shard::prepare(step_params params) {
-    return this->implementation->state->prepare(std::move(params));
+    return this->state->prepare(std::move(params));
 }
 
 task<step_output> shard::step(step_params params) {
-    return this->implementation->state->step(std::move(params));
+    return this->state->step(std::move(params));
 }
 
 task<std::expected<std::optional<state_record>, block_store::block_store_io_error>>
 shard::store_blocks(std::uint32_t request_slot) {
-    return this->implementation->state->store_blocks(request_slot);
+    return this->state->store_blocks(request_slot);
 }
 
 task<void> shard::remove_request(std::uint32_t request_slot) {
-    return this->implementation->state->remove_request(request_slot);
+    return this->state->remove_request(request_slot);
 }
 
 block_cache::statistics_type shard::statistics() const {
-    return this->implementation->state->statistics();
+    return this->state->statistics();
 }
 
 }  // namespace pulsarlm::core

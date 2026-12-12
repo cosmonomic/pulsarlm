@@ -23,34 +23,6 @@
 
 namespace pulsarlm::core {
 
-struct step_graph_set::implementation_type {
-    using graph_key = std::tuple<std::size_t, bool, bool>;  // size bucket, drafts, filters
-    using captured_step = std::pair<at::cuda::CUDAGraph, queue_step_output>;
-    /*!
-     * @brief A uint8 buffer and the queue_step_params whose tensors are parts of the buffer.
-     */
-    using params_buffer = std::pair<at::Tensor, queue_step_params>;
-
-    c10::cuda::CUDAStream stream;
-    at::Tensor stop_tokens;
-    std::size_t page_size;
-    std::size_t max_running_requests;
-    /*!
-     * @brief The number of layouts that are no recurrent state layout.
-     */
-    std::size_t page_layouts;
-    std::size_t recurrent_state_layouts;
-    /*!
-     * @brief The params of the graphs of each size bucket, on the GPU.
-     */
-    std::map<std::size_t, params_buffer> device_params;
-    std::map<graph_key, captured_step> graphs;
-    at::Tensor eviction_request_slot;
-    at::cuda::CUDAGraph eviction_graph;
-
-    params_buffer make_params_buffer(std::size_t size_bucket, at::TensorOptions options) const;
-};
-
 namespace {
 
 /*!
@@ -147,19 +119,16 @@ step_graph_set::step_graph_set(
     std::span<const block_descriptor> descriptors,
     c10::cuda::CUDAStream stream
 )
-: implementation(
-      std::make_unique<implementation_type>(
-          stream,
-          stop_tokens,
-          shape.page_size,
-          shape.max_running_requests,
-          descriptors.size() - count_recurrent_state_layouts(descriptors),
-          count_recurrent_state_layouts(descriptors),
-          std::map<std::size_t, implementation_type::params_buffer>(),
-          std::map<implementation_type::graph_key, implementation_type::captured_step>(),
-          at::empty({1}, at::device(table.tokens.device()).dtype(at::kInt))
-      )
-  ) {
+: stream(stream),
+  stop_tokens(stop_tokens),
+  page_size(shape.page_size),
+  max_running_requests(shape.max_running_requests),
+  page_layouts(descriptors.size() - count_recurrent_state_layouts(descriptors)),
+  recurrent_state_layouts(count_recurrent_state_layouts(descriptors)),
+  device_params(),
+  graphs(),
+  eviction_request_slot(at::empty({1}, at::device(table.tokens.device()).dtype(at::kInt))),
+  eviction_graph() {
     assert(shape.page_size >= 1);
     assert(shape.max_running_requests >= 1);
     if (comm.size() > 1) {
@@ -193,18 +162,15 @@ step_graph_set::step_graph_set(
 
     const std::vector<std::size_t> buckets = make_input_size_buckets(shape);
     for (auto bucket = buckets.rbegin(); bucket != buckets.rend(); bucket++) {
-        const queue_step_params& params = this->implementation->device_params
+        const queue_step_params& params = this->device_params
                                               .emplace(
                                                   *bucket,
-                                                  this->implementation
-                                                      ->make_params_buffer(*bucket, at::device(table.tokens.device()))
+                                                  this->make_params_buffer(*bucket, at::device(table.tokens.device()))
                                               )
                                               .first->second.second;
         for (const std::int64_t num_drafts : draft_counts) {
             for (const bool filters : {false, true}) {
-                implementation_type::captured_step& captured = this->implementation->graphs
-                                                                   .try_emplace({*bucket, num_drafts > 0, filters})
-                                                                   .first->second;
+                captured_step& captured = this->graphs.try_emplace({*bucket, num_drafts > 0, filters}).first->second;
                 try {
                     captured.first.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
                     captured.second = queue_step(
@@ -214,7 +180,7 @@ step_graph_set::step_graph_set(
                         head,
                         verifier,
                         drafter,
-                        this->implementation->stop_tokens,
+                        this->stop_tokens,
                         num_drafts,
                         filters,
                         stream
@@ -236,9 +202,9 @@ step_graph_set::step_graph_set(
         }
     }
     try {
-        this->implementation->eviction_graph.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
-        queue_eviction(table, this->implementation->eviction_request_slot, comm, stream);
-        this->implementation->eviction_graph.capture_end();
+        this->eviction_graph.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
+        queue_eviction(table, this->eviction_request_slot, comm, stream);
+        this->eviction_graph.capture_end();
     } catch (const std::exception& error) {
         end_abandoned_capture(stream);
         throw std::runtime_error(std::format("the capture of the eviction graph failed: {}", error.what()));
@@ -247,8 +213,8 @@ step_graph_set::step_graph_set(
 
 step_graph_set::~step_graph_set() = default;
 
-step_graph_set::implementation_type::params_buffer
-step_graph_set::implementation_type::make_params_buffer(std::size_t size_bucket, at::TensorOptions options) const {
+step_graph_set::params_buffer
+step_graph_set::make_params_buffer(std::size_t size_bucket, at::TensorOptions options) const {
     const std::size_t bucket_pages = (size_bucket + this->page_size - 1) / this->page_size;
     const params_part_sizes sizes{
         static_cast<std::int64_t>(this->max_running_requests),
@@ -262,30 +228,28 @@ step_graph_set::implementation_type::make_params_buffer(std::size_t size_bucket,
 }
 
 void step_graph_set::queue_eviction_graph(std::uint32_t request_slot) {
-    implementation_type& implementation = *this->implementation;
-    c10::cuda::CUDAStreamGuard guard(implementation.stream);
+    c10::cuda::CUDAStreamGuard guard(this->stream);
     at::Tensor host_request_slot = at::empty({1}, at::TensorOptions().dtype(at::kInt).pinned_memory(true));
     host_request_slot.data_ptr<std::int32_t>()[0] = static_cast<std::int32_t>(request_slot);
-    implementation.eviction_request_slot.copy_(host_request_slot, /*non_blocking=*/true);
-    implementation.eviction_graph.replay();
+    this->eviction_request_slot.copy_(host_request_slot, /*non_blocking=*/true);
+    this->eviction_graph.replay();
 }
 
 queue_step_output step_graph_set::queue_step_graph(const queue_step_graph_params& params) {
-    implementation_type& implementation = *this->implementation;
-    c10::cuda::CUDAStreamGuard guard(implementation.stream);
+    c10::cuda::CUDAStreamGuard guard(this->stream);
     std::size_t input_tokens = 0;
     for (const std::int32_t count : params.input_token_counts) {
         input_tokens += static_cast<std::size_t>(count);
     }
-    const auto bucket = implementation.device_params.lower_bound(input_tokens);
-    assert(bucket != implementation.device_params.end());
-    const auto graph = implementation.graphs.find({bucket->first, params.drafts, params.filters});
-    assert(graph != implementation.graphs.end());
+    const auto bucket = this->device_params.lower_bound(input_tokens);
+    assert(bucket != this->device_params.end());
+    const auto graph = this->graphs.find({bucket->first, params.drafts, params.filters});
+    assert(graph != this->graphs.end());
     assert(params.request_slots.size() == params.input_token_counts.size());
     assert(params.prefill_tokens.size() == input_tokens);
 
-    const auto scratch_request_slot = static_cast<std::int32_t>(implementation.max_running_requests);
-    const auto& [host_buffer, host_params] = implementation.make_params_buffer(
+    const auto scratch_request_slot = static_cast<std::int32_t>(this->max_running_requests);
+    const auto& [host_buffer, host_params] = this->make_params_buffer(
         bucket->first,
         at::TensorOptions().pinned_memory(true)
     );

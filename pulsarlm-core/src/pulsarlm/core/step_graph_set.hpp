@@ -1,11 +1,15 @@
 #pragma once
 
 #include <ATen/core/Tensor.h>
+#include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <map>
 #include <span>
+#include <tuple>
+#include <utility>
 
 #include "pulsarlm/core/draft_sampler.hpp"
 #include "pulsarlm/core/rejection_sampler.hpp"
@@ -124,8 +128,31 @@ class step_graph_set {
     void queue_eviction_graph(std::uint32_t request_slot);
 
   private:
-    struct implementation_type;
-    std::unique_ptr<implementation_type> implementation;
+    using graph_key = std::tuple<std::size_t, bool, bool>;  // size bucket, drafts, filters
+    using captured_step = std::pair<at::cuda::CUDAGraph, queue_step_output>;
+    /*!
+     * @brief A uint8 buffer and the queue_step_params whose tensors are parts of the buffer.
+     */
+    using params_buffer = std::pair<at::Tensor, queue_step_params>;
+
+    c10::cuda::CUDAStream stream;
+    at::Tensor stop_tokens;
+    std::size_t page_size;
+    std::size_t max_running_requests;
+    /*!
+     * @brief The number of layouts that are no recurrent state layout.
+     */
+    std::size_t page_layouts;
+    std::size_t recurrent_state_layouts;
+    /*!
+     * @brief The params of the graphs of each size bucket, on the GPU.
+     */
+    std::map<std::size_t, params_buffer> device_params;
+    std::map<graph_key, captured_step> graphs;
+    at::Tensor eviction_request_slot;
+    at::cuda::CUDAGraph eviction_graph;
+
+    params_buffer make_params_buffer(std::size_t size_bucket, at::TensorOptions options) const;
 };
 
 }  // namespace pulsarlm::core

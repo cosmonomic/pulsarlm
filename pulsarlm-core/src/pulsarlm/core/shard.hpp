@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -85,6 +86,8 @@ struct step_output {
      */
     std::vector<std::vector<std::int64_t>> generated_tokens;
 };
+
+class shard_state;
 
 /*!
  * @brief Everything of one GPU: the model, the request table, the step graphs and the blocks, on one thread.
@@ -253,8 +256,9 @@ class shard {
     block_cache::statistics_type statistics() const;
 
   private:
-    struct implementation_type;
-    std::unique_ptr<implementation_type> implementation;
+    event_loop shard_loop;
+    std::thread shard_thread;
+    std::unique_ptr<shard_state> state;
 };
 
 }  // namespace pulsarlm::core

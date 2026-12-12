@@ -6,12 +6,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -260,8 +262,112 @@ class block_manager {
     block_cache::statistics_type statistics() const;
 
   private:
-    struct implementation_type;
-    std::unique_ptr<implementation_type> implementation;
+    using ptr_type = block_cache::ptr_type;
+    /*!
+     * @brief The position of a layout in the descriptors, and the index of an entry in the list of that layout.
+     */
+    using entry_position_type = std::pair<std::size_t, std::size_t>;
+
+    /*!
+     * @brief The entries of one list of a request. Entry i consists of element i of each vector.
+     */
+    struct block_list_type {
+        std::vector<std::int64_t> block_ptrs;
+        std::vector<std::optional<block_key>> block_keys;
+        std::vector<std::optional<std::uint64_t>> pages;
+        /*!
+         * @brief Whether the store contains the block under its key, from a read or from a write of the manager.
+         */
+        std::vector<bool> stored;
+    };
+
+    struct request_type {
+        std::vector<block_list_type> lists;  // [layouts]
+        std::uint64_t complete_pages;
+        /*!
+         * @brief The page of the next block that allocate_blocks appends to the list of a page layout.
+         */
+        std::uint64_t next_page;
+        /*!
+         * @brief The pending page-end blocks of each call of allocate_blocks with the request that has no call
+         * of complete_step yet, in the order of the calls, one block for each recurrent state layout in the order of
+         * the descriptors, or none for a call whose step cannot end a page.
+         */
+        std::deque<std::vector<ptr_type>> open_steps;
+    };
+
+    std::vector<std::uint32_t> layout_ids;  // [layouts]
+    std::vector<std::size_t> layout_block_bytes;  // [layouts]
+    std::vector<std::size_t> page_layout_positions;
+    /*!
+     * @brief The positions of the layouts whose list has one block for every page of the request.
+     */
+    std::vector<std::size_t> every_page_layout_positions;
+    std::vector<std::size_t> recurrent_state_layout_positions;
+    std::vector<std::size_t> sliding_window_layout_positions;
+    std::vector<std::size_t> sliding_windows;  // [sliding window layouts]
+    std::size_t page_size;
+    std::size_t max_decode_tokens;
+    block_cache cache;
+    block_store& store;
+    c10::cuda::CUDAStream copy_stream;
+    retry_policy store_retry_policy;
+    std::unordered_map<request_id_type, request_type> requests;
+
+    std::size_t layout_position(std::uint32_t layout_id) const;
+    request_type& find_request(request_id_type request_id);
+    const request_type& find_request(request_id_type request_id) const;
+    void append_entry(
+        block_list_type& list,
+        ptr_type block,
+        const std::optional<block_key>& key,
+        const std::optional<std::uint64_t>& page,
+        bool stored
+    );
+    /*!
+     * @brief Gives the entry the key, marks the entry as not stored, and associates the key with the block of the
+     * entry in the cache when no other block has the key.
+     */
+    void set_key(block_list_type& list, std::size_t index, const block_key& key);
+    /*!
+     * @brief Removes from each list of a layout with one block per page every entry whose block kept_block_ptrs of
+     * the layout does not contain, releases the block of each removed entry, and releases the keys of the removed
+     * entries in lease.
+     */
+    void remove_entries(
+        request_type& request,
+        const block_store::lease& lease,
+        std::span<const std::vector<std::int64_t>> kept_block_ptrs
+    );
+    /*!
+     * @brief Removes the first dropped_block_counts[w] entries from the list of each sliding window layout w,
+     * releases the block of each removed entry, and releases the keys of the removed entries in lease.
+     */
+    void remove_front_entries(
+        request_type& request,
+        const block_store::lease& lease,
+        std::span<const std::uint32_t> dropped_block_counts
+    );
+    /*!
+     * @brief Releases every block of the request and erases the request.
+     */
+    void discard_request(request_id_type request_id);
+    /*!
+     * @brief Appends the hot blocks of the pages of page_digests, which start at the page first_page, to the lists of
+     * the request, up to the first page for which a layout with one block per page has no hot block.
+     * @return The number of pages whose blocks the request took.
+     */
+    std::uint32_t take_hot_pages(request_type& request, std::uint64_t first_page, std::span<const digest> page_digests);
+    /*!
+     * @brief Whether the request, which has taken hot pages after the page first_page, has the blocks to start at
+     * page_count pages after the page first_page.
+     */
+    bool can_start(const request_type& request, std::uint64_t first_page, std::uint64_t page_count) const;
+    /*!
+     * @return The first page that ends after token_count minus window, which is the first page that an input token
+     * at the history position token_count can attend in a sliding window layout with window tokens.
+     */
+    std::uint64_t first_window_page(std::uint64_t token_count, std::size_t window) const;
 };
 
 }  // namespace pulsarlm::core
