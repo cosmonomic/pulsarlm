@@ -27,7 +27,7 @@ namespace pulsarlm::core {
  * The call changes nothing for the other requests and for the layouts of another kind than kv. The call reads
  * nothing on the host, so a CUDA graph can capture it.
  *
- * @param change The change of the step on the GPU of table.
+ * @param params The params of the step on the GPU of table.
  * @param b The batch that make_batch returned for the step.
  * @param output What the model returned for b.
  * @param kept_counts int32 [max_running_requests] on the GPU of table, the number of input tokens of each request
@@ -37,7 +37,7 @@ namespace pulsarlm::core {
  */
 void accumulate_mass(
     request_table& table,
-    const step_change& change,
+    const queue_step_params& params,
     const batch& b,
     const model_output& output,
     const at::Tensor& kept_counts,

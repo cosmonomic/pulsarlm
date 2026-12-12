@@ -88,8 +88,8 @@ static_assert(std::is_trivially_copyable_v<request_params>);
  * of the request until its last step completes. The scratch request slot is the request slot
  * shape.max_running_requests, which the entries of a step without a request name, so that the graph of a step reads and
  * writes them without a mask. The contents of the scratch request slot have no meaning. The host writes params once
- * when the request starts, and writes the block fields through the change of a step. The GPU writes the other fields
- * inside the graph of a step, after the host has set them once when the request starts.
+ * when the request starts, and adds blocks to the block fields through the params of a step. The graph of a step
+ * writes every field but params, after the host has set the fields once when the request starts.
  *
  * A table can move and cannot be copied.
  */
@@ -196,6 +196,11 @@ struct request_table {
      * shard never changes this tensor.
      */
     at::Tensor sliding_window_layouts;  // int64 [sliding window layouts]
+    /*!
+     * @brief The number of tokens of the window of each sliding window layout, in the order of
+     * sliding_window_layouts. The shard never changes this tensor.
+     */
+    at::Tensor sliding_window_sizes;  // int64 [sliding window layouts]
     /*!
      * @brief The kind of each layout, which is the index of the alternative of its descriptor in block_descriptor.
      * The shard never changes this tensor.

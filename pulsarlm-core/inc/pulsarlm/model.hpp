@@ -47,16 +47,19 @@ struct kv_block_descriptor {
 };
 
 /*!
- * @brief A layout of blocks that contain one page each, where each input token attends only to the last window
+ * @brief A layout of blocks that contain one page each, where each input token attends only to the last window_size
  * positions.
  *
- * The engine releases a block once the history position of the request is at least the end of the block plus the
- * window.
+ * The engine releases a block once the history position of the request is at least the end of the block plus
+ * window_size.
  */
 struct sliding_window_block_descriptor {
     std::size_t bytes;
     std::uint32_t layout_id;
-    std::size_t window;
+    /*!
+     * @brief The number of positions that an input token attends, which includes the position of the input token.
+     */
+    std::size_t window_size;
 };
 
 /*!
@@ -230,9 +233,9 @@ struct model_output {
      * The segment of kv layout d starts at batch::sequence_mass_offsets[d, 0] and is [blocks of d, max_decode_tokens,
      * query_heads of d], and its blocks are in the order of sequence_offsets. A layout of another kind has no segment.
      * Column j contains the mass from input token j of a request with at most max_decode_tokens input tokens. For a
-     * request with more input tokens, the mass from all input tokens adds into column 0. When every input token of a
-     * request has the mass weight 0, the rows of the request have undefined contents. The tensor has padding at the
-     * end.
+     * request with more input tokens, the mass from all input tokens adds into column 0. A block after the page of the last input token of
+     * a request has the mass 0. When every input token of a request has the mass weight 0, the rows of the request
+     * have undefined contents. The tensor has padding at the end.
      */
     at::Tensor sequence_mass;  // fp32 [mass elements]
     /*!

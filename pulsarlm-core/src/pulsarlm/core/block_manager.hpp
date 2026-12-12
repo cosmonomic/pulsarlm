@@ -30,8 +30,9 @@ namespace pulsarlm::core {
  * the transfer of blocks between the GPU and the block store.
  *
  * A request has one list of blocks for each layout. The list of a layout with one block per page contains the blocks of
- * the pages of the request in the order of the pages. The list of a sliding window layout contains only the blocks of
- * the pages that an input token of the request can still attend. The list of a recurrent state layout contains the
+ * the pages of the request in the order of the pages. The list of a sliding window layout contains the blocks of the
+ * pages that an input token of the request can still attend, and the blocks that a step removed from the list of the
+ * GPU until complete_step for that step. The list of a recurrent state layout contains the
  * step blocks of the request, followed by the block of the state at the end of the latest complete page when the
  * request has a complete page. Every block of a list has one reference in the block cache, from the call that adds the
  * block until the call that removes the block from the list or remove_request. A block that the manager removes from a
@@ -162,7 +163,9 @@ class block_manager {
      * @brief Allocates the blocks that each request can need for one step. For every layout with one block per page
      * and every sliding window layout, the call appends the blocks of the pages that the request does not have yet,
      * up to the page of the token at history_position_bounds[i] plus input_token_counts[i] minus 1. For every
-     * recurrent state layout, the call allocates one pending page-end block.
+     * recurrent state layout, the call allocates one pending page-end block when an input token of the step can end
+     * a page, which is when history_position_bounds[i] plus input_token_counts[i] reaches the end of a page after
+     * the pages whose digests complete_step has received for the request.
      *
      * A block that the step does not write stays in the list of the request as the block of a later page.
      *
