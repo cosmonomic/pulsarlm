@@ -30,6 +30,11 @@ constexpr std::int64_t max_decode_tokens = 3;
 constexpr std::int64_t layouts = 3;
 constexpr double no_threshold = -std::numeric_limits<double>::infinity();
 const std::vector<std::int32_t> idle_block_counts{2, 1, 2};
+/*!
+ * @brief The distance from the history position of a prefill chunk to its prefill end position, which no chunk of the
+ * tests reaches.
+ */
+constexpr std::uint64_t prefill_end_distance = 1000;
 
 engine_shape make_shape(std::size_t max_context_window) {
     return engine_shape{
@@ -268,13 +273,23 @@ class mass_setup {
     }
 
   private:
+    /*!
+     * @brief Writes the history position and the params of request. A request that reads its token of the table has
+     * the prefill end position at its history position, and a prefill chunk has it after every token of its steps.
+     */
     void write_policy(const mass_request& request) {
         const std::int32_t request_id = request.request_id;
         this->table.history_positions[request_id].fill_(request.history_position);
-        this->table.cycle_tokens[request_id].fill_(request.cycle_tokens);
-        this->table.mass_tokens[request_id].fill_(request.mass_tokens);
-        this->table.threshold_quantiles[request_id].fill_(request.threshold_quantile);
-        this->table.attention_mass_decays[request_id].fill_(request.decay);
+        const auto history_position = static_cast<std::uint64_t>(request.history_position);
+        request_params params = make_greedy_params(
+            request.reads_table_token ? history_position : history_position + prefill_end_distance,
+            100
+        );
+        params.cycle_tokens = static_cast<std::uint64_t>(request.cycle_tokens);
+        params.mass_tokens = static_cast<std::uint64_t>(request.mass_tokens);
+        params.threshold_quantile = request.threshold_quantile;
+        params.attention_mass_decay = request.decay;
+        upload_request_params(this->table, static_cast<std::uint32_t>(request_id), params);
     }
 
     void write_block_counts(std::int32_t request_id, const std::vector<std::int32_t>& block_counts) {
@@ -320,9 +335,6 @@ class mass_setup {
             const auto row = static_cast<std::int64_t>(r);
             this->change.request_ids[row].fill_(request.request_id);
             this->change.input_token_counts[row].fill_(request.input_tokens);
-            this->change.reads_table_tokens[row].fill_(request.reads_table_token);
-            this->change.drafts[row].fill_(request.reads_table_token && request.input_tokens > 1);
-            this->change.generates[row].fill_(true);
             this->change.written_block_counts[row].fill_(1);
             kept[r] = request.kept_tokens;
         }

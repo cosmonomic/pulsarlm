@@ -1,6 +1,7 @@
 #include "pulsarlm/core/step.hpp"
 
 #include "pulsarlm/core/cuda_fixtures.hpp"
+#include "pulsarlm/core/request_params_fixtures.hpp"
 #include "pulsarlm/core/request_table.hpp"
 
 #include <ATen/ATen.h>
@@ -46,11 +47,6 @@ const std::vector<std::int64_t> layout_offsets{0, 4, 8, 12};
 template <typename element_type> std::vector<element_type> host_copy(const at::Tensor& tensor) {
     const at::Tensor host = tensor.cpu().contiguous();
     return std::vector<element_type>(host.data_ptr<element_type>(), host.data_ptr<element_type>() + host.numel());
-}
-
-std::vector<bool> host_flags(const at::Tensor& tensor) {
-    const std::vector<std::uint8_t> bytes = host_copy<std::uint8_t>(tensor.to(at::kByte));
-    return std::vector<bool>(bytes.begin(), bytes.end());
 }
 
 template <typename element_type> std::vector<element_type> first_entries(const at::Tensor& tensor, std::int64_t count) {
@@ -118,15 +114,10 @@ void write_requests(
     const step_change& change,
     const std::vector<std::int32_t>& request_ids,
     const std::vector<std::int32_t>& input_token_counts,
-    const std::vector<std::uint8_t>& reads_table_tokens,
-    const std::vector<std::uint8_t>& drafts,
     const std::vector<std::int32_t>& written_block_counts
 ) {
     assign(change.request_ids, request_ids);
     assign(change.input_token_counts, input_token_counts);
-    assign(change.reads_table_tokens, reads_table_tokens);
-    assign(change.drafts, drafts);
-    change.generates.fill_(true);
     assign(change.written_block_counts, written_block_counts);
 }
 
@@ -221,14 +212,10 @@ batch make_reference_batch(const request_table& table, const step_change& change
     const std::vector<std::int64_t> rope_positions = host_copy<std::int64_t>(table.rope_positions);
     const std::vector<std::int32_t> offsets = host_copy<std::int32_t>(table.layout_offsets);
     const std::vector<std::int64_t> mass_widths = host_copy<std::int64_t>(table.layout_mass_widths);
-    const std::vector<std::int64_t> cycle_tokens = host_copy<std::int64_t>(table.cycle_tokens);
-    const std::vector<std::int64_t> mass_tokens = host_copy<std::int64_t>(table.mass_tokens);
-    const std::vector<double> threshold_quantiles = host_copy<double>(table.threshold_quantiles);
-    const std::vector<double> attention_mass_decays = host_copy<double>(table.attention_mass_decays);
+    const std::vector<request_params> params = download_request_params(table);
 
     const std::vector<std::int32_t> request_ids = host_copy<std::int32_t>(change.request_ids);
     const std::vector<std::int32_t> input_token_counts = host_copy<std::int32_t>(change.input_token_counts);
-    const std::vector<bool> reads_table_tokens = host_flags(change.reads_table_tokens);
     const std::vector<std::int64_t> prefill_tokens = host_copy<std::int64_t>(change.prefill_tokens);
     const std::vector<std::int32_t> written_block_counts = host_copy<std::int32_t>(change.written_block_counts);
 
@@ -239,9 +226,14 @@ batch make_reference_batch(const request_table& table, const step_change& change
 
     std::vector<std::int64_t> request_history_positions;
     std::vector<std::int64_t> request_rope_positions;
+    std::vector<bool> reads_table_tokens;
     for (std::int64_t r = 0; r < requests; r++) {
-        request_history_positions.push_back(history_positions[request_ids[r]]);
+        const std::int64_t history_position = history_positions[request_ids[r]];
+        request_history_positions.push_back(history_position);
         request_rope_positions.push_back(rope_positions[request_ids[r]]);
+        reads_table_tokens.push_back(
+            history_position >= static_cast<std::int64_t>(params[request_ids[r]].prefill_end_position)
+        );
     }
 
     std::vector<std::int64_t> request_token_ids;
@@ -264,11 +256,11 @@ batch make_reference_batch(const request_table& table, const step_change& change
         const std::int64_t request_id = request_ids[r];
         const std::int64_t n = input_token_counts[r];
         const std::int64_t h = history_positions[request_id];
-        const std::int64_t c = cycle_tokens[request_id];
-        const std::int64_t window_start = (h / c + 1) * c - mass_tokens[request_id];
-        const double a = attention_mass_decays[request_id];
+        const auto c = static_cast<std::int64_t>(params[request_id].cycle_tokens);
+        const std::int64_t window_start = (h / c + 1) * c - static_cast<std::int64_t>(params[request_id].mass_tokens);
+        const double a = params[request_id].attention_mass_decay;
         if (p >= request_offsets[requests] ||
-            threshold_quantiles[request_id] == -std::numeric_limits<double>::infinity() || h + i < window_start) {
+            params[request_id].threshold_quantile == -std::numeric_limits<double>::infinity() || h + i < window_start) {
             request_mass_weights.push_back(0.0F);
         } else if (reads_table_tokens[r]) {
             request_mass_weights.push_back(1.0F);
@@ -422,12 +414,15 @@ request_table make_step_table() {
     assign(table.history_positions, std::vector<std::int64_t>{10, 20, 30, 0});
     assign(table.rope_positions, std::vector<std::int64_t>{11, 21, 31, 0});
     assign(table.tokens, std::vector<std::int64_t>{100, 101, 102, 0});
+    upload_request_params(table, 0, make_greedy_params(10, 100));
+    upload_request_params(table, 1, make_greedy_params(20, 100));
+    upload_request_params(table, 2, make_greedy_params(40, 100));
     return table;
 }
 
 step_change make_step_change_of_three_requests() {
     step_change change = make_padding_change();
-    write_requests(change, {2, 0, 1}, {5, 1, 2}, {0, 1, 1}, {0, 0, 1}, {2, 1, 1});
+    write_requests(change, {2, 0, 1}, {5, 1, 2}, {2, 1, 1});
     assign(change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 0, 0, 0});
     return change;
 }
@@ -437,16 +432,18 @@ step_change make_step_change_of_three_requests() {
  * cycle_tokens tokens, a mass window of mass_tokens tokens and the decay a.
  */
 void set_mass_policy(
-    const request_table& table,
-    std::int64_t request_id,
-    std::int64_t cycle_tokens,
-    std::int64_t mass_tokens,
+    request_table& table,
+    std::uint32_t request_id,
+    std::uint64_t cycle_tokens,
+    std::uint64_t mass_tokens,
     double a
 ) {
-    table.cycle_tokens[request_id].fill_(cycle_tokens);
-    table.mass_tokens[request_id].fill_(mass_tokens);
-    table.threshold_quantiles[request_id].fill_(0.0);
-    table.attention_mass_decays[request_id].fill_(a);
+    request_params params = download_request_params(table)[request_id];
+    params.cycle_tokens = cycle_tokens;
+    params.mass_tokens = mass_tokens;
+    params.threshold_quantile = 0.0;
+    params.attention_mass_decay = a;
+    upload_request_params(table, request_id, params);
 }
 
 /*!
@@ -455,7 +452,7 @@ void set_mass_policy(
  */
 step_change make_prefill_chunk_of_request_2() {
     step_change change = make_padding_change();
-    write_requests(change, {2, scratch_request_id, scratch_request_id}, {5, 0, 0}, {0, 0, 0}, {0, 0, 0}, {2, 0, 0});
+    write_requests(change, {2, scratch_request_id, scratch_request_id}, {5, 0, 0}, {2, 0, 0});
     assign(change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 0, 0, 0});
     return change;
 }
@@ -466,14 +463,7 @@ step_change make_prefill_chunk_of_request_2() {
  */
 step_change make_table_token_request_1(std::int32_t input_tokens) {
     step_change change = make_padding_change();
-    write_requests(
-        change,
-        {1, scratch_request_id, scratch_request_id},
-        {input_tokens, 0, 0},
-        {1, 0, 0},
-        {input_tokens > 1 ? std::uint8_t{1} : std::uint8_t{0}, 0, 0},
-        {1, 0, 0}
-    );
+    write_requests(change, {1, scratch_request_id, scratch_request_id}, {input_tokens, 0, 0}, {1, 0, 0});
     return change;
 }
 
@@ -906,7 +896,7 @@ TEST_CASE("the batch of a step with a prefill chunk, a decode and a verify equal
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const request_table table = make_step_table();
+    request_table table = make_step_table();
     const step_change change = make_step_change_of_three_requests();
 
     const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
@@ -933,7 +923,7 @@ TEST_CASE("the batch lists the blocks of each layout and request in step order")
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const request_table table = make_step_table();
+    request_table table = make_step_table();
     const step_change change = make_step_change_of_three_requests();
 
     const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
@@ -957,9 +947,9 @@ TEST_CASE("a step with fewer requests than max_running_requests gives the missin
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const request_table table = make_step_table();
+    request_table table = make_step_table();
     const step_change change = make_padding_change();
-    write_requests(change, {1, scratch_request_id, scratch_request_id}, {1, 0, 0}, {1, 0, 0}, {0, 0, 0}, {1, 0, 0});
+    write_requests(change, {1, scratch_request_id, scratch_request_id}, {1, 0, 0}, {1, 0, 0});
 
     const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
 
@@ -979,7 +969,7 @@ TEST_CASE("the batch after an applied change of a step contains the appended blo
     request_table table = make_step_table();
     const step_change change = make_padding_change();
     write_appended_blocks(change, {1}, {0}, {0}, {7777});
-    write_requests(change, {1, scratch_request_id, scratch_request_id}, {1, 0, 0}, {1, 0, 0}, {0, 0, 0}, {1, 0, 0});
+    write_requests(change, {1, scratch_request_id, scratch_request_id}, {1, 0, 0}, {1, 0, 0});
 
     apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
     const batch step_batch = make_batch(table, change, c10::cuda::getCurrentCUDAStream());
@@ -998,7 +988,7 @@ TEST_CASE("every input token of a prefill chunk inside the mass window has its d
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const request_table table = make_step_table();
+    request_table table = make_step_table();
     set_mass_policy(table, 2, 40, 16, 0.25);
 
     const std::vector<float> weights = mass_weights(table, make_prefill_chunk_of_request_2());
@@ -1013,7 +1003,7 @@ TEST_CASE("a prefill chunk that contains the window start has weight 0 before it
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const request_table table = make_step_table();
+    request_table table = make_step_table();
     set_mass_policy(table, 2, 35, 3, 0.25);
 
     const std::vector<float> weights = mass_weights(table, make_prefill_chunk_of_request_2());
@@ -1029,7 +1019,7 @@ TEST_CASE("a prefill chunk before the window start has weight 0") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const request_table table = make_step_table();
+    request_table table = make_step_table();
     set_mass_policy(table, 2, 40, 5, 0.25);
 
     const std::vector<float> weights = mass_weights(table, make_prefill_chunk_of_request_2());
@@ -1041,7 +1031,7 @@ TEST_CASE("a request that reads its token of the table has weight 1 inside the m
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const request_table table = make_step_table();
+    request_table table = make_step_table();
 
     SECTION("without drafts, inside the mass window") {
         set_mass_policy(table, 1, 24, 8, 0.25);
@@ -1078,7 +1068,7 @@ TEST_CASE("a mass window of a whole cycle gives every input token of the cycle i
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const request_table table = make_step_table();
+    request_table table = make_step_table();
     table.history_positions[2].fill_(32);
     set_mass_policy(table, 2, 8, 8, 0.5);
 
@@ -1093,7 +1083,7 @@ TEST_CASE("the requests of one step have the weights of their own policies") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const request_table table = make_step_table();
+    request_table table = make_step_table();
     set_mass_policy(table, 2, 40, 16, 0.25);
     set_mass_policy(table, 1, 24, 3, 0.125);
     set_mass_policy(table, 0, 16, 8, 0.5);

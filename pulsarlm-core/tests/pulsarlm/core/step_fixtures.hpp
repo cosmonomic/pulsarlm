@@ -3,13 +3,16 @@
 #include "pulsarlm/communicator.hpp"
 #include "pulsarlm/core/draft_sampler.hpp"
 #include "pulsarlm/core/rejection_sampler.hpp"
+#include "pulsarlm/core/request_params_fixtures.hpp"
 #include "pulsarlm/core/request_table.hpp"
 #include "pulsarlm/engine_shape.hpp"
 #include "pulsarlm/model.hpp"
 
 #include <ATen/ATen.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime_api.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -345,32 +348,31 @@ template <typename element_type> std::vector<element_type> host_copy(const at::T
 }
 
 /*!
- * @return A table on target whose tensors contain the values of the tensors of table.
+ * @return A table on target whose tensors contain the values of the tensors of table. When target is a GPU, the params
+ * of the table on target contain the values of table.params. Otherwise the table on target has no params.
  */
 inline request_table copy_table(const request_table& table, at::Device target) {
     const auto copy = [target](const at::Tensor& field) { return field.to(target, false, true); };
+    device_array<request_params> params;
+    if (target.is_cuda()) {
+        params = device_array<request_params>(target, table.params.size());
+        C10_CUDA_CHECK(cudaMemcpyAsync(
+            params.data(),
+            table.params.data(),
+            table.params.size() * sizeof(request_params),
+            cudaMemcpyDeviceToDevice,
+            c10::cuda::getCurrentCUDAStream().stream()
+        ));
+    }
     return request_table{
+        .params = std::move(params),
         .block_ptrs = copy(table.block_ptrs),
         .block_rope_positions = copy(table.block_rope_positions),
         .block_counts = copy(table.block_counts),
-        .temperatures = copy(table.temperatures),
-        .top_k = copy(table.top_k),
-        .top_p = copy(table.top_p),
-        .seeds = copy(table.seeds),
-        .cycle_tokens = copy(table.cycle_tokens),
-        .mass_tokens = copy(table.mass_tokens),
-        .sink_pages = copy(table.sink_pages),
-        .working_pages = copy(table.working_pages),
-        .capacity_pages = copy(table.capacity_pages),
-        .threshold_quantiles = copy(table.threshold_quantiles),
-        .min_samples = copy(table.min_samples),
-        .attention_mass_decays = copy(table.attention_mass_decays),
         .tokens = copy(table.tokens),
         .draft_hidden = copy(table.draft_hidden),
         .history_positions = copy(table.history_positions),
         .rope_positions = copy(table.rope_positions),
-        .draw_counts = copy(table.draw_counts),
-        .remaining_tokens = copy(table.remaining_tokens),
         .mass_sums = copy(table.mass_sums),
         .mass_norms = copy(table.mass_norms),
         .density_counts = copy(table.density_counts),
@@ -403,24 +405,10 @@ inline std::vector<at::Tensor> table_fields(const request_table& table) {
         table.block_ptrs,
         table.block_rope_positions,
         table.block_counts,
-        table.temperatures,
-        table.top_k,
-        table.top_p,
-        table.seeds,
-        table.cycle_tokens,
-        table.mass_tokens,
-        table.sink_pages,
-        table.working_pages,
-        table.capacity_pages,
-        table.threshold_quantiles,
-        table.min_samples,
-        table.attention_mass_decays,
         table.tokens,
         table.draft_hidden,
         table.history_positions,
         table.rope_positions,
-        table.draw_counts,
-        table.remaining_tokens,
         table.mass_sums,
         table.mass_norms,
         table.density_counts,
@@ -442,8 +430,8 @@ inline std::vector<at::Tensor> table_fields(const request_table& table) {
 }
 
 /*!
- * @return Whether every value of first that is no tensor equals the same value of second, and every tensor of first
- * has the bytes of the same tensor of second.
+ * @return Whether every value of first that is no tensor equals the same value of second, every tensor of first has the
+ * bytes of the same tensor of second, and the params of first equal the params of second.
  */
 inline bool bitwise_equal_tables(const request_table& first, const request_table& second) {
     if (first.max_decode_tokens != second.max_decode_tokens || first.page_size != second.page_size ||
@@ -459,7 +447,7 @@ inline bool bitwise_equal_tables(const request_table& first, const request_table
             return false;
         }
     }
-    return true;
+    return equal_request_params(download_request_params(first), download_request_params(second));
 }
 
 /*!

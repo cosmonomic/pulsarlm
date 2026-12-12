@@ -6,6 +6,7 @@
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <catch2/catch_test_macros.hpp>
+#include <cuda_runtime_api.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -47,22 +48,10 @@ std::vector<at::Tensor> fields_that_start_as_zero(const request_table& table) {
         table.block_ptrs,
         table.block_rope_positions,
         table.block_counts,
-        table.temperatures,
-        table.top_k,
-        table.top_p,
-        table.seeds,
         table.tokens,
         table.draft_hidden,
         table.history_positions,
         table.rope_positions,
-        table.draw_counts,
-        table.remaining_tokens,
-        table.mass_tokens,
-        table.sink_pages,
-        table.working_pages,
-        table.capacity_pages,
-        table.min_samples,
-        table.attention_mass_decays,
         table.mass_sums,
         table.mass_norms,
         table.density_counts,
@@ -71,6 +60,47 @@ std::vector<at::Tensor> fields_that_start_as_zero(const request_table& table) {
         table.score_counts,
         table.score_means,
         table.score_m2s,
+    };
+}
+
+/*!
+ * @brief Params with a different value in every field than the params of a new table and than second_written_params.
+ */
+request_params first_written_params() {
+    return request_params{
+        .temperature = 0.5F,
+        .top_p = 0.75F,
+        .top_k = 40,
+        .seed = 123'456'789'012,
+        .prefill_end_position = 17,
+        .max_generated_tokens = 300,
+        .cycle_tokens = 64,
+        .mass_tokens = 32,
+        .min_samples = 5,
+        .threshold_quantile = -1.25,
+        .attention_mass_decay = 0.125,
+        .sink_pages = 1,
+        .working_pages = 4,
+        .capacity_pages = 9,
+    };
+}
+
+request_params second_written_params() {
+    return request_params{
+        .temperature = 1.5F,
+        .top_p = 0.25F,
+        .top_k = 7,
+        .seed = 99,
+        .prefill_end_position = 4'096,
+        .max_generated_tokens = 12,
+        .cycle_tokens = 128,
+        .mass_tokens = 16,
+        .min_samples = 2,
+        .threshold_quantile = 0.5,
+        .attention_mass_decay = 0.75,
+        .sink_pages = 3,
+        .working_pages = 8,
+        .capacity_pages = 0,
     };
 }
 
@@ -190,19 +220,14 @@ TEST_CASE("the table has one row per request id, one scratch row and the columns
     const std::vector<block_descriptor> descriptors = make_descriptors();
     const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
 
+    REQUIRE(table.params.size() == 5);
     REQUIRE((table.block_ptrs.sizes() == at::IntArrayRef{5, 23}));
     REQUIRE((table.block_rope_positions.sizes() == at::IntArrayRef{5, 23}));
     REQUIRE((table.block_counts.sizes() == at::IntArrayRef{5, 4}));
-    REQUIRE((table.temperatures.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.top_k.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.top_p.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.seeds.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.tokens.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.draft_hidden.sizes() == at::IntArrayRef{5, 11}));
     REQUIRE((table.history_positions.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.rope_positions.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.draw_counts.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.remaining_tokens.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.layout_offsets.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.layout_mass_widths.sizes() == at::IntArrayRef{4, 2}));
     REQUIRE((table.recurrent_layout_offsets.sizes() == at::IntArrayRef{1}));
@@ -210,16 +235,10 @@ TEST_CASE("the table has one row per request id, one scratch row and the columns
     REQUIRE(table.block_ptrs.scalar_type() == at::kLong);
     REQUIRE(table.block_rope_positions.scalar_type() == at::kInt);
     REQUIRE(table.block_counts.scalar_type() == at::kInt);
-    REQUIRE(table.temperatures.scalar_type() == at::kFloat);
-    REQUIRE(table.top_k.scalar_type() == at::kLong);
-    REQUIRE(table.top_p.scalar_type() == at::kFloat);
-    REQUIRE(table.seeds.scalar_type() == at::kLong);
     REQUIRE(table.tokens.scalar_type() == at::kLong);
     REQUIRE(table.draft_hidden.scalar_type() == at::kHalf);
     REQUIRE(table.history_positions.scalar_type() == at::kLong);
     REQUIRE(table.rope_positions.scalar_type() == at::kLong);
-    REQUIRE(table.draw_counts.scalar_type() == at::kLong);
-    REQUIRE(table.remaining_tokens.scalar_type() == at::kLong);
     REQUIRE(table.layout_offsets.scalar_type() == at::kInt);
     REQUIRE(table.layout_mass_widths.scalar_type() == at::kLong);
     REQUIRE(table.recurrent_layout_offsets.scalar_type() == at::kLong);
@@ -303,8 +322,10 @@ TEST_CASE("every tensor of the table is on the device of the shard") {
     for (const at::Tensor& field : fields_that_start_as_zero(table)) {
         REQUIRE(field.device() == device);
     }
-    REQUIRE(table.cycle_tokens.device() == device);
-    REQUIRE(table.threshold_quantiles.device() == device);
+    cudaPointerAttributes attributes{};
+    REQUIRE(cudaPointerGetAttributes(&attributes, table.params.data()) == cudaSuccess);
+    REQUIRE(attributes.type == cudaMemoryTypeDevice);
+    REQUIRE(attributes.device == device.index());
     REQUIRE(table.layout_offsets.device() == device);
     REQUIRE(table.layout_mass_widths.device() == device);
     REQUIRE(table.layout_mass_offsets.device() == device);
@@ -333,14 +354,6 @@ TEST_CASE("the eviction fields have the shapes of the kv layouts and their dtype
     const std::vector<block_descriptor> descriptors = make_two_kv_descriptors();
     const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
 
-    REQUIRE((table.cycle_tokens.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.mass_tokens.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.sink_pages.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.working_pages.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.capacity_pages.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.threshold_quantiles.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.min_samples.sizes() == at::IntArrayRef{5}));
-    REQUIRE((table.attention_mass_decays.sizes() == at::IntArrayRef{5}));
     REQUIRE((table.mass_sums.sizes() == at::IntArrayRef{5, 35}));
     REQUIRE((table.mass_norms.sizes() == at::IntArrayRef{5, 14}));
     REQUIRE((table.density_counts.sizes() == at::IntArrayRef{5, 2}));
@@ -352,14 +365,6 @@ TEST_CASE("the eviction fields have the shapes of the kv layouts and their dtype
     REQUIRE((table.layout_mass_offsets.sizes() == at::IntArrayRef{4, 2}));
     REQUIRE((table.layout_head_offsets.sizes() == at::IntArrayRef{4}));
 
-    REQUIRE(table.cycle_tokens.scalar_type() == at::kLong);
-    REQUIRE(table.mass_tokens.scalar_type() == at::kLong);
-    REQUIRE(table.sink_pages.scalar_type() == at::kInt);
-    REQUIRE(table.working_pages.scalar_type() == at::kInt);
-    REQUIRE(table.capacity_pages.scalar_type() == at::kInt);
-    REQUIRE(table.threshold_quantiles.scalar_type() == at::kDouble);
-    REQUIRE(table.min_samples.scalar_type() == at::kLong);
-    REQUIRE(table.attention_mass_decays.scalar_type() == at::kDouble);
     REQUIRE(table.mass_sums.scalar_type() == at::kFloat);
     REQUIRE(table.mass_norms.scalar_type() == at::kFloat);
     REQUIRE(table.density_counts.scalar_type() == at::kLong);
@@ -372,18 +377,148 @@ TEST_CASE("the eviction fields have the shapes of the kv layouts and their dtype
     REQUIRE(table.layout_head_offsets.scalar_type() == at::kLong);
 }
 
-TEST_CASE("a new table has no threshold, cycles of one token and 0 in every other eviction field") {
+TEST_CASE("the params of every request slot of a new table have no threshold, cycles of one token and 0 elsewhere") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     const std::vector<block_descriptor> descriptors = make_two_kv_descriptors();
     const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
 
-    REQUIRE(at::all(table.threshold_quantiles == -std::numeric_limits<double>::infinity()).item<bool>());
-    REQUIRE(at::all(table.cycle_tokens == 1).item<bool>());
-    for (const at::Tensor& field : fields_that_start_as_zero(table)) {
-        REQUIRE_FALSE(at::any(field != 0).item<bool>());
+    const std::vector<request_params> params = download_request_params(table);
+
+    REQUIRE(params.size() == 5);
+    for (const request_params& slot_params : params) {
+        REQUIRE(slot_params.temperature == 0.0F);
+        REQUIRE(slot_params.top_p == 0.0F);
+        REQUIRE(slot_params.top_k == 0);
+        REQUIRE(slot_params.seed == 0);
+        REQUIRE(slot_params.prefill_end_position == 0);
+        REQUIRE(slot_params.max_generated_tokens == 0);
+        REQUIRE(slot_params.cycle_tokens == 1);
+        REQUIRE(slot_params.mass_tokens == 0);
+        REQUIRE(slot_params.min_samples == 0);
+        REQUIRE(slot_params.threshold_quantile == -std::numeric_limits<double>::infinity());
+        REQUIRE(slot_params.attention_mass_decay == 0.0);
+        REQUIRE(slot_params.sink_pages == 0);
+        REQUIRE(slot_params.working_pages == 0);
+        REQUIRE(slot_params.capacity_pages == 0);
     }
+}
+
+TEST_CASE("write_request_params writes the params of two request slots and changes no other request slot") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_two_kv_descriptors();
+    request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
+    const std::vector<request_params> params_before = download_request_params(table);
+
+    upload_request_params(table, 1, first_written_params());
+    upload_request_params(table, 3, second_written_params());
+
+    std::vector<request_params> expected = params_before;
+    expected[1] = first_written_params();
+    expected[3] = second_written_params();
+    REQUIRE(equal_request_params(download_request_params(table), expected));
+}
+
+TEST_CASE("gather_request_params returns every field of the params of each request, the scratch request slot too") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = make_two_kv_descriptors();
+    request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
+    upload_request_params(table, 0, first_written_params());
+    upload_request_params(table, 2, second_written_params());
+    const request_params scratch_params = download_request_params(table)[4];
+    const at::Tensor request_ids = at::tensor(std::vector<std::int32_t>{2, 4, 0, 2}).to(device);
+
+    const step_request_params gathered = gather_request_params(table, request_ids, c10::cuda::getCurrentCUDAStream());
+
+    const std::vector<request_params> expected{
+        second_written_params(),
+        scratch_params,
+        first_written_params(),
+        second_written_params(),
+    };
+    for (const at::Tensor& field : {
+             gathered.temperatures,
+             gathered.top_p,
+             gathered.top_k,
+             gathered.seeds,
+             gathered.prefill_end_positions,
+             gathered.max_generated_tokens,
+             gathered.cycle_tokens,
+             gathered.mass_tokens,
+             gathered.min_samples,
+             gathered.threshold_quantiles,
+             gathered.attention_mass_decays,
+             gathered.sink_pages,
+             gathered.working_pages,
+             gathered.capacity_pages,
+         }) {
+        REQUIRE((field.sizes() == at::IntArrayRef{4}));
+        REQUIRE(field.device() == device);
+    }
+    REQUIRE(gathered.temperatures.scalar_type() == at::kFloat);
+    REQUIRE(gathered.top_p.scalar_type() == at::kFloat);
+    REQUIRE(gathered.top_k.scalar_type() == at::kLong);
+    REQUIRE(gathered.seeds.scalar_type() == at::kLong);
+    REQUIRE(gathered.prefill_end_positions.scalar_type() == at::kLong);
+    REQUIRE(gathered.max_generated_tokens.scalar_type() == at::kLong);
+    REQUIRE(gathered.cycle_tokens.scalar_type() == at::kLong);
+    REQUIRE(gathered.mass_tokens.scalar_type() == at::kLong);
+    REQUIRE(gathered.min_samples.scalar_type() == at::kLong);
+    REQUIRE(gathered.threshold_quantiles.scalar_type() == at::kDouble);
+    REQUIRE(gathered.attention_mass_decays.scalar_type() == at::kDouble);
+    REQUIRE(gathered.sink_pages.scalar_type() == at::kInt);
+    REQUIRE(gathered.working_pages.scalar_type() == at::kInt);
+    REQUIRE(gathered.capacity_pages.scalar_type() == at::kInt);
+
+    std::vector<float> temperatures;
+    std::vector<float> top_p;
+    std::vector<std::int64_t> top_k;
+    std::vector<std::int64_t> seeds;
+    std::vector<std::int64_t> prefill_end_positions;
+    std::vector<std::int64_t> max_generated_tokens;
+    std::vector<std::int64_t> cycle_tokens;
+    std::vector<std::int64_t> mass_tokens;
+    std::vector<std::int64_t> min_samples;
+    std::vector<double> threshold_quantiles;
+    std::vector<double> attention_mass_decays;
+    std::vector<std::int32_t> sink_pages;
+    std::vector<std::int32_t> working_pages;
+    std::vector<std::int32_t> capacity_pages;
+    for (const request_params& params : expected) {
+        temperatures.push_back(params.temperature);
+        top_p.push_back(params.top_p);
+        top_k.push_back(static_cast<std::int64_t>(params.top_k));
+        seeds.push_back(static_cast<std::int64_t>(params.seed));
+        prefill_end_positions.push_back(static_cast<std::int64_t>(params.prefill_end_position));
+        max_generated_tokens.push_back(static_cast<std::int64_t>(params.max_generated_tokens));
+        cycle_tokens.push_back(static_cast<std::int64_t>(params.cycle_tokens));
+        mass_tokens.push_back(static_cast<std::int64_t>(params.mass_tokens));
+        min_samples.push_back(static_cast<std::int64_t>(params.min_samples));
+        threshold_quantiles.push_back(params.threshold_quantile);
+        attention_mass_decays.push_back(params.attention_mass_decay);
+        sink_pages.push_back(static_cast<std::int32_t>(params.sink_pages));
+        working_pages.push_back(static_cast<std::int32_t>(params.working_pages));
+        capacity_pages.push_back(static_cast<std::int32_t>(params.capacity_pages));
+    }
+    REQUIRE((host_copy<float>(gathered.temperatures) == temperatures));
+    REQUIRE((host_copy<float>(gathered.top_p) == top_p));
+    REQUIRE((host_copy<std::int64_t>(gathered.top_k) == top_k));
+    REQUIRE((host_copy<std::int64_t>(gathered.seeds) == seeds));
+    REQUIRE((host_copy<std::int64_t>(gathered.prefill_end_positions) == prefill_end_positions));
+    REQUIRE((host_copy<std::int64_t>(gathered.max_generated_tokens) == max_generated_tokens));
+    REQUIRE((host_copy<std::int64_t>(gathered.cycle_tokens) == cycle_tokens));
+    REQUIRE((host_copy<std::int64_t>(gathered.mass_tokens) == mass_tokens));
+    REQUIRE((host_copy<std::int64_t>(gathered.min_samples) == min_samples));
+    REQUIRE((host_copy<double>(gathered.threshold_quantiles) == threshold_quantiles));
+    REQUIRE((host_copy<double>(gathered.attention_mass_decays) == attention_mass_decays));
+    REQUIRE((host_copy<std::int32_t>(gathered.sink_pages) == sink_pages));
+    REQUIRE((host_copy<std::int32_t>(gathered.working_pages) == working_pages));
+    REQUIRE((host_copy<std::int32_t>(gathered.capacity_pages) == capacity_pages));
 }
 
 TEST_CASE("the mass offsets of a layout are the mass entries and the norm entries of the kv layouts before it") {

@@ -15,6 +15,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace pulsarlm::core::testing {
@@ -70,6 +71,11 @@ class step_setup {
     step_change change;
     at::Tensor stop_tokens;
     std::vector<at::Tensor> blocks;
+    /*!
+     * @brief The params of the requests with the request ids 0, 1 and 2, as write_params last wrote them.
+     */
+    std::vector<request_params> params;
+    std::size_t max_evicting_requests = step_shape().max_evicting_requests;
 
     step_setup()
     : step_setup(model_layouts::kv, std::nullopt) {}
@@ -88,14 +94,50 @@ class step_setup {
           device
       )),
       change(make_step_change(step_shape(), this->descriptors, size_bucket, device)),
-      stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))) {
+      stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))),
+      params(used_request_ids, make_greedy_params(0, 100)) {
         this->change.request_ids.fill_(scratch_request_id);
-        this->change.evicting_request_ids.fill_(scratch_request_id);
         this->change.appended_block_request_ids.fill_(scratch_request_id);
         this->change.replaced_block_request_ids.fill_(scratch_request_id);
-        this->table.top_k.narrow(0, 0, used_request_ids).fill_(std::numeric_limits<std::int64_t>::max());
-        this->table.top_p.narrow(0, 0, used_request_ids).fill_(2.0);
-        this->table.remaining_tokens.narrow(0, 0, used_request_ids).fill_(100);
+        for (std::int64_t request_id = 0; request_id < used_request_ids; request_id++) {
+            this->write_params(request_id);
+        }
+    }
+
+    void write_params(std::int64_t request_id) {
+        upload_request_params(this->table, static_cast<std::uint32_t>(request_id), this->params[request_id]);
+    }
+
+    /*!
+     * @brief Gives the request request_id the history position history_position and the params of a request that has
+     * generated draw_count tokens and can generate remaining_tokens more.
+     *
+     * @pre draw_count is at least 1, because a request that reads its token of the table has drawn that token.
+     */
+    void set_decoding(
+        std::int64_t request_id,
+        std::int64_t history_position,
+        std::uint64_t draw_count,
+        std::uint64_t remaining_tokens
+    ) {
+        this->table.history_positions[request_id].fill_(history_position);
+        this->params[request_id].prefill_end_position = static_cast<std::uint64_t>(history_position) + 1 - draw_count;
+        this->params[request_id].max_generated_tokens = remaining_tokens + draw_count;
+        this->write_params(request_id);
+    }
+
+    /*!
+     * @brief Gives the request request_id the history position history_position and the params of a request whose
+     * prefill chunk of input_token_count tokens draws the first next token when draws is true, and ends before the
+     * prefill end position otherwise.
+     */
+    void
+    set_prefill(std::int64_t request_id, std::int64_t history_position, std::int64_t input_token_count, bool draws) {
+        this->table.history_positions[request_id].fill_(history_position);
+        const auto chunk_end = static_cast<std::uint64_t>(history_position + input_token_count);
+        this->params[request_id].prefill_end_position = draws ? chunk_end : chunk_end + 1;
+        this->params[request_id].max_generated_tokens = 100;
+        this->write_params(request_id);
     }
 
     void give_block(std::int64_t request_id) {
@@ -119,19 +161,11 @@ class step_setup {
         );
     }
 
-    void write_requests(
-        const std::vector<std::int32_t>& request_ids,
-        const std::vector<std::int32_t>& input_token_counts,
-        const std::vector<std::uint8_t>& reads_table_tokens,
-        const std::vector<std::uint8_t>& drafts,
-        const std::vector<std::uint8_t>& generates
-    ) {
+    void
+    write_requests(const std::vector<std::int32_t>& request_ids, const std::vector<std::int32_t>& input_token_counts) {
         const std::int64_t requests = static_cast<std::int64_t>(request_ids.size());
         assign(this->change.request_ids.narrow(0, 0, requests), request_ids);
         assign(this->change.input_token_counts.narrow(0, 0, requests), input_token_counts);
-        assign(this->change.reads_table_tokens.narrow(0, 0, requests), reads_table_tokens);
-        assign(this->change.drafts.narrow(0, 0, requests), drafts);
-        assign(this->change.generates.narrow(0, 0, requests), generates);
         this->change.written_block_counts.narrow(0, 0, requests).fill_(1);
         for (const std::int32_t request_id : request_ids) {
             this->give_block(request_id);
@@ -153,6 +187,7 @@ class step_setup {
             communicator(),
             this->stop_tokens,
             num_drafts,
+            this->max_evicting_requests,
             false,
             c10::cuda::getCurrentCUDAStream()
         );
@@ -184,34 +219,34 @@ at::Tensor one_hot_row(std::int64_t token) {
     return one_hot_tokens(at::tensor(std::vector<std::int64_t>{token})).squeeze(0);
 }
 
-void setup_prefill_chunk_of_request_0(step_setup& setup, std::uint8_t generates) {
-    setup.write_requests({0}, {3}, {false}, {false}, {generates});
+void setup_prefill_chunk_of_request_0(step_setup& setup, bool draws) {
+    setup.write_requests({0}, {3});
     assign(setup.change.prefill_tokens, std::vector<std::int64_t>{5, 6, 7, 0, 0, 0, 0, 0});
-    setup.table.history_positions[0].fill_(10);
+    setup.set_prefill(0, 10, 3, draws);
     setup.table.rope_positions[0].fill_(10);
 }
 
 void setup_decoding_request_1(step_setup& setup) {
-    setup.write_requests({1}, {1}, {true}, {false}, {true});
+    setup.write_requests({1}, {1});
     setup.table.tokens[1].fill_(9);
-    setup.table.history_positions[1].fill_(20);
+    setup.set_decoding(1, 20, 1, 100);
 }
 
 void setup_drafting_request_1(step_setup& setup) {
-    setup.write_requests({1}, {2}, {true}, {true}, {true});
+    setup.write_requests({1}, {2});
     setup.table.tokens[1].fill_(9);
-    setup.table.history_positions[1].fill_(20);
+    setup.set_decoding(1, 20, 1, 100);
 }
 
 void setup_two_requests(step_setup& setup) {
-    setup.write_requests({2, 0}, {2, 1}, {false, true}, {false, false}, {true, true});
+    setup.write_requests({2, 0}, {2, 1});
     assign(setup.change.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
+    setup.set_prefill(2, 0, 2, true);
+    setup.set_decoding(0, 0, 1, 100);
     setup.table.tokens[0].fill_(9);
     setup.table.tokens[1].fill_(4);
-    setup.table.history_positions[1].fill_(7);
+    setup.set_decoding(1, 7, 3, 50);
     setup.table.rope_positions[1].fill_(7);
-    setup.table.draw_counts[1].fill_(3);
-    setup.table.remaining_tokens[1].fill_(50);
 }
 
 void draft_once_in_request_1(
@@ -220,7 +255,7 @@ void draft_once_in_request_1(
     const std::vector<std::int64_t>& recurrent_block_ptrs
 ) {
     setup_drafting_request_1(setup);
-    setup.table.history_positions[1].fill_(history_position);
+    setup.set_decoding(1, history_position, 1, 100);
     setup.set_recurrent_blocks(1, recurrent_block_ptrs);
     setup.run(one_draft);
 }
@@ -233,16 +268,17 @@ void draft_once_in_request_1(
 void set_mass_policy(
     step_setup& setup,
     std::int64_t request_id,
-    std::int64_t cycle_tokens,
-    std::int64_t mass_tokens,
+    std::uint64_t cycle_tokens,
+    std::uint64_t mass_tokens,
     double a,
     float mass_sum,
     float mass_norm
 ) {
-    setup.table.cycle_tokens[request_id].fill_(cycle_tokens);
-    setup.table.mass_tokens[request_id].fill_(mass_tokens);
-    setup.table.threshold_quantiles[request_id].fill_(0.0);
-    setup.table.attention_mass_decays[request_id].fill_(a);
+    setup.params[request_id].cycle_tokens = cycle_tokens;
+    setup.params[request_id].mass_tokens = mass_tokens;
+    setup.params[request_id].threshold_quantile = 0.0;
+    setup.params[request_id].attention_mass_decay = a;
+    setup.write_params(request_id);
     setup.table.mass_sums[request_id][0].fill_(mass_sum);
     setup.table.mass_norms[request_id][0].fill_(mass_norm);
 }
@@ -268,16 +304,10 @@ std::vector<at::Tensor> per_request_fields(const request_table& table) {
         table.block_ptrs,
         table.block_rope_positions,
         table.block_counts,
-        table.temperatures,
-        table.top_k,
-        table.top_p,
-        table.seeds,
         table.tokens,
         table.draft_hidden,
         table.history_positions,
         table.rope_positions,
-        table.draw_counts,
-        table.remaining_tokens,
     };
 }
 
@@ -302,8 +332,9 @@ std::vector<at::Tensor> rows_outside_step(const request_table& table) {
 }
 
 /*!
- * @return Whether the rows of the requests of first and second have the same bytes in every field, and every other
- * tensor too. The scratch row is left out, because its contents have no meaning.
+ * @return Whether the request slots of the requests of first and second have the same bytes in every tensor and the same
+ * params, and every other tensor of first has the bytes of the same tensor of second. The scratch request slot is left
+ * out, because its contents have no meaning.
  */
 bool equal_request_rows(const request_table& first, const request_table& second) {
     const std::vector<at::Tensor> first_fields = table_fields(first);
@@ -322,30 +353,114 @@ bool equal_request_rows(const request_table& first, const request_table& second)
             return false;
         }
     }
-    return true;
+    const std::vector<request_params> first_params = download_request_params(first);
+    const std::vector<request_params> second_params = download_request_params(second);
+    return equal_request_params(
+        std::span(first_params).first(static_cast<std::size_t>(used_request_ids)),
+        std::span(second_params).first(static_cast<std::size_t>(used_request_ids))
+    );
 }
 
 /*!
- * @brief A prefill chunk of 4 tokens of the request with the request id 0 after pages 0 and 1, which ends a cycle of 4
- * tokens of a request with the capacity of 2 pages and without a threshold. The step appends the block 102 of page 2.
+ * @brief Gives the request request_id a prefill chunk of 4 tokens after pages 0 and 1 that draws the first next token
+ * and ends a cycle of 4 tokens, without a threshold and with the capacity of capacity_pages pages. Entry
+ * appended_index of the appended blocks of the step appends the block 102 of page 2.
  */
-void setup_prefill_chunk_at_cycle_end(step_setup& setup) {
-    setup.write_requests({0}, {4}, {false}, {false}, {true});
+void set_chunk_at_cycle_end(
+    step_setup& setup,
+    std::int64_t request_id,
+    std::int64_t appended_index,
+    std::uint32_t capacity_pages
+) {
+    assign(setup.table.block_ptrs[request_id].narrow(0, 0, 2), std::vector<std::int64_t>{100, 101});
+    assign(setup.table.block_rope_positions[request_id].narrow(0, 0, 2), std::vector<std::int32_t>{0, 4});
+    setup.table.block_counts[request_id][0].fill_(2);
+    setup.change.appended_block_request_ids[appended_index].fill_(request_id);
+    setup.change.appended_block_layouts[appended_index].fill_(0);
+    setup.change.appended_block_offsets[appended_index].fill_(0);
+    setup.change.appended_block_ptrs[appended_index].fill_(102);
+    setup.table.rope_positions[request_id].fill_(8);
+    setup.params[request_id].cycle_tokens = 4;
+    setup.params[request_id].mass_tokens = 4;
+    setup.params[request_id].working_pages = 1;
+    setup.params[request_id].capacity_pages = capacity_pages;
+    setup.params[request_id].min_samples = 2;
+    setup.set_prefill(request_id, 8, 4, true);
+}
+
+/*!
+ * @brief A prefill chunk of 4 tokens of the request with the request id 0 as set_chunk_at_cycle_end describes it.
+ */
+void setup_prefill_chunk_at_cycle_end(step_setup& setup, std::uint32_t capacity_pages) {
+    setup.write_requests({0}, {4});
     assign(setup.change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 0, 0, 0, 0});
-    assign(setup.table.block_ptrs[0].narrow(0, 0, 2), std::vector<std::int64_t>{100, 101});
-    assign(setup.table.block_rope_positions[0].narrow(0, 0, 2), std::vector<std::int32_t>{0, 4});
-    setup.table.block_counts[0][0].fill_(2);
-    setup.change.appended_block_request_ids[0].fill_(0);
-    setup.change.appended_block_layouts[0].fill_(0);
-    setup.change.appended_block_offsets[0].fill_(0);
-    setup.change.appended_block_ptrs[0].fill_(102);
-    setup.table.history_positions[0].fill_(8);
-    setup.table.rope_positions[0].fill_(8);
-    setup.table.cycle_tokens[0].fill_(4);
-    setup.table.mass_tokens[0].fill_(4);
-    setup.table.working_pages[0].fill_(1);
-    setup.table.capacity_pages[0].fill_(2);
-    setup.table.min_samples[0].fill_(2);
+    set_chunk_at_cycle_end(setup, 0, 0, capacity_pages);
+}
+
+/*!
+ * @brief Writes capacity_pages to the params of the requests request_ids and queues evict_pages for them, followed by
+ * the scratch request slot up to max_evicting_requests of step_shape().
+ */
+void evict_eagerly(step_setup& setup, std::vector<std::int32_t> request_ids, std::uint32_t capacity_pages) {
+    for (const std::int32_t request_id : request_ids) {
+        setup.params[request_id].capacity_pages = capacity_pages;
+        setup.write_params(request_id);
+    }
+    request_ids.resize(step_shape().max_evicting_requests, scratch_request_id);
+    evict_pages(setup.table, at::tensor(request_ids).to(device), communicator(), c10::cuda::getCurrentCUDAStream());
+}
+
+/*!
+ * @brief A head whose logits are 0 for every token, so that a request that samples draws every token with the same
+ * probability.
+ */
+class uniform_head final : public pulsarlm::lm_head {
+  public:
+    at::Tensor operator()(const at::Tensor& hidden, const at::Tensor& rows, c10::cuda::CUDAStream stream) override {
+        c10::cuda::CUDAStreamGuard guard(stream);
+        return at::zeros({rows.size(0), vocabulary}, hidden.options());
+    }
+
+    std::pair<std::int64_t, std::int64_t> vocab_rows() const override {
+        return {0, vocabulary};
+    }
+};
+
+/*!
+ * @brief Runs one step of the decoding requests request_ids of setup, each with one input token, with head.
+ */
+step_output run_with_head(step_setup& setup, pulsarlm::lm_head& head) {
+    return queue_step(
+        setup.table,
+        setup.change,
+        setup.model,
+        head,
+        setup.verifier,
+        nullptr,
+        communicator(),
+        setup.stop_tokens,
+        no_drafts,
+        setup.max_evicting_requests,
+        false,
+        c10::cuda::getCurrentCUDAStream()
+    );
+}
+
+/*!
+ * @brief Gives the request request_id the seed seed and the temperature 1, and makes it a decoding request at the
+ * history position history_position that has generated draw_count tokens.
+ */
+void set_sampling_request(
+    step_setup& setup,
+    std::int64_t request_id,
+    std::uint64_t seed,
+    std::int64_t history_position,
+    std::uint64_t draw_count
+) {
+    setup.params[request_id].seed = seed;
+    setup.params[request_id].temperature = 1.0F;
+    setup.table.tokens[request_id].fill_(9);
+    setup.set_decoding(request_id, history_position, draw_count, 100);
 }
 
 }  // namespace
@@ -364,8 +479,6 @@ TEST_CASE("a prefill chunk that completes generates the successor of its last to
     REQUIRE(entry(setup.table.tokens, 0) == 8);
     REQUIRE(entry(setup.table.history_positions, 0) == 13);
     REQUIRE(entry(setup.table.rope_positions, 0) == 13);
-    REQUIRE(entry(setup.table.draw_counts, 0) == 1);
-    REQUIRE(entry(setup.table.remaining_tokens, 0) == 99);
 }
 
 TEST_CASE("a prefill chunk that does not complete generates nothing and keeps the token of the table") {
@@ -381,8 +494,6 @@ TEST_CASE("a prefill chunk that does not complete generates nothing and keeps th
     REQUIRE(entry(output.generated_counts, 0) == 0);
     REQUIRE(entry(setup.table.tokens, 0) == 77);
     REQUIRE(entry(setup.table.history_positions, 0) == 13);
-    REQUIRE(entry(setup.table.draw_counts, 0) == 0);
-    REQUIRE(entry(setup.table.remaining_tokens, 0) == 100);
 }
 
 TEST_CASE("a decoding request generates the successor of its next input token") {
@@ -398,7 +509,6 @@ TEST_CASE("a decoding request generates the successor of its next input token") 
     REQUIRE(entry(output.generated_counts, 0) == 1);
     REQUIRE(entry(setup.table.tokens, 1) == 10);
     REQUIRE(entry(setup.table.history_positions, 1) == 21);
-    REQUIRE(entry(setup.table.draw_counts, 1) == 1);
 }
 
 TEST_CASE("two steps on one table continue from the token of the first step") {
@@ -413,8 +523,6 @@ TEST_CASE("two steps on one table continue from the token of the first step") {
 
     REQUIRE(entry(setup.table.tokens, 1) == 11);
     REQUIRE(entry(setup.table.history_positions, 1) == 22);
-    REQUIRE(entry(setup.table.draw_counts, 1) == 2);
-    REQUIRE(entry(setup.table.remaining_tokens, 1) == 98);
 }
 
 TEST_CASE("the requests of a step report in step order and update their own rows") {
@@ -434,8 +542,6 @@ TEST_CASE("the requests of a step report in step order and update their own rows
     REQUIRE(entry(setup.table.tokens, 1) == 4);
     REQUIRE(entry(setup.table.history_positions, 1) == 7);
     REQUIRE(entry(setup.table.rope_positions, 1) == 7);
-    REQUIRE(entry(setup.table.draw_counts, 1) == 3);
-    REQUIRE(entry(setup.table.remaining_tokens, 1) == 50);
 }
 
 TEST_CASE("the model receives the tokens of the table and of the prefill chunks in step order") {
@@ -474,6 +580,7 @@ TEST_CASE("the padding entries of a step change no other row") {
     setup_decoding_request_1(setup);
     fill_distinct_rows(setup.table);
     const std::vector<at::Tensor> rows_before = rows_outside_step(setup.table);
+    const std::vector<request_params> params_before = download_request_params(setup.table);
 
     const step_output output = setup.run(no_drafts);
 
@@ -481,6 +588,7 @@ TEST_CASE("the padding entries of a step change no other row") {
     for (std::size_t field = 0; field < rows_before.size(); field++) {
         REQUIRE(at::equal(rows_after[field], rows_before[field]));
     }
+    REQUIRE(equal_request_params(download_request_params(setup.table), params_before));
     REQUIRE((host_copy<std::int32_t>(output.generated_counts) == std::vector<std::int32_t>{1, 0, 0}));
     REQUIRE(first_generated_token(output, 0) == 10);
 }
@@ -498,7 +606,6 @@ TEST_CASE("a request that drafts verifies its drafts in the same step") {
     REQUIRE((generated_tokens(output, 0, 2) == std::vector<std::int64_t>{10, 11}));
     REQUIRE(entry(setup.table.tokens, 1) == 11);
     REQUIRE(entry(setup.table.history_positions, 1) == 22);
-    REQUIRE(entry(setup.table.draw_counts, 1) == 2);
 }
 
 TEST_CASE("a wrong draft is rejected in the same step") {
@@ -536,7 +643,9 @@ TEST_CASE("a request that does not draft in a step with drafts generates one tok
         SKIP("no CUDA device");
     }
     step_setup setup(model_layouts::kv, agreeing_draft_step);
-    setup.write_requests({0, 1}, {2, 1}, {true, true}, {true, false}, {true, true});
+    setup.write_requests({0, 1}, {2, 1});
+    setup.set_decoding(0, 0, 1, 100);
+    setup.set_decoding(1, 0, 1, 100);
     setup.table.tokens[0].fill_(9);
     setup.table.tokens[1].fill_(4);
 
@@ -554,8 +663,10 @@ TEST_CASE("a prefill chunk and a request that drafts share one step") {
         SKIP("no CUDA device");
     }
     step_setup setup(model_layouts::kv, agreeing_draft_step);
-    setup.write_requests({2, 0}, {2, 2}, {false, true}, {false, true}, {true, true});
+    setup.write_requests({2, 0}, {2, 2});
     assign(setup.change.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
+    setup.set_prefill(2, 0, 2, true);
+    setup.set_decoding(0, 0, 1, 100);
     setup.table.tokens[0].fill_(9);
 
     const step_output output = setup.run(one_draft);
@@ -636,7 +747,7 @@ TEST_CASE("a prefill chunk leaves every block of a recurrent state layout in pla
     }
     step_setup setup(model_layouts::kv_and_recurrent_state, std::nullopt);
     setup_prefill_chunk_of_request_0(setup, true);
-    setup.table.history_positions[0].fill_(1);
+    setup.set_prefill(0, 1, 3, true);
     setup.table.rope_positions[0].fill_(1);
     setup.set_recurrent_blocks(0, {700, 701, 702, 703});
 
@@ -736,26 +847,54 @@ TEST_CASE("a request with a rejected draft adds the mass of its kept token to th
 
 namespace pulsarlm::core::testing {
 
-TEST_CASE("a step evicts the pages of a request whose cycle ends with the step, after the step writes its row") {
+TEST_CASE(
+    "a step evicts the pages of a request whose cycle ends with the step, after the step writes its request slot"
+) {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     step_setup setup;
-    setup_prefill_chunk_at_cycle_end(setup);
-    setup.change.evicting_request_ids[0].fill_(0);
+    setup_prefill_chunk_at_cycle_end(setup, 2);
     step_setup eager_setup;
-    setup_prefill_chunk_at_cycle_end(eager_setup);
+    setup_prefill_chunk_at_cycle_end(eager_setup, 0);
 
     setup.run(no_drafts);
     eager_setup.run(no_drafts);
-    eager_setup.change.evicting_request_ids[0].fill_(0);
-    evict_pages(eager_setup.table, eager_setup.change, communicator(), c10::cuda::getCurrentCUDAStream());
+    evict_eagerly(eager_setup, {0}, 2);
 
     REQUIRE(entry(setup.table.history_positions, 0) == 12);
     REQUIRE(entry(setup.table.rope_positions, 0) == 4);
     REQUIRE(setup.table.block_counts[0][0].item<std::int32_t>() == 1);
     REQUIRE(setup.table.block_ptrs[0][0].item<std::int64_t>() == 102);
     REQUIRE(setup.table.block_rope_positions[0][0].item<std::int32_t>() == 0);
+    REQUIRE(equal_request_rows(setup.table, eager_setup.table));
+}
+
+TEST_CASE("a step in which two requests end a cycle evicts both in the order of the requests of the step") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup;
+    step_setup eager_setup;
+    for (step_setup* each_setup : {&setup, &eager_setup}) {
+        const std::uint32_t capacity_pages = each_setup == &setup ? 2 : 0;
+        each_setup->write_requests({2, 0}, {4, 4});
+        assign(each_setup->change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 6, 7, 8});
+        set_chunk_at_cycle_end(*each_setup, 2, 0, capacity_pages);
+        set_chunk_at_cycle_end(*each_setup, 0, 1, capacity_pages);
+    }
+
+    setup.run(no_drafts);
+    eager_setup.run(no_drafts);
+    evict_eagerly(eager_setup, {2, 0}, 2);
+
+    for (const std::int64_t request_id : {2, 0}) {
+        REQUIRE(entry(setup.table.history_positions, request_id) == 12);
+        REQUIRE(entry(setup.table.rope_positions, request_id) == 4);
+        REQUIRE(setup.table.block_counts[request_id][0].item<std::int32_t>() == 1);
+        REQUIRE(setup.table.block_ptrs[request_id][0].item<std::int64_t>() == 102);
+        REQUIRE(setup.table.block_rope_positions[request_id][0].item<std::int32_t>() == 0);
+    }
     REQUIRE(equal_request_rows(setup.table, eager_setup.table));
 }
 
@@ -766,6 +905,7 @@ TEST_CASE("a step of an engine without evicting requests runs like a step with t
     engine_shape shape = step_shape();
     shape.max_evicting_requests = 0;
     step_setup setup;
+    setup.max_evicting_requests = shape.max_evicting_requests;
     setup.change = make_step_change(shape, setup.descriptors, size_bucket, device);
     setup.change.request_ids.fill_(scratch_request_id);
     setup.change.appended_block_request_ids.fill_(scratch_request_id);
@@ -774,9 +914,95 @@ TEST_CASE("a step of an engine without evicting requests runs like a step with t
 
     const step_output output = setup.run(no_drafts);
 
-    REQUIRE(setup.change.evicting_request_ids.numel() == 0);
     REQUIRE(first_generated_token(output, 0) == 10);
     REQUIRE(entry(setup.table.history_positions, 1) == 21);
+}
+
+TEST_CASE("a prefill chunk that ends before the prefill end position draws no token, and the next chunk draws one") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup;
+    setup.write_requests({0}, {3});
+    assign(setup.change.prefill_tokens, std::vector<std::int64_t>{5, 6, 7, 0, 0, 0, 0, 0});
+    setup.params[0].prefill_end_position = 6;
+    setup.write_params(0);
+    setup.table.tokens[0].fill_(77);
+
+    const step_output first_output = setup.run(no_drafts);
+    const std::vector<std::int32_t> first_counts = host_copy<std::int32_t>(first_output.generated_counts);
+    const std::int64_t token_after_first_chunk = entry(setup.table.tokens, 0);
+    const std::int64_t history_after_first_chunk = entry(setup.table.history_positions, 0);
+    assign(setup.change.prefill_tokens, std::vector<std::int64_t>{12, 13, 14, 0, 0, 0, 0, 0});
+    const step_output second_output = setup.run(no_drafts);
+
+    REQUIRE((first_counts == std::vector<std::int32_t>{0, 0, 0}));
+    REQUIRE(token_after_first_chunk == 77);
+    REQUIRE(history_after_first_chunk == 3);
+    REQUIRE((host_copy<std::int32_t>(second_output.generated_counts) == std::vector<std::int32_t>{1, 0, 0}));
+    REQUIRE(first_generated_token(second_output, 0) == 15);
+    REQUIRE(entry(setup.table.tokens, 0) == 15);
+    REQUIRE(entry(setup.table.history_positions, 0) == 6);
+}
+
+TEST_CASE("a request at its prefill end position reads its token of the table and generates") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup;
+    setup.write_requests({0}, {1});
+    setup.set_decoding(0, 6, 1, 99);
+    setup.table.tokens[0].fill_(15);
+    assign(setup.change.prefill_tokens, std::vector<std::int64_t>{3, 0, 0, 0, 0, 0, 0, 0});
+
+    const step_output output = setup.run(no_drafts);
+
+    REQUIRE(setup.model.last_batch.request_token_ids[0].item<std::int64_t>() == 15);
+    REQUIRE(entry(output.generated_counts, 0) == 1);
+    REQUIRE(first_generated_token(output, 0) == 16);
+    REQUIRE(entry(setup.table.tokens, 0) == 16);
+    REQUIRE(entry(setup.table.history_positions, 0) == 7);
+}
+
+TEST_CASE("a request that has generated one token less than its limit accepts no draft") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup(model_layouts::kv, agreeing_draft_step);
+    setup_drafting_request_1(setup);
+    setup.set_decoding(1, 20, 4, 1);
+
+    const step_output output = setup.run(one_draft);
+
+    REQUIRE(entry(output.generated_counts, 0) == 1);
+    REQUIRE(first_generated_token(output, 0) == 10);
+    REQUIRE(entry(setup.table.tokens, 1) == 10);
+    REQUIRE(entry(setup.table.history_positions, 1) == 21);
+}
+
+TEST_CASE("the draws of a request follow from the number of tokens that its positions say it has generated") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    uniform_head head;
+    step_setup stepped_setup;
+    stepped_setup.write_requests({0}, {1});
+    set_sampling_request(stepped_setup, 0, 31, 5, 1);
+    std::vector<std::int64_t> stepped_tokens;
+    for (std::size_t step = 0; step < 4; step++) {
+        stepped_tokens.push_back(first_generated_token(run_with_head(stepped_setup, head), 0));
+    }
+    step_setup placed_setup;
+    placed_setup.write_requests({0, 1, 2}, {1, 1, 1});
+    set_sampling_request(placed_setup, 0, 31, 40, 4);
+    set_sampling_request(placed_setup, 1, 31, 12, 2);
+    set_sampling_request(placed_setup, 2, 31, 7, 1);
+
+    const step_output placed_output = run_with_head(placed_setup, head);
+
+    REQUIRE(first_generated_token(placed_output, 0) == stepped_tokens[3]);
+    REQUIRE(first_generated_token(placed_output, 1) == stepped_tokens[1]);
+    REQUIRE(first_generated_token(placed_output, 2) == stepped_tokens[0]);
 }
 
 }  // namespace pulsarlm::core::testing

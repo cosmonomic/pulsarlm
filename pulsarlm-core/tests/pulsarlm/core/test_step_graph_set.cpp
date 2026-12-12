@@ -72,7 +72,7 @@ make_descriptors(const successor_model& model, const std::optional<successor_dra
 }
 
 request_table make_table(const std::vector<block_descriptor>& descriptors, bool has_draft_model) {
-    request_table table = make_request_table(
+    return make_request_table(
         step_shape(),
         descriptors,
         has_draft_model ? vocabulary : 0,
@@ -80,10 +80,6 @@ request_table make_table(const std::vector<block_descriptor>& descriptors, bool 
         communicator(),
         device
     );
-    table.top_k.narrow(0, 0, used_request_ids).fill_(std::numeric_limits<std::int64_t>::max());
-    table.top_p.narrow(0, 0, used_request_ids).fill_(2.0);
-    table.remaining_tokens.narrow(0, 0, used_request_ids).fill_(100);
-    return table;
 }
 
 /*!
@@ -107,6 +103,11 @@ class graph_setup {
     std::vector<at::Tensor> blocks;
     std::vector<step_change> eager_changes;
     std::optional<step_graph_set> graphs;
+    /*!
+     * @brief The params of the requests with the request ids 0, 1 and 2 in both tables, as write_params last wrote
+     * them.
+     */
+    std::vector<request_params> params;
 
     graph_setup(model_layouts layouts, std::optional<std::int64_t> draft_step)
     : graph_setup(layouts, nullptr, draft_step) {}
@@ -125,7 +126,6 @@ class graph_setup {
     step_change make_host_change(std::size_t bucket) const {
         step_change change = make_step_change(step_shape(), this->descriptors, bucket, host_device);
         change.request_ids.fill_(scratch_request_id);
-        change.evicting_request_ids.fill_(scratch_request_id);
         change.appended_block_request_ids.fill_(scratch_request_id);
         change.replaced_block_request_ids.fill_(scratch_request_id);
         return change;
@@ -151,20 +151,47 @@ class graph_setup {
         }
     }
 
+    void write_params(std::int64_t request_id) {
+        for (request_table* table : this->tables()) {
+            upload_request_params(*table, static_cast<std::uint32_t>(request_id), this->params[request_id]);
+        }
+    }
+
+    /*!
+     * @brief Gives the request request_id the history position history_position in both tables and the params of a
+     * request that reads its token of the table, has generated one token and can generate 100 more.
+     */
+    void set_decoding(std::int64_t request_id, std::int64_t history_position) {
+        for (request_table* table : this->tables()) {
+            table->history_positions[request_id].fill_(history_position);
+        }
+        this->params[request_id].prefill_end_position = static_cast<std::uint64_t>(history_position);
+        this->params[request_id].max_generated_tokens = 101;
+        this->write_params(request_id);
+    }
+
+    /*!
+     * @brief Gives the request request_id the history position history_position in both tables and the params of a
+     * request whose prefill chunk of input_token_count tokens draws the first next token.
+     */
+    void set_prefill(std::int64_t request_id, std::int64_t history_position, std::int64_t input_token_count) {
+        for (request_table* table : this->tables()) {
+            table->history_positions[request_id].fill_(history_position);
+        }
+        this->params[request_id].prefill_end_position = static_cast<std::uint64_t>(
+            history_position + input_token_count
+        );
+        this->write_params(request_id);
+    }
+
     void write_requests(
         const step_change& change,
         const std::vector<std::int32_t>& request_ids,
-        const std::vector<std::int32_t>& input_token_counts,
-        const std::vector<std::uint8_t>& reads_table_tokens,
-        const std::vector<std::uint8_t>& drafts,
-        const std::vector<std::uint8_t>& generates
+        const std::vector<std::int32_t>& input_token_counts
     ) {
         const std::int64_t requests = static_cast<std::int64_t>(request_ids.size());
         assign(change.request_ids.narrow(0, 0, requests), request_ids);
         assign(change.input_token_counts.narrow(0, 0, requests), input_token_counts);
-        assign(change.reads_table_tokens.narrow(0, 0, requests), reads_table_tokens);
-        assign(change.drafts.narrow(0, 0, requests), drafts);
-        assign(change.generates.narrow(0, 0, requests), generates);
         change.written_block_counts.narrow(0, 0, requests).fill_(1);
         for (const std::int32_t request_id : request_ids) {
             this->give_block(request_id);
@@ -204,6 +231,7 @@ class graph_setup {
             communicator(),
             this->stop_tokens,
             drafts ? static_cast<std::int64_t>(step_shape().max_decode_tokens) - 1 : 0,
+            step_shape().max_evicting_requests,
             filters,
             this->stream
         );
@@ -230,7 +258,12 @@ class graph_setup {
       descriptors(make_descriptors(this->model, this->draft_model)),
       eager_table(make_table(this->descriptors, this->draft_model.has_value())),
       replayed_table(make_table(this->descriptors, this->draft_model.has_value())),
-      stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))) {}
+      stop_tokens(at::empty({0}, at::device(device).dtype(at::kLong))),
+      params(used_request_ids, make_greedy_params(0, 100)) {
+        for (std::int64_t request_id = 0; request_id < used_request_ids; request_id++) {
+            this->write_params(request_id);
+        }
+    }
 };
 
 std::vector<at::Tensor> step_written_fields(const request_table& table) {
@@ -239,8 +272,6 @@ std::vector<at::Tensor> step_written_fields(const request_table& table) {
         table.draft_hidden,
         table.history_positions,
         table.rope_positions,
-        table.draw_counts,
-        table.remaining_tokens,
         table.block_ptrs,
         table.block_counts,
         table.block_rope_positions,
@@ -306,30 +337,29 @@ void require_equal_steps(
 }
 
 void setup_drafting_request_1(graph_setup& setup, const step_change& change) {
-    setup.write_requests(change, {1}, {2}, {true}, {true}, {true});
+    setup.write_requests(change, {1}, {2});
     for (request_table* table : setup.tables()) {
         table->tokens[1].fill_(9);
-        table->history_positions[1].fill_(20);
     }
+    setup.set_decoding(1, 20);
 }
 
 void setup_decoding_request_1(graph_setup& setup, const step_change& change) {
-    setup.write_requests(change, {1}, {1}, {true}, {false}, {true});
+    setup.write_requests(change, {1}, {1});
     for (request_table* table : setup.tables()) {
         table->tokens[1].fill_(9);
-        table->history_positions[1].fill_(20);
     }
+    setup.set_decoding(1, 20);
 }
 
 void require_equal_sampling_steps(std::int64_t top_k, bool filters) {
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
     setup_drafting_request_1(setup, change);
-    for (request_table* table : setup.tables()) {
-        table->temperatures[1].fill_(1.0);
-        table->top_k[1].fill_(top_k);
-        table->seeds[1].fill_(1234);
-    }
+    setup.params[1].temperature = 1.0F;
+    setup.params[1].top_k = static_cast<std::uint64_t>(top_k);
+    setup.params[1].seed = 1234;
+    setup.write_params(1);
     setup.build_graphs();
 
     const step_output eager_output = setup.run_eager(change, with_drafts, filters);
@@ -392,8 +422,10 @@ TEST_CASE("a replayed step with a prefill chunk and a request that drafts equals
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
-    setup.write_requests(change, {2, 0}, {2, 2}, {false, true}, {false, true}, {true, true});
+    setup.write_requests(change, {2, 0}, {2, 2});
     assign(change.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
+    setup.set_prefill(2, 0, 2);
+    setup.set_decoding(0, 0);
     for (request_table* table : setup.tables()) {
         table->tokens[0].fill_(9);
     }
@@ -411,15 +443,19 @@ TEST_CASE("a replayed step that accumulates mass equals the eager step") {
     );
     graph_setup setup(mass_model, agreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
-    setup.write_requests(change, {2, 0}, {2, 2}, {false, true}, {false, true}, {true, true});
+    setup.write_requests(change, {2, 0}, {2, 2});
     assign(change.prefill_tokens, std::vector<std::int64_t>{5, 6, 0, 0, 0, 0, 0, 0});
+    for (const std::int64_t request_id : {0, 2}) {
+        setup.params[request_id].cycle_tokens = 16;
+        setup.params[request_id].mass_tokens = 16;
+        setup.params[request_id].threshold_quantile = 0.0;
+        setup.params[request_id].attention_mass_decay = 0.25;
+    }
+    setup.set_prefill(2, 0, 2);
+    setup.set_decoding(0, 0);
     for (request_table* table : setup.tables()) {
         table->tokens[0].fill_(9);
         for (const std::int64_t request_id : {0, 2}) {
-            table->cycle_tokens[request_id].fill_(16);
-            table->mass_tokens[request_id].fill_(16);
-            table->threshold_quantiles[request_id].fill_(0.0);
-            table->attention_mass_decays[request_id].fill_(0.25);
             table->mass_sums[request_id][0].fill_(2.0);
             table->mass_norms[request_id][0].fill_(4.0);
         }
@@ -442,22 +478,21 @@ TEST_CASE("a replayed step that evicts the pages of a request at its cycle end e
     graph_setup setup(mass_model, std::nullopt);
     const step_change change = setup.make_host_change(size_bucket);
     setup_decoding_request_1(setup, change);
-    change.evicting_request_ids[0].fill_(1);
+    setup.params[1].cycle_tokens = 4;
+    setup.params[1].mass_tokens = 4;
+    setup.params[1].working_pages = 1;
+    setup.params[1].capacity_pages = 2;
+    setup.params[1].threshold_quantile = 0.0;
+    setup.params[1].min_samples = 2;
+    setup.params[1].attention_mass_decay = 0.25;
+    setup.set_decoding(1, 11);
     for (request_table* table : setup.tables()) {
         assign(table->block_ptrs[1].narrow(0, 0, 3), std::vector<std::int64_t>{100, 101, 102});
         assign(table->block_rope_positions[1].narrow(0, 0, 3), std::vector<std::int32_t>{0, 4, 8});
         assign(table->mass_sums[1].narrow(0, 0, 3), std::vector<float>{2.0F, 1.0F, 0.5F});
         assign(table->mass_norms[1].narrow(0, 0, 3), std::vector<float>{4.0F, 3.0F, 1.0F});
         table->block_counts[1][0].fill_(3);
-        table->history_positions[1].fill_(11);
         table->rope_positions[1].fill_(11);
-        table->cycle_tokens[1].fill_(4);
-        table->mass_tokens[1].fill_(4);
-        table->working_pages[1].fill_(1);
-        table->capacity_pages[1].fill_(2);
-        table->threshold_quantiles[1].fill_(0.0);
-        table->min_samples[1].fill_(2);
-        table->attention_mass_decays[1].fill_(0.25);
     }
 
     require_equal_steps(setup, change, without_drafts, without_filters, {1, 0, 0});
@@ -507,7 +542,10 @@ TEST_CASE("a replayed step of the largest size bucket with an appended block equ
     }
     graph_setup setup(model_layouts::kv, agreeing_draft_step);
     const step_change change = setup.make_host_change(make_input_size_buckets(step_shape()).back());
-    setup.write_requests(change, {0, 1, 2}, {8, 2, 2}, {false, true, true}, {false, true, true}, {true, true, true});
+    setup.write_requests(change, {0, 1, 2}, {8, 2, 2});
+    setup.set_prefill(0, 0, 8);
+    setup.set_decoding(1, 0);
+    setup.set_decoding(2, 0);
     assign(change.prefill_tokens, std::vector<std::int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0});
     change.written_block_counts[0].fill_(2);
     change.appended_block_request_ids[0].fill_(0);
@@ -558,9 +596,7 @@ TEST_CASE(
     graph_setup setup(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
     const step_change change = setup.make_host_change(size_bucket);
     setup_drafting_request_1(setup, change);
-    for (request_table* table : setup.tables()) {
-        table->history_positions[1].fill_(5);
-    }
+    setup.set_decoding(1, 5);
     setup.set_recurrent_blocks(1, {700, 701, 702, 703});
 
     require_equal_steps(setup, change, with_drafts, without_filters, {1, 0, 0});
