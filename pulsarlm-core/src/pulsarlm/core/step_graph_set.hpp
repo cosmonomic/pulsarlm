@@ -3,6 +3,7 @@
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include <cstdint>
 #include <memory>
 #include <span>
 
@@ -61,19 +62,54 @@ class step_graph_set {
     ~step_graph_set();
 
     /*!
-     * @brief Queues one step on the stream of the set: the copy of change to the GPU, the graph of the size bucket
-     * of change, and the copy of the output of the step to output. The call returns before the work runs.
-     *
-     * @param change The change of the step in pinned host memory, of one of the size buckets of the shape.
-     * @param drafts Whether the step samples shape.max_decode_tokens - 1 drafts for each request that drafts.
-     * @param filters Whether a request of the step samples from fewer tokens than the vocabulary.
-     * @param output Tensors of make_host_step_output, which contain the output of the step once the queued work
-     * completes.
-     * @pre The preconditions of queue_step.
-     * @pre drafts is false when the set has no draft sampler.
-     * @pre change and output stay unchanged until the queued work completes.
+     * @brief The host data of one step. The set copies the data before queue returns.
      */
-    void queue(const step_change& change, bool drafts, bool filters, step_output& output);
+    struct queue_params {
+        /*!
+         * @brief The request slot of each request of the step, in the order of the requests.
+         */
+        std::span<const std::int32_t> request_slots;
+        std::span<const std::int32_t> input_token_counts;
+        /*!
+         * @brief One token for each input token of the step, in the order of the requests. The token of an input
+         * token of a prefill chunk is that input token, and the other tokens have no meaning.
+         */
+        std::span<const std::int64_t> prefill_tokens;
+        /*!
+         * @brief The blocks of queue_step_params with the same names.
+         */
+        std::span<const std::int32_t> appended_block_request_slots;
+        std::span<const std::int32_t> appended_block_layouts;
+        std::span<const std::int32_t> appended_block_offsets;
+        std::span<const std::int64_t> appended_block_ptrs;
+        std::span<const std::int32_t> replaced_block_request_slots;
+        std::span<const std::int32_t> replaced_block_indices;
+        std::span<const std::int64_t> replaced_block_ptrs;
+        /*!
+         * @brief Whether the step samples shape.max_decode_tokens - 1 drafts for each request that drafts.
+         */
+        bool drafts;
+        /*!
+         * @brief Whether a request of the step samples from fewer tokens than the vocabulary.
+         */
+        bool filters;
+    };
+
+    /*!
+     * @brief Queues one step on the stream of the set: the copy of params to the GPU, the graph of the smallest size
+     * bucket that has room for the input tokens of the step, and the copy of the output of the step to pinned host
+     * memory. The call returns before the work runs.
+     *
+     * @pre The preconditions of queue_step.
+     * @pre params.drafts is false when the set has no draft sampler.
+     * @pre The input tokens of the step fit the largest size bucket of the shape. The step has at most
+     * ceil(input tokens / shape.page_size) + shape.max_running_requests appended blocks for each layout that is no
+     * recurrent state layout, and at most 2 x shape.max_running_requests replaced blocks for each recurrent state
+     * layout.
+     * @return The output of the step in pinned host memory. The tensors have their contents once the stream has run
+     * the work that the call queued.
+     */
+    queue_step_output queue(const queue_params& params);
 
   private:
     struct implementation_type;

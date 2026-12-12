@@ -35,7 +35,7 @@ namespace pulsarlm::core {
  * tokens as a prefill chunk. Another request decodes: with shape.max_decode_tokens input tokens it drafts and verifies,
  * and with 1 input token it does not draft.
  */
-struct step_plan {
+struct step_params {
     /*!
      * @brief The request slot of each request of the step, in the order of the requests.
      */
@@ -75,9 +75,9 @@ struct add_request_params {
     state_record state;
 };
 
-struct step_result {
+struct step_output {
     /*!
-     * @brief The tokens that each request of the plan generated in the step, in the order of the requests. Empty for
+     * @brief The tokens that each request of the step generated, in the order of the requests. Empty for
      * a prefill chunk that does not complete the tokens that its request computes before it generates.
      */
     std::vector<std::vector<std::int64_t>> generated_tokens;
@@ -162,22 +162,22 @@ class shard {
     /*!
      * @brief Runs one step and completes when the generated tokens are on the host.
      *
-     * @pre The plan has at least one request, every request has at least one input token, and the input tokens of
-     * the plan fit the largest size bucket of the shape.
+     * @pre The step has at least one request, every request has at least one input token, and the input tokens of
+     * the step fit the largest size bucket of the shape.
      * @pre The input token count of a prefill chunk is at most the number of tokens that its request still computes
      * before it generates. The input token count of a decoding request is 1 or shape.max_decode_tokens, and the request
      * can still generate a token.
-     * @pre No request of the plan is in another step that has not completed, and no task of store_blocks is in
-     * progress for a request of the plan whose last input token is directly before a cycle end.
-     * @pre No request of the plan has an input token after the next cycle end of the request. A decoding request
+     * @pre No request of the step is in another step that has not completed, and no task of store_blocks is in
+     * progress for a request of the step whose last input token is directly before a cycle end.
+     * @pre No request of the step has an input token after the next cycle end of the request. A decoding request
      * has 1 input token when its number of computed tokens plus shape.max_decode_tokens is at or after its next cycle
-     * end. At most shape.max_evicting_requests requests of the plan have their last input token directly before
+     * end. At most shape.max_evicting_requests requests of the step have their last input token directly before
      * a cycle end. The cycle ends of a request are the multiples of cycle_tokens of its policy in its history, for
      * a policy that evicts.
      * @return The generated tokens, or the error of the first failed allocation. After an error the step did not
      * run, and the shard is as before the call.
      */
-    task<std::expected<step_result, block_manager::allocation_error>> step(step_plan plan);
+    task<std::expected<step_output, block_manager::allocation_error>> step(step_params params);
 
     /*!
      * @brief Writes the blocks of the request that have a key and are not in the store yet, and returns the state

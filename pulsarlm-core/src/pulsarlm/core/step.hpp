@@ -18,15 +18,9 @@
 namespace pulsarlm::core {
 
 /*!
- * @brief What the host side of a shard adds to the request table for one step, and what the graph of the step needs
- * from the plan.
- *
- * Every other tensor is a part of buffer. The shard has one step_change in pinned host memory, which it fills, and
- * one on the GPU, which the graph reads, and copies the buffer of the first to the buffer of the second.
+ * @brief The request slots, the input tokens and the new blocks of one step, on the GPU of the request table.
  */
-struct step_change {
-    at::Tensor buffer;  // uint8 [bytes]
-
+struct queue_step_params {
     /*!
      * @brief The request slot of each request of the step, in the order of the requests. The entries after the last
      * request name the scratch request slot.
@@ -41,17 +35,13 @@ struct step_change {
      * positions have undefined contents.
      */
     at::Tensor prefill_tokens;  // int64 [size bucket]
-    /*!
-     * @brief The number of blocks at the end of the block list of each page layout of the request that the step
-     * writes, from the block that contains the first input token of the request on.
-     */
-    at::Tensor written_block_counts;  // int32 [max_running_requests]
 
     /*!
-     * @brief The blocks that the step appends to the block lists of page layouts. Entry i appends
-     * appended_block_ptrs[i] to the blocks of layout appended_block_layouts[i] of the request
-     * appended_block_request_slots[i], in the order of the entries. The entries after the last appended block name the
-     * scratch request slot.
+     * @brief The blocks that the host gives to the block lists of page layouts before the step. Entry i appends
+     * appended_block_ptrs[i] to the blocks of layout appended_block_layouts[i] of the request slot
+     * appended_block_request_slots[i], in the order of the entries. The entries after the last appended block name
+     * the scratch request slot. A block that the step does not write stays in the list as the block of a later page
+     * of the request.
      */
     at::Tensor appended_block_request_slots;  // int32 [appended blocks]
     at::Tensor appended_block_layouts;  // int32 [appended blocks]
@@ -63,64 +53,41 @@ struct step_change {
     at::Tensor appended_block_ptrs;  // int64 [appended blocks]
 
     /*!
-     * @brief The blocks that the step puts in place of blocks of recurrent state layouts. Entry i writes
-     * replaced_block_ptrs[i] at replaced_block_indices[i] in the request slot replaced_block_request_slots[i]. The
-     * entries after the last replaced block name the scratch request slot.
+     * @brief The blocks that the host puts in place of blocks of recurrent state layouts before the step. Entry i
+     * writes replaced_block_ptrs[i] at replaced_block_indices[i] in the request slot
+     * replaced_block_request_slots[i]. The entries after the last replaced block name the scratch request slot.
      */
     at::Tensor replaced_block_request_slots;  // int32 [replaced blocks]
     at::Tensor replaced_block_indices;  // int32 [replaced blocks]
     at::Tensor replaced_block_ptrs;  // int64 [replaced blocks]
-
-    /*!
-     * @brief The number of blocks that each request of the step removes from the front of its list of each sliding
-     * window layout, before the step appends blocks. 0 after the last request.
-     */
-    at::Tensor dropped_block_counts;  // int32 [max_running_requests, sliding window layouts]
 };
 
 /*!
- * @brief Queues the change of a step on the request table: the blocks that leave the front of the lists of sliding
- * window layouts, then the appended blocks of page layouts with their counts and their RoPE positions, and the
- * replaced blocks of recurrent state layouts.
+ * @brief Queues the new blocks of a step on the request table: the appended blocks of page layouts with their
+ * counts and their RoPE positions, and the replaced blocks of recurrent state layouts.
  *
  * The first block that the step appends to a list has the RoPE position of the last block of the list plus
- * table.page_size, where the list is the list before the step removes blocks from its front, or 0 for a list that
- * has no block before the step. Each further appended block of the list is table.page_size later.
+ * table.page_size, or 0 for a list that has no block. Each further appended block of the list is table.page_size
+ * later.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it. After the call, the scratch request slot of
  * table has no blocks.
  *
- * @param change The change of the step on the GPU of table.
- * @pre Every entry of change names a request slot of table, and every appended block fits in the capacity of its
+ * @pre Every entry of params names a request slot of table, and every appended block fits in the capacity of its
  * layout.
  */
-void apply_step_change(request_table& table, const step_change& change, c10::cuda::CUDAStream stream);
+void add_step_blocks(request_table& table, const queue_step_params& params, c10::cuda::CUDAStream stream);
 
 /*!
- * @brief Makes the change of a step of one size bucket with every entry 0.
+ * @brief Queues the batch of a step from the request table and the params of the step.
  *
- * The appended blocks have room for ceil(size_bucket / shape.page_size) + shape.max_running_requests blocks for each
- * layout that is no recurrent state layout. The replaced blocks have room for 2 x shape.max_running_requests blocks
- * for each recurrent state layout.
+ * The tensors of the batch are in the order of the requests of the step. request_token_ids has the size of
+ * params.prefill_tokens. sequence_block_ptrs and sequence_rope_positions have as many entries as the request slots
+ * of the requests of table have blocks together.
  *
- * @param descriptors The descriptors of the block layouts of this GPU, of the model followed by the draft model.
- * @param size_bucket The number of input tokens of the size bucket.
- * @param device A GPU, or the CPU device, in which case pinned host memory contains the buffer.
- * @pre shape.page_size and shape.max_running_requests are at least 1.
- */
-step_change make_step_change(
-    const engine_shape& shape,
-    std::span<const block_descriptor> descriptors,
-    std::size_t size_bucket,
-    at::Device device
-);
-
-/*!
- * @brief Queues the batch of a step from the request table and the change of the step.
- *
- * The tensors of the batch are in the order of the requests of the step. request_token_ids has the size of the size
- * bucket of change. sequence_block_ptrs and sequence_rope_positions have as many entries as the request slots of the
- * requests of table have blocks together.
+ * In a layout with one block per page and in a sliding window layout, the block that contains the first input token
+ * of a request is the block whose RoPE position is the RoPE position of the request rounded down to a multiple of
+ * table.page_size. The blocks after it in the list contain the later input tokens, one page per block.
  *
  * The mass weight of an input token is 0 when the request evicts no page by its score, and when the history position
  * of the token is before the start of the mass window of the cycle of the request, which is the mass_tokens of the
@@ -130,15 +97,16 @@ step_change make_step_change(
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
- * @param change The change of the step on the GPU of table.
- * @pre apply_step_change has queued change on stream.
+ * @pre add_step_blocks has queued params on stream.
+ * @pre Every list of a layout with one block per page and of a sliding window layout of each request of the step
+ * has the block of every page that an input token of the request is in.
  */
-batch make_batch(const request_table& table, const step_change& change, c10::cuda::CUDAStream stream);
+batch make_batch(const request_table& table, const queue_step_params& params, c10::cuda::CUDAStream stream);
 
 /*!
- * @brief What the graph of a step reports to the host, in the order of the requests of the step.
+ * @brief What the graph of a step writes for the host, in the order of the requests of the step.
  */
-struct step_output {
+struct queue_step_output {
     /*!
      * @brief The tokens that each request generated in the step: its accepted draft tokens, then its next token. The
      * entries after generated_counts tokens have undefined contents.
@@ -148,24 +116,25 @@ struct step_output {
      * @brief The number of tokens of generated_tokens that are valid. 0 for a request that does not generate.
      */
     at::Tensor generated_counts;  // int32 [max_running_requests]
+    /*!
+     * @brief The number of blocks that the step removed from the front of the list of each sliding window layout of
+     * each request, the layouts in the order of the descriptors. 0 after the last request.
+     */
+    at::Tensor dropped_block_counts;  // int32 [max_running_requests, sliding window layouts]
 };
 
 /*!
- * @brief Makes the tensors that receive the output of a step in pinned host memory, with every entry 0.
- */
-step_output make_host_step_output(const engine_shape& shape);
-
-/*!
- * @brief Queues one step on stream: the change of the step on the table, the draft passes, the batch, the model,
- * the head, the verification of the draft tokens, the mass of the kept tokens in the accumulated mass, the keys and
- * values of the draft model for the kept tokens, the new state of the requests of the step in the table, and the
- * eviction of the requests whose cycle ends with the step.
+ * @brief Queues one step on stream: the new blocks of the step on the table, the removal of the sliding window
+ * blocks that the requests have passed, the draft passes, the batch, the model, the head, the verification of the
+ * draft tokens, the mass of the kept tokens in the accumulated mass, the keys and values of the draft model for the
+ * kept tokens, the new state of the requests of the step in the table, and the eviction of the requests whose cycle
+ * ends with the step.
  *
  * The call reads nothing on the host, so a CUDA graph can capture it.
  *
  * The call derives the kind of each request of the step from table.history_positions and table.params before the
  * step, with h the history position of the request and n its input token count. A request with h below its prefill
- * end position takes a prefill chunk, whose input tokens are in change.prefill_tokens. Every other request reads its
+ * end position takes a prefill chunk, whose input tokens are in params.prefill_tokens. Every other request reads its
  * token of the table as its first input token, and drafts when n is above 1. The step draws the next token of a
  * request when h plus n is at least its prefill end position. The cycle of a request ends with the step when the
  * request evicts and h plus n is a multiple of its cycle_tokens.
@@ -176,11 +145,14 @@ step_output make_host_step_output(const engine_shape& shape);
  * its input tokens. The call writes the next token of each request whose next token the step draws, and for every
  * request of the step its positions and the draft hidden state of its last kept token, to table.
  *
+ * After the call has added the new blocks, the call removes from the front of the list of each sliding window
+ * layout of each request of the step the blocks whose pages end at or before h minus the window of the layout, and
+ * writes their number to the output.
+ *
  * For every recurrent state layout, the call also turns the step blocks of each request of the step, so that the
  * block of the state after the last kept input token is the last step block. The call changes no other block of a
  * recurrent state layout.
  *
- * @param change The change of the step on the GPU of table.
  * @param drafter The draft sampler, or null when the engine has no draft model.
  * @param comm The communicator of this GPU, for evict_pages.
  * @param stop_tokens int64 [stop tokens] on the GPU of table, the tokens after which a request accepts no more
@@ -197,11 +169,11 @@ step_output make_host_step_output(const engine_shape& shape);
  * @pre No request of the step has an input token after its next cycle end.
  * @pre A request whose last input token is the last token before its next cycle end is a prefill chunk or has one
  * input token. At most max_evicting_requests requests of the step have such a last input token.
- * @pre The preconditions of evict_pages.
+ * @pre The preconditions of add_step_blocks, make_batch and evict_pages.
  */
-step_output queue_step(
+queue_step_output queue_step(
     request_table& table,
-    const step_change& change,
+    const queue_step_params& params,
     pulsarlm::model& model,
     pulsarlm::lm_head& head,
     rejection_sampler& verifier,
