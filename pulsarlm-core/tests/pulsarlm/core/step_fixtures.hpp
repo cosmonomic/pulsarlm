@@ -356,7 +356,6 @@ inline engine_shape step_shape() {
         .max_running_requests = 3,
         .max_context_window = 16,
         .max_prefill_tokens = 8,
-        .max_evicting_requests = 2,
     };
 }
 

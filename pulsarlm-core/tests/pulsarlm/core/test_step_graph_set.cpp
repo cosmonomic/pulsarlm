@@ -1,6 +1,7 @@
 #include "pulsarlm/core/step_graph_set.hpp"
 
 #include "pulsarlm/core/cuda_fixtures.hpp"
+#include "pulsarlm/core/eviction.hpp"
 #include "pulsarlm/core/step_fixtures.hpp"
 
 #include <ATen/ATen.h>
@@ -281,10 +282,8 @@ class graph_setup {
             this->head,
             this->verifier,
             this->drafter.has_value() ? &*this->drafter : nullptr,
-            communicator(),
             this->stop_tokens,
             drafts ? static_cast<std::int64_t>(step_shape().max_decode_tokens) - 1 : 0,
-            step_shape().max_evicting_requests,
             filters,
             this->stream
         );
@@ -303,7 +302,7 @@ class graph_setup {
         const std::int64_t replaced_blocks = host_params.replaced_block_request_slots.ne(scratch_request_slot)
                                                  .sum()
                                                  .item<std::int64_t>();
-        return this->graphs->queue({
+        return this->graphs->queue_step_graph({
             .request_slots = first_values<std::int32_t>(host_params.request_slots, requests),
             .input_token_counts = first_values<std::int32_t>(host_params.input_token_counts, requests),
             .prefill_tokens = first_values<std::int64_t>(host_params.prefill_tokens, input_tokens),
@@ -323,6 +322,22 @@ class graph_setup {
             .drafts = drafts,
             .filters = filters,
         });
+    }
+
+    /*!
+     * @brief Runs queue_eviction on the eager table for the request slots request_slots in one list.
+     */
+    void evict_eagerly(const std::vector<std::int32_t>& request_slots) {
+        queue_eviction(this->eager_table, at::tensor(request_slots).to(device), communicator(), this->stream);
+    }
+
+    /*!
+     * @brief Queues queue_eviction_graph on the set for each of the request slots request_slots, in order.
+     */
+    void evict_replayed(const std::vector<std::int32_t>& request_slots) {
+        for (const std::int32_t request_slot : request_slots) {
+            this->graphs->queue_eviction_graph(static_cast<std::uint32_t>(request_slot));
+        }
     }
 
     void synchronize() const {
@@ -416,6 +431,65 @@ void require_equal_steps(
 
     const queue_step_output eager_output = setup.run_eager(params, drafts, filters);
     const queue_step_output replayed_output = setup.run_replayed(params, drafts, filters);
+    setup.synchronize();
+
+    REQUIRE((host_copy<std::int32_t>(replayed_output.generated_counts) == expected_counts));
+    require_equal_outputs(eager_output, replayed_output);
+    require_equal_tables(setup.eager_table, setup.replayed_table);
+}
+
+/*!
+ * @brief Gives each request in the request slots request_slots one input token at the history position 11 with the
+ * blocks 100, 101 and 102 at the RoPE positions 0, 4 and 8, and a policy whose cycles have 4 tokens, so that the
+ * request ends a cycle in a step.
+ */
+void setup_requests_at_cycle_end(
+    graph_setup& setup,
+    const queue_step_params& params,
+    const std::vector<std::int32_t>& request_slots,
+    std::int64_t history_position
+) {
+    setup.write_requests(params, request_slots, std::vector<std::int32_t>(request_slots.size(), 1));
+    for (const std::int32_t request_slot : request_slots) {
+        for (request_table* table : setup.tables()) {
+            table->tokens[request_slot].fill_(9);
+        }
+        setup.params[request_slot].cycle_tokens = 4;
+        setup.params[request_slot].mass_tokens = 4;
+        setup.params[request_slot].working_pages = 1;
+        setup.params[request_slot].capacity_pages = 2;
+        setup.params[request_slot].threshold_quantile = 0.0;
+        setup.params[request_slot].min_samples = 2;
+        setup.params[request_slot].attention_mass_decay = 0.25;
+        setup.set_decoding(request_slot, history_position);
+        for (request_table* table : setup.tables()) {
+            assign(table->block_ptrs[request_slot].narrow(0, 0, 3), std::vector<std::int64_t>{100, 101, 102});
+            assign(table->block_rope_positions[request_slot].narrow(0, 0, 3), std::vector<std::int32_t>{0, 4, 8});
+            assign(table->mass_sums[request_slot].narrow(0, 0, 3), std::vector<float>{2.0F, 1.0F, 0.5F});
+            assign(table->mass_norms[request_slot].narrow(0, 0, 3), std::vector<float>{4.0F, 3.0F, 1.0F});
+            table->block_counts[request_slot][0].fill_(3);
+            table->rope_positions[request_slot].fill_(history_position);
+        }
+    }
+}
+
+/*!
+ * @brief Runs one step eagerly and replayed, then the eviction of the request slots request_slots eagerly in one list
+ * and replayed with one call of queue_eviction_graph for each request slot in the order of request_slots, and requires
+ * equal outputs and tables.
+ */
+void require_equal_steps_with_eviction(
+    graph_setup& setup,
+    const queue_step_params& params,
+    const std::vector<std::int32_t>& request_slots,
+    const std::vector<std::int32_t>& expected_counts
+) {
+    setup.build_graphs();
+
+    const queue_step_output eager_output = setup.run_eager(params, without_drafts, without_filters);
+    const queue_step_output replayed_output = setup.run_replayed(params, without_drafts, without_filters);
+    setup.evict_eagerly(request_slots);
+    setup.evict_replayed(request_slots);
     setup.synchronize();
 
     REQUIRE((host_copy<std::int32_t>(replayed_output.generated_counts) == expected_counts));
@@ -554,7 +628,7 @@ TEST_CASE("a replayed step that accumulates mass equals the eager step") {
     REQUIRE(std::abs(sums[2] - (2.0F * 0.5625F + 0.5F + 0.25F)) <= 1e-6F);
 }
 
-TEST_CASE("a replayed step that evicts the pages of a request at its cycle end equals the eager step") {
+TEST_CASE("the eviction graph of one request after a replayed step that ends its cycle equals the eager eviction") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
@@ -564,29 +638,76 @@ TEST_CASE("a replayed step that evicts the pages of a request at its cycle end e
     );
     graph_setup setup(mass_model, std::nullopt);
     const queue_step_params params = setup.make_host_params(size_bucket);
-    setup_decoding_request_1(setup, params);
-    setup.params[1].cycle_tokens = 4;
-    setup.params[1].mass_tokens = 4;
-    setup.params[1].working_pages = 1;
-    setup.params[1].capacity_pages = 2;
-    setup.params[1].threshold_quantile = 0.0;
-    setup.params[1].min_samples = 2;
-    setup.params[1].attention_mass_decay = 0.25;
-    setup.set_decoding(1, 11);
-    for (request_table* table : setup.tables()) {
-        assign(table->block_ptrs[1].narrow(0, 0, 3), std::vector<std::int64_t>{100, 101, 102});
-        assign(table->block_rope_positions[1].narrow(0, 0, 3), std::vector<std::int32_t>{0, 4, 8});
-        assign(table->mass_sums[1].narrow(0, 0, 3), std::vector<float>{2.0F, 1.0F, 0.5F});
-        assign(table->mass_norms[1].narrow(0, 0, 3), std::vector<float>{4.0F, 3.0F, 1.0F});
-        table->block_counts[1][0].fill_(3);
-        table->rope_positions[1].fill_(11);
-    }
+    setup_requests_at_cycle_end(setup, params, {1}, 11);
 
-    require_equal_steps(setup, params, without_drafts, without_filters, {1, 0, 0});
+    require_equal_steps_with_eviction(setup, params, {1}, {1, 0, 0});
     REQUIRE(setup.replayed_table.block_counts[1][0].item<std::int32_t>() == 1);
     REQUIRE(setup.replayed_table.block_ptrs[1][0].item<std::int64_t>() == 102);
     REQUIRE(setup.replayed_table.rope_positions[1].item<std::int64_t>() == 4);
     REQUIRE(setup.replayed_table.density_counts[1][0].item<std::int64_t>() == 1);
+}
+
+TEST_CASE("two calls of the eviction graph in the order of two requests equal the eager eviction of both in one list") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    constant_mass_model mass_model(
+        at::tensor(std::vector<float>{0.5F, 0.25F}).to(device),
+        at::tensor(std::vector<float>{1.5F, 0.75F}).to(device)
+    );
+    graph_setup setup(mass_model, std::nullopt);
+    const queue_step_params params = setup.make_host_params(size_bucket);
+    setup_requests_at_cycle_end(setup, params, {2, 0}, 11);
+
+    require_equal_steps_with_eviction(setup, params, {2, 0}, {1, 1, 0});
+    for (const std::int64_t request_slot : {2, 0}) {
+        REQUIRE(setup.replayed_table.block_counts[request_slot][0].item<std::int32_t>() == 1);
+        REQUIRE(setup.replayed_table.block_ptrs[request_slot][0].item<std::int64_t>() == 102);
+        REQUIRE(setup.replayed_table.rope_positions[request_slot].item<std::int64_t>() == 4);
+        REQUIRE(setup.replayed_table.density_counts[request_slot][0].item<std::int64_t>() == 1);
+    }
+}
+
+TEST_CASE("a replayed step that ends no cycle and no call of the eviction graph leave the eviction fields unchanged") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    constant_mass_model mass_model(
+        at::tensor(std::vector<float>{0.5F, 0.25F}).to(device),
+        at::tensor(std::vector<float>{1.5F, 0.75F}).to(device)
+    );
+    graph_setup setup(mass_model, std::nullopt);
+    const queue_step_params params = setup.make_host_params(size_bucket);
+    setup_requests_at_cycle_end(setup, params, {1}, 9);
+    for (request_table* table : setup.tables()) {
+        table->density_counts[1].fill_(7);
+        table->density_means[1].fill_(0.25);
+        table->density_m2s[1].fill_(0.5);
+        table->score_counts[1].fill_(9);
+        table->score_means[1].fill_(0.75);
+        table->score_m2s[1].fill_(1.5);
+    }
+    const auto moments = [&setup] {
+        return std::vector<at::Tensor>{
+            setup.replayed_table.density_counts[1].clone(),
+            setup.replayed_table.density_means[1].clone(),
+            setup.replayed_table.density_m2s[1].clone(),
+            setup.replayed_table.score_counts[1].clone(),
+            setup.replayed_table.score_means[1].clone(),
+            setup.replayed_table.score_m2s[1].clone(),
+        };
+    };
+    const std::vector<at::Tensor> moments_before = moments();
+
+    require_equal_steps(setup, params, without_drafts, without_filters, {1, 0, 0});
+
+    const std::vector<at::Tensor> moments_after = moments();
+    for (std::size_t field = 0; field < moments_before.size(); field++) {
+        REQUIRE(at::equal(moments_before[field], moments_after[field]));
+    }
+    REQUIRE(setup.replayed_table.block_counts[1][0].item<std::int32_t>() == 3);
+    REQUIRE(setup.replayed_table.block_ptrs[1][0].item<std::int64_t>() == 100);
+    REQUIRE(setup.replayed_table.rope_positions[1].item<std::int64_t>() == 10);
 }
 
 TEST_CASE("two steps queued without a wait between them equal two eager steps and keep separate outputs") {
@@ -986,7 +1107,6 @@ TEST_CASE("the set of two ranks captures the eviction of one request with a numb
         SKIP("no CUDA device");
     }
     engine_shape shape = step_shape();
-    shape.max_evicting_requests = 1;
     shape.max_context_window = 5 * shape.page_size;
 
     const std::vector<std::string> errors = construction_errors(shape);
@@ -994,28 +1114,11 @@ TEST_CASE("the set of two ranks captures the eviction of one request with a numb
     REQUIRE((errors == std::vector<std::string>(2)));
 }
 
-TEST_CASE("the set throws when a CUDA graph cannot capture the all-reduce of the pages of the evicting requests") {
-    if (c10::cuda::device_count() == 0) {
-        SKIP("no CUDA device");
-    }
-    engine_shape shape = step_shape();
-    shape.max_running_requests = 64;
-    shape.max_evicting_requests = 64;
-    shape.max_context_window = 32769 * shape.page_size;
-
-    const std::vector<std::string> errors = construction_errors(shape);
-
-    for (const std::string& error : errors) {
-        REQUIRE(error.find("all-reduce") != std::string::npos);
-    }
-}
-
 TEST_CASE("the set throws when a CUDA graph cannot capture the all-gather of the scores of one kv layout") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
     engine_shape shape = step_shape();
-    shape.max_evicting_requests = 1;
     shape.max_context_window = 300000 * shape.page_size;
 
     const std::vector<std::string> errors = construction_errors(shape);

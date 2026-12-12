@@ -43,14 +43,13 @@ const auto recurrent_state_kind = static_cast<std::uint8_t>(
 
 using density_rows = std::vector<std::vector<double>>;  // [blocks, query heads]
 
-engine_shape eviction_shape(std::size_t max_evicting_requests) {
+engine_shape eviction_shape() {
     return engine_shape{
         .page_size = static_cast<std::size_t>(page_size),
         .max_decode_tokens = 1,
         .max_running_requests = 3,
         .max_context_window = 64,
         .max_prefill_tokens = 8,
-        .max_evicting_requests = max_evicting_requests,
     };
 }
 
@@ -59,14 +58,14 @@ kv_block_descriptor kv_layout(std::uint32_t layout_id, std::size_t query_heads) 
 }
 
 request_table make_table(const std::vector<block_descriptor>& descriptors, const communicator& comm) {
-    return make_request_table(eviction_shape(2), descriptors, 0, at::kFloat, comm, device);
+    return make_request_table(eviction_shape(), descriptors, 0, at::kFloat, comm, device);
 }
 
 /*!
  * @return A table of one GPU whose layouts of one page per block have room for 640 pages.
  */
 request_table make_long_table(const std::vector<block_descriptor>& descriptors) {
-    engine_shape shape = eviction_shape(2);
+    engine_shape shape = eviction_shape();
     shape.max_context_window = 640 * static_cast<std::size_t>(page_size);
     return make_request_table(shape, descriptors, 0, at::kFloat, communicator(), device);
 }
@@ -650,12 +649,12 @@ block_ptrs_of_pages(std::int64_t request_slot, std::int64_t d, const std::vector
 }
 
 /*!
- * @brief Runs evict_pages on table for evicting_request_slots on the current stream and returns the host reference of
+ * @brief Runs queue_eviction on table for evicting_request_slots on the current stream and returns the host reference of
  * the same eviction, computed from table before the call.
  */
 request_table evict_and_expect(request_table& table, const std::vector<std::int32_t>& evicting_request_slots) {
     std::vector<request_table> expected = evict_on_host(std::span(&table, 1), evicting_request_slots);
-    evict_pages(
+    queue_eviction(
         table,
         make_evicting_request_slots(evicting_request_slots),
         communicator(),
@@ -670,7 +669,7 @@ request_table evict_and_expect(request_table& table, const std::vector<std::int3
 std::vector<request_table> make_rank_tables(
     const std::vector<std::vector<block_descriptor>>& descriptors,
     const std::vector<communicator>& communicators,
-    const engine_shape& shape = eviction_shape(2)
+    const engine_shape& shape = eviction_shape()
 ) {
     std::vector<request_table> tables(descriptors.size());
     run_on_ranks(descriptors.size(), [&](std::size_t rank) {
@@ -680,7 +679,7 @@ std::vector<request_table> make_rank_tables(
 }
 
 /*!
- * @brief Runs evict_pages on every rank for evicting_request_slots, each rank on its own thread.
+ * @brief Runs queue_eviction on every rank for evicting_request_slots, each rank on its own thread.
  */
 void evict_on_ranks(
     std::vector<request_table>& tables,
@@ -690,7 +689,7 @@ void evict_on_ranks(
     const at::Tensor request_slots = make_evicting_request_slots(evicting_request_slots);
     c10::cuda::device_synchronize();
     run_on_ranks(tables.size(), [&](std::size_t rank) {
-        evict_pages(tables[rank], request_slots, communicators[rank], c10::cuda::getCurrentCUDAStream());
+        queue_eviction(tables[rank], request_slots, communicators[rank], c10::cuda::getCurrentCUDAStream());
     });
 }
 
@@ -749,7 +748,7 @@ TEST_CASE("an eviction that names no request leaves the table unchanged") {
     set_two_evicting_kv_layouts(table, descriptors);
     const request_table before = copy_table(table, device);
 
-    evict_pages(
+    queue_eviction(
         table,
         make_evicting_request_slots({scratch_request_slot, scratch_request_slot}),
         communicator(),
@@ -1083,7 +1082,7 @@ TEST_CASE("one call evicts two requests with different policies and changes no o
     const std::vector<std::int32_t> evicting_request_slots{2, 0, scratch_request_slot};
 
     std::vector<request_table> expected = evict_on_host(std::span(&table, 1), evicting_request_slots);
-    evict_pages(
+    queue_eviction(
         table,
         make_evicting_request_slots(evicting_request_slots),
         communicator(),
@@ -1206,7 +1205,7 @@ TEST_CASE("two evictions of equal tables give bitwise equal tables") {
             set_unit_moments(table, request_slot, 0);
             set_unit_moments(table, request_slot, 1);
         }
-        evict_pages(table, make_evicting_request_slots({2, 0}), communicator(), c10::cuda::getCurrentCUDAStream());
+        queue_eviction(table, make_evicting_request_slots({2, 0}), communicator(), c10::cuda::getCurrentCUDAStream());
     }
 
     REQUIRE(list_ptrs(tables[0], 0, 0).size() < 16);
@@ -1251,10 +1250,10 @@ TEST_CASE("an eviction of two ranks that a CUDA graph captures and replays equal
 
     run_on_ranks(2, [&](std::size_t rank) {
         const c10::cuda::CUDAStream stream = c10::cuda::getCurrentCUDAStream();
-        evict_pages(eager_tables[rank], evicting_request_slots, communicators[rank], stream);
+        queue_eviction(eager_tables[rank], evicting_request_slots, communicators[rank], stream);
         at::cuda::CUDAGraph graph;
         graph.capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
-        evict_pages(replayed_tables[rank], evicting_request_slots, communicators[rank], stream);
+        queue_eviction(replayed_tables[rank], evicting_request_slots, communicators[rank], stream);
         graph.capture_end();
         graph.replay();
         stream.synchronize();
@@ -1373,7 +1372,7 @@ TEST_CASE("an engine without evicting requests evicts nothing") {
     set_two_evicting_kv_layouts(table, descriptors);
     const request_table before = copy_table(table, device);
 
-    evict_pages(table, make_evicting_request_slots({}), communicator(), c10::cuda::getCurrentCUDAStream());
+    queue_eviction(table, make_evicting_request_slots({}), communicator(), c10::cuda::getCurrentCUDAStream());
 
     REQUIRE(bitwise_equal_tables(table, before));
 }
@@ -1382,7 +1381,7 @@ TEST_CASE("replicas whose scores need two gathers evict by the larger score of t
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    engine_shape shape = eviction_shape(2);
+    engine_shape shape = eviction_shape();
     shape.max_context_window = 65536 * static_cast<std::size_t>(page_size);
     const std::vector<std::vector<block_descriptor>> descriptors{
         {kv_layout(0, 1), kv_layout(1, 1), kv_layout(2, 1)},
@@ -1445,7 +1444,7 @@ TEST_CASE("ranks without a shared kv layout queue no all-gather") {
     // Rank 1 queues only the all-reduce of an empty page mask, so a gather of rank 0 would wait forever.
     run_on_ranks(2, [&](std::size_t rank) {
         if (rank == 0) {
-            evict_pages(table, request_slots, communicators[0], c10::cuda::getCurrentCUDAStream());
+            queue_eviction(table, request_slots, communicators[0], c10::cuda::getCurrentCUDAStream());
         } else {
             at::Tensor no_pages = at::zeros({2, 16}, at::device(device).dtype(at::kFloat));
             communicators[1].all_reduce(no_pages);
@@ -1460,7 +1459,7 @@ TEST_CASE("two ranks evict one request of 5 pages eagerly and in a replayed CUDA
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    engine_shape shape = eviction_shape(1);
+    engine_shape shape = eviction_shape();
     shape.max_context_window = 5 * static_cast<std::size_t>(page_size);
     const std::vector<std::vector<block_descriptor>> descriptors(2, one_kv_layout());
     const std::vector<communicator> communicators = communicator::make_on_one_device(device, 2);
@@ -1486,10 +1485,10 @@ TEST_CASE("two ranks evict one request of 5 pages eagerly and in a replayed CUDA
 
     run_on_ranks(2, [&](std::size_t rank) {
         const c10::cuda::CUDAStream stream = c10::cuda::getCurrentCUDAStream();
-        evict_pages(eager_tables[rank], request_slots, communicators[rank], stream);
+        queue_eviction(eager_tables[rank], request_slots, communicators[rank], stream);
         at::cuda::CUDAGraph graph;
         graph.capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
-        evict_pages(replayed_tables[rank], request_slots, communicators[rank], stream);
+        queue_eviction(replayed_tables[rank], request_slots, communicators[rank], stream);
         graph.capture_end();
         graph.replay();
         stream.synchronize();

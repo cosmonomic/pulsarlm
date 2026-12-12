@@ -43,7 +43,6 @@ engine_shape make_shape(std::size_t max_context_window) {
         .max_running_requests = static_cast<std::size_t>(used_request_slots),
         .max_context_window = max_context_window,
         .max_prefill_tokens = 8,
-        .max_evicting_requests = 2,
     };
 }
 

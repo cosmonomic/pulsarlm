@@ -69,7 +69,6 @@ engine_shape manager_shape() {
         .max_running_requests = 4,
         .max_context_window = 1024,
         .max_prefill_tokens = 64,
-        .max_evicting_requests = 2,
     };
 }
 

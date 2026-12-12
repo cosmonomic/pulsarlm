@@ -75,7 +75,6 @@ class step_setup {
      * @brief The params of the requests in the request slots 0, 1 and 2, as write_params last wrote them.
      */
     std::vector<request_params> params;
-    std::size_t max_evicting_requests = step_shape().max_evicting_requests;
 
     step_setup()
     : step_setup(model_layouts::kv, std::nullopt) {}
@@ -251,10 +250,8 @@ class step_setup {
             this->head,
             this->verifier,
             this->drafter.has_value() ? &*this->drafter : nullptr,
-            communicator(),
             this->stop_tokens,
             num_drafts,
-            this->max_evicting_requests,
             false,
             c10::cuda::getCurrentCUDAStream()
         );
@@ -487,16 +484,20 @@ void setup_prefill_chunk_at_cycle_end(step_setup& setup, std::uint32_t capacity_
 }
 
 /*!
- * @brief Writes capacity_pages to the params of the requests in the request slots request_slots and queues evict_pages
- * for them, followed by the scratch request slot up to max_evicting_requests of step_shape().
+ * @brief Writes capacity_pages to the params of the requests in the request slots request_slots and queues queue_eviction
+ * for them.
  */
 void evict_eagerly(step_setup& setup, std::vector<std::int32_t> request_slots, std::uint32_t capacity_pages) {
     for (const std::int32_t request_slot : request_slots) {
         setup.params[request_slot].capacity_pages = capacity_pages;
         setup.write_params(request_slot);
     }
-    request_slots.resize(step_shape().max_evicting_requests, scratch_request_slot);
-    evict_pages(setup.table, at::tensor(request_slots).to(device), communicator(), c10::cuda::getCurrentCUDAStream());
+    queue_eviction(
+        setup.table,
+        at::tensor(request_slots).to(device),
+        communicator(),
+        c10::cuda::getCurrentCUDAStream()
+    );
 }
 
 /*!
@@ -527,10 +528,8 @@ queue_step_output run_with_head(step_setup& setup, pulsarlm::lm_head& head) {
         head,
         setup.verifier,
         nullptr,
-        communicator(),
         setup.stop_tokens,
         no_drafts,
-        setup.max_evicting_requests,
         false,
         c10::cuda::getCurrentCUDAStream()
     );
@@ -950,6 +949,7 @@ TEST_CASE(
 
     setup.run(no_drafts);
     eager_setup.run(no_drafts);
+    evict_eagerly(setup, {0}, 2);
     evict_eagerly(eager_setup, {0}, 2);
 
     REQUIRE(entry(setup.table.history_positions, 0) == 12);
@@ -976,6 +976,7 @@ TEST_CASE("a step in which two requests end a cycle evicts both in the order of 
 
     setup.run(no_drafts);
     eager_setup.run(no_drafts);
+    evict_eagerly(setup, {2, 0}, 2);
     evict_eagerly(eager_setup, {2, 0}, 2);
 
     for (const std::int64_t request_slot : {2, 0}) {
@@ -988,21 +989,54 @@ TEST_CASE("a step in which two requests end a cycle evicts both in the order of 
     REQUIRE(equal_request_slots(setup.table, eager_setup.table));
 }
 
-TEST_CASE("a step of an engine without evicting requests runs like a step with them") {
+TEST_CASE("a step in which no request ends a cycle leaves the eviction fields of the table unchanged") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    engine_shape shape = step_shape();
-    shape.max_evicting_requests = 0;
     step_setup setup;
-    setup.max_evicting_requests = shape.max_evicting_requests;
-    setup.queue_params = make_padding_params(shape, setup.descriptors, size_bucket, device);
-    setup_decoding_request_1(setup);
+    setup_prefill_chunk_at_cycle_end(setup, 2);
+    setup.params[0].cycle_tokens = 8;
+    setup.write_params(0);
+    setup.table.density_counts[0].fill_(7);
+    setup.table.density_means[0].fill_(0.25);
+    setup.table.density_m2s[0].fill_(0.5);
+    setup.table.score_counts[0].fill_(9);
+    setup.table.score_means[0].fill_(0.75);
+    setup.table.score_m2s[0].fill_(1.5);
+    setup.table.mass_norms[0].narrow(0, 0, 2).fill_(3.0F);
+    const std::vector<at::Tensor> moments{
+        setup.table.density_counts[0].clone(),
+        setup.table.density_means[0].clone(),
+        setup.table.density_m2s[0].clone(),
+        setup.table.score_counts[0].clone(),
+        setup.table.score_means[0].clone(),
+        setup.table.score_m2s[0].clone(),
+        setup.table.mass_norms[0].narrow(0, 0, 2).clone(),
+    };
 
-    const queue_step_output output = setup.run(no_drafts);
+    setup.run(no_drafts);
 
-    REQUIRE(first_generated_token(output, 0) == 10);
-    REQUIRE(entry(setup.table.history_positions, 1) == 21);
+    const std::vector<at::Tensor> moments_after{
+        setup.table.density_counts[0],
+        setup.table.density_means[0],
+        setup.table.density_m2s[0],
+        setup.table.score_counts[0],
+        setup.table.score_means[0],
+        setup.table.score_m2s[0],
+        setup.table.mass_norms[0].narrow(0, 0, 2),
+    };
+    for (std::size_t field = 0; field < moments.size(); field++) {
+        REQUIRE(at::equal(moments[field], moments_after[field]));
+    }
+    REQUIRE(entry(setup.table.history_positions, 0) == 12);
+    REQUIRE(setup.table.block_counts[0][0].item<std::int32_t>() == 3);
+    REQUIRE(
+        (host_copy<std::int64_t>(setup.table.block_ptrs[0].narrow(0, 0, 3)) == std::vector<std::int64_t>{100, 101, 102})
+    );
+    REQUIRE(
+        (host_copy<std::int32_t>(setup.table.block_rope_positions[0].narrow(0, 0, 3)) ==
+         std::vector<std::int32_t>{0, 4, 8})
+    );
 }
 
 TEST_CASE("a prefill chunk that ends before the prefill end position draws no token, and the next chunk draws one") {

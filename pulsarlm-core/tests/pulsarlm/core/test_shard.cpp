@@ -57,7 +57,6 @@ engine_shape shard_shape() {
         .max_running_requests = 3,
         .max_context_window = 32,
         .max_prefill_tokens = 8,
-        .max_evicting_requests = 2,
     };
 }
 
@@ -1080,6 +1079,55 @@ TEST_CASE("a request with a capacity keeps its sink page and its newest pages at
         REQUIRE(std::ranges::contains(released, block_key{.page_digest = page_digests[page], .layout_id = kv_layout}));
     }
     setup.remove(0);
+}
+
+TEST_CASE("three requests that end a cycle in the same step each end in the state of the request run alone") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    test_store alone_store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
+    shard_setup alone(alone_store.store, model_layouts::kv, std::nullopt);
+    const block_store::lease alone_lease = alone_store.store.open_lease();
+    test_store together_store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
+    shard_setup together(together_store.store, model_layouts::kv, std::nullopt);
+    const block_store::lease together_lease = together_store.store.open_lease();
+    REQUIRE(
+        alone.add(0, new_request(successors(1, 4), alone.descriptors(), capacity_policy()), alone_lease).has_value()
+    );
+    for (std::uint32_t request_slot = 0; request_slot < 3; request_slot++) {
+        REQUIRE(together
+                    .add(
+                        request_slot,
+                        new_request(successors(1, 4), together.descriptors(), capacity_policy()),
+                        together_lease
+                    )
+                    .has_value());
+    }
+    REQUIRE((alone.generate(plan({0}, {4})) == token_lists_type{{5}}));
+    REQUIRE((together.generate(plan({0, 1, 2}, {4, 4, 4})) == token_lists_type{{5}, {5}, {5}}));
+
+    for (std::size_t cycle_end = 1; cycle_end <= 6; cycle_end++) {
+        const state_record expected = alone.stored_state(0);
+        require_capacity_state(expected, successors(1, 4 * cycle_end));
+        for (std::uint32_t request_slot = 0; request_slot < 3; request_slot++) {
+            REQUIRE((together.stored_state(request_slot) == expected));
+        }
+        for (std::size_t step = 0; step < 4; step++) {
+            const std::vector<std::int64_t> expected_token = successors(
+                static_cast<std::int64_t>(4 * cycle_end + 2 + step),
+                1
+            );
+            REQUIRE((alone.decode(0) == expected_token));
+            REQUIRE(
+                (together.generate(plan({0, 1, 2}, {1, 1, 1})) ==
+                 token_lists_type{expected_token, expected_token, expected_token})
+            );
+        }
+    }
+    alone.remove(0);
+    for (std::uint32_t request_slot = 0; request_slot < 3; request_slot++) {
+        together.remove(request_slot);
+    }
 }
 
 TEST_CASE("store_blocks returns no state for an evicting request before its first cycle end") {
