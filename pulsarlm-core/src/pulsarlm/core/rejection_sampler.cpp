@@ -125,7 +125,7 @@ verification_output rejection_sampler::operator()(
     const at::Tensor pair_requests = at::arange(requests, options).repeat_interleave(drafts);
     const at::Tensor pair_drafts = at::arange(drafts, options).repeat({requests});
     const at::Tensor offsets = inputs.logit_offsets.to(at::kLong);
-    const at::Tensor last_rows = offsets.narrow(0, 1, requests) - 1;
+    const at::Tensor last_rows = (offsets.narrow(0, 1, requests) - 1).clamp_min(0);
     const at::Tensor pair_rows = at::minimum(
         offsets.narrow(0, 0, requests).index_select(0, pair_requests) + pair_drafts,
         last_rows.index_select(0, pair_requests)
@@ -170,8 +170,8 @@ verification_output rejection_sampler::operator()(
     const at::Tensor accepts = counted & (log_p_draft > negative_infinity) &
         (at::log(uniforms) + log_q_draft <= log_p_draft);
 
-    // The accepted draft tokens lead the drafts of a request, end after the first stop token, and leave room for the
-    // next token under max_accepted.
+    // The kept draft tokens lead the drafts of a request, end before the first accepted stop token, and leave room for
+    // the next token under max_accepted.
     const at::Tensor accepted = accepts.view({requests, drafts}).to(at::kLong).cumprod(1).sum(1);
     at::Tensor limit = inputs.max_accepted.to(at::kLong) - 1;
     if (inputs.stop_tokens.numel() > 0 && drafts > 0) {
@@ -179,7 +179,7 @@ verification_output rejection_sampler::operator()(
             (pair_drafts.view({requests, drafts}) < accepted.unsqueeze(1));
         const at::Tensor first_stop = at::where(
             stops.any(1),
-            stops.to(at::kLong).argmax(1) + 1,
+            stops.to(at::kLong).argmax(1),
             at::full_like(accepted, drafts + 1)
         );
         limit = at::minimum(limit, first_stop);

@@ -441,7 +441,7 @@ step_params make_step_params(std::span<const request_progress> requests, const e
         );
         if (bound >= request.prefill_end_position) {
             const std::uint64_t generated_tokens = bound - request.prefill_end_position + 1;
-            if (request.unfinished_step_count > 0 || generated_tokens >= request.max_generated_tokens) {
+            if (generated_tokens >= request.max_generated_tokens) {
                 continue;
             }
             const bool drafts = max_decode_tokens > 1 && !near_cycle_end &&
@@ -1156,13 +1156,16 @@ void scheduler::apply_request_output(
     request.history_position += kept_token_count;
     request.rope_position += kept_token_count;
 
-    const auto stop = std::ranges::find_first_of(generated_tokens, this->stop_tokens);
-    const bool stopped = stop != generated_tokens.end();
-    const std::span<const std::int64_t> accepted_tokens = stopped
-        ? generated_tokens.first(static_cast<std::size_t>(stop - generated_tokens.begin()) + 1)
-        : generated_tokens;
-    request.generated_token_count += accepted_tokens.size();
-    const std::span<const std::int64_t> delivered_tokens = request.delivers_tokens ? accepted_tokens
+    const auto is_stop_token = [this](std::int64_t token) {
+        return std::ranges::find(this->stop_tokens, token) != this->stop_tokens.end();
+    };
+    assert(
+        generated_tokens.empty() ||
+        std::ranges::none_of(generated_tokens.first(generated_tokens.size() - 1), is_stop_token)
+    );
+    const bool stopped = !generated_tokens.empty() && is_stop_token(generated_tokens.back());
+    request.generated_token_count += generated_tokens.size();
+    const std::span<const std::int64_t> delivered_tokens = request.delivers_tokens ? generated_tokens
                                                                                    : std::span<const std::int64_t>();
     request.tokens.insert(request.tokens.end(), delivered_tokens.begin(), delivered_tokens.end());
 

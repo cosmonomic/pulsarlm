@@ -297,6 +297,7 @@ class shard_state {
     rejection_sampler verifier;
     std::optional<draft_sampler> drafter;
     at::Tensor stop_tokens;
+    std::vector<std::int64_t> host_stop_tokens;
     block_manager manager;
     step_graph_set graphs;
     std::vector<std::optional<request_record>> records;  // [max_running_requests]
@@ -372,6 +373,7 @@ shard_state::shard_state(
   verifier(communicator(comm), this->modules.lm_head->vocab_rows()),
   drafter(make_shard_drafter(this->modules, comm, shape)),
   stop_tokens(at::tensor(std::vector<std::int64_t>(stop_tokens.begin(), stop_tokens.end()), at::kLong).to(device)),
+  host_stop_tokens(stop_tokens.begin(), stop_tokens.end()),
   manager(device, this->descriptors, shape, block_capacity_bytes, store, copy_stream, store_retry_policy),
   graphs(
       this->table,
@@ -770,6 +772,10 @@ task<std::vector<std::uint32_t>> shard_state::prepare(step_params params) {
         if (request.prefill_tokens.empty()) {
             assert(count == 1 || count == max_decode_tokens);
             assert(generated_token_count(table_params, bound) < table_params.max_generated_tokens);
+            assert(
+                request.unfinished_input_token_count > 0 ||
+                std::ranges::find(this->host_stop_tokens, request.next_token) == this->host_stop_tokens.end()
+            );
             drafts = drafts || (count == max_decode_tokens && max_decode_tokens > 1);
         } else {
             assert(count <= request.prefill_tokens.size());
@@ -934,15 +940,14 @@ task<step_output> shard_state::step(step_params params) {
         assert(generated_count <= max_decode_tokens);
 
         std::vector<std::int64_t> kept_tokens;
-        if (chunk_tokens[i].empty()) {
-            assert(generated_count >= 1);
-            kept_tokens.push_back(request.next_token);
-            kept_tokens.insert(kept_tokens.end(), generated, generated + generated_count - 1);
-        } else {
+        if (!chunk_tokens[i].empty()) {
             kept_tokens = std::move(chunk_tokens[i]);
             assert(
                 generated_count == (request.history_position + count >= table_params.prefill_end_position ? 1U : 0U)
             );
+        } else if (generated_count > 0) {
+            kept_tokens.push_back(request.next_token);
+            kept_tokens.insert(kept_tokens.end(), generated, generated + generated_count - 1);
         }
         std::vector<digest> completed_page_digests;
         for (const std::int64_t token : kept_tokens) {

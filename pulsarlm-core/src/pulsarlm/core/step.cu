@@ -454,11 +454,47 @@ void write_requests_to_table(
     table.rope_positions.index_add_(0, request_slot_indices, kept);
 }
 
+/*!
+ * @brief The params of a step in which each request that would read a stop token of the table as its first input
+ * token is an entry without a request, which names the scratch request slot and has the input token count 0.
+ */
+queue_step_params without_stopped_requests(
+    const request_table& table,
+    const queue_step_params& params,
+    const at::Tensor& stop_tokens,
+    c10::cuda::CUDAStream stream
+) {
+    if (stop_tokens.numel() == 0) {
+        return params;
+    }
+    const step_request_params request_slot_params = gather_request_params(table, params.request_slots, stream);
+    const at::Tensor history_positions = table.history_positions.index_select(0, params.request_slots);
+    const at::Tensor stopped = find_table_token_readers(params, request_slot_params, history_positions) &
+        at::isin(table.tokens.index_select(0, params.request_slots), stop_tokens);
+    const auto scratch_request_slot = static_cast<std::int32_t>(table.block_counts.size(0) - 1);
+    queue_step_params running_params = params;
+    running_params.request_slots = at::where(stopped, scratch_request_slot, params.request_slots).to(at::kInt);
+    running_params.input_token_counts = at::where(stopped, 0, params.input_token_counts).to(at::kInt);
+
+    const std::int64_t requests = params.request_slots.size(0);
+    const std::int64_t tokens = params.prefill_tokens.size(0);
+    const at::Tensor planned_offsets = prepend_zero_row(at::cumsum(params.input_token_counts, 0, at::kInt));
+    const at::Tensor running_offsets = prepend_zero_row(at::cumsum(running_params.input_token_counts, 0, at::kInt));
+    const at::Tensor positions = at::arange(tokens, running_offsets.options());
+    const at::Tensor
+        position_requests = at::searchsorted(running_offsets.narrow(0, 1, requests), positions, false, true)
+                                .clamp_max(requests - 1);
+    const at::Tensor planned_positions = planned_offsets.index_select(0, position_requests) + positions -
+        running_offsets.index_select(0, position_requests);
+    running_params.prefill_tokens = params.prefill_tokens.index_select(0, planned_positions.clamp(0, tokens - 1));
+    return running_params;
+}
+
 }  // namespace
 
 queue_step_output queue_step(
     request_table& table,
-    const queue_step_params& queue_params,
+    const queue_step_params& params,
     pulsarlm::model& model,
     pulsarlm::lm_head& head,
     rejection_sampler& verifier,
@@ -469,6 +505,7 @@ queue_step_output queue_step(
     c10::cuda::CUDAStream stream
 ) {
     c10::cuda::CUDAStreamGuard guard(stream);
+    const queue_step_params queue_params = without_stopped_requests(table, params, stop_tokens, stream);
     const auto max_decode_tokens = static_cast<std::int64_t>(table.max_decode_tokens);
     const std::int64_t tokens = queue_params.prefill_tokens.size(0);
     const std::int64_t requests = queue_params.request_slots.size(0);
@@ -477,24 +514,29 @@ queue_step_output queue_step(
     assert(num_drafts >= 0 && num_drafts <= max_decode_tokens - 1);
     assert(num_drafts == 0 || drafter != nullptr);
 
-    const step_request_params params = gather_request_params(table, request_slots, stream);
+    const step_request_params request_slot_params = gather_request_params(table, request_slots, stream);
     add_blocks(table, queue_params, stream);
     const at::Tensor dropped_block_counts = remove_passed_sliding_window_blocks(table, queue_params, stream);
     batch b = make_batch(table, queue_params, stream);
 
     const at::Tensor& history_positions = b.request_history_positions;
     const at::Tensor inside_requests = input_token_counts.gt(0);
-    const at::Tensor reads_table_tokens = find_table_token_readers(queue_params, params, history_positions);
+    const at::Tensor reads_table_tokens = find_table_token_readers(
+        queue_params,
+        request_slot_params,
+        history_positions
+    );
     const at::Tensor drafts = reads_table_tokens & input_token_counts.gt(1);
     const at::Tensor draws = inside_requests &
-        (history_positions + input_token_counts.to(at::kLong)).ge(params.prefill_end_positions);
-    const at::Tensor draw_counts = (history_positions - params.prefill_end_positions + 1).clamp_min(0);
+        (history_positions + input_token_counts.to(at::kLong)).ge(request_slot_params.prefill_end_positions);
+    const at::Tensor draw_counts = (history_positions - request_slot_params.prefill_end_positions + 1).clamp_min(0);
 
-    const sampling_inputs sampling = make_step_sampling_inputs(params, draw_counts, filters);
+    const sampling_inputs sampling = make_step_sampling_inputs(request_slot_params, draw_counts, filters);
     const at::Tensor first_tokens = table.tokens.index_select(0, request_slots);
     const at::Tensor hidden_before = table.draft_hidden.index_select(0, request_slots);
-    const at::Tensor
-        max_accepted = (params.max_generated_tokens - draw_counts).clamp_max(max_decode_tokens).to(at::kInt);
+    const at::Tensor max_accepted = (request_slot_params.max_generated_tokens - draw_counts)
+                                        .clamp_max(max_decode_tokens)
+                                        .to(at::kInt);
 
     const draft_output drafted = num_drafts > 0
         ? drafter->draft(b, first_tokens, hidden_before, drafts, sampling, num_drafts, stream)
