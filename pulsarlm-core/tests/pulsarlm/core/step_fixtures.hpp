@@ -23,9 +23,15 @@ namespace pulsarlm::core::testing {
 
 inline constexpr std::int64_t vocabulary = 32;
 
-enum class model_layouts { kv, kv_and_recurrent_state };
+enum class model_layouts { kv, kv_and_recurrent_state, kv_and_sliding_window };
 
 inline constexpr std::size_t successor_block_bytes = 64;
+
+/*!
+ * @brief The window of the sliding window layout of model_layouts::kv_and_sliding_window, which is no multiple of the
+ * page size of step_shape().
+ */
+inline constexpr std::size_t successor_window = 6;
 
 inline std::vector<block_descriptor> make_model_descriptors(model_layouts layouts, std::size_t block_bytes) {
     std::vector<block_descriptor> descriptors{
@@ -33,6 +39,11 @@ inline std::vector<block_descriptor> make_model_descriptors(model_layouts layout
     };
     if (layouts == model_layouts::kv_and_recurrent_state) {
         descriptors.push_back(recurrent_state_block_descriptor{.bytes = block_bytes, .layout_id = 1});
+    }
+    if (layouts == model_layouts::kv_and_sliding_window) {
+        descriptors.push_back(
+            sliding_window_block_descriptor{.bytes = block_bytes, .layout_id = 2, .window = successor_window}
+        );
     }
     return descriptors;
 }
@@ -77,6 +88,43 @@ class successor_model final : public pulsarlm::model {
 
   private:
     std::vector<block_descriptor> descriptors;
+};
+
+/*!
+ * @brief A successor_model that copies the sequence offsets and the RoPE positions of the sequence blocks of every
+ * batch to tensors of the test, so that the test can read the block lists that the last step used.
+ */
+class list_recording_model final : public pulsarlm::model {
+  public:
+    /*!
+     * @param sequence_offsets int32 [layouts, max_running_requests + 1] on the GPU of the step.
+     * @param sequence_rope_positions int32 [max_running_requests x slot blocks] on the GPU of the step.
+     */
+    list_recording_model(
+        model_layouts layouts,
+        const at::Tensor& sequence_offsets,
+        const at::Tensor& sequence_rope_positions
+    )
+    : successor(layouts),
+      sequence_offsets(sequence_offsets),
+      sequence_rope_positions(sequence_rope_positions) {}
+
+    std::span<const block_descriptor> block_descriptors() const override {
+        return this->successor.block_descriptors();
+    }
+
+    model_output operator()(const batch& b, c10::cuda::CUDAStream stream) override {
+        c10::cuda::CUDAStreamGuard guard(stream);
+        model_output output = this->successor(b, stream);
+        this->sequence_offsets.copy_(b.sequence_offsets);
+        this->sequence_rope_positions.copy_(b.sequence_rope_positions);
+        return output;
+    }
+
+  private:
+    successor_model successor;
+    at::Tensor sequence_offsets;  // int32 [layouts, max_running_requests + 1]
+    at::Tensor sequence_rope_positions;  // int32 [max_running_requests x slot blocks]
 };
 
 /*!
@@ -333,6 +381,7 @@ inline request_table copy_table(const request_table& table, at::Device target) {
         .layout_mass_offsets = copy(table.layout_mass_offsets),
         .layout_head_offsets = copy(table.layout_head_offsets),
         .recurrent_layout_offsets = copy(table.recurrent_layout_offsets),
+        .sliding_window_layouts = copy(table.sliding_window_layouts),
         .layout_kinds = copy(table.layout_kinds),
         .followed_layouts = copy(table.followed_layouts),
         .replica_layout_indices = copy(table.replica_layout_indices),
@@ -382,6 +431,7 @@ inline std::vector<at::Tensor> table_fields(const request_table& table) {
         table.layout_mass_offsets,
         table.layout_head_offsets,
         table.recurrent_layout_offsets,
+        table.sliding_window_layouts,
         table.layout_kinds,
         table.followed_layouts,
         table.replica_layout_indices,

@@ -552,6 +552,166 @@ void require_resume_from_hot_and_stored_blocks(model_layouts layouts) {
     second.remove(0);
 }
 
+/*!
+ * @brief The block lists of request 0 of the last step of a shard whose model is a list_recording_model of
+ * model_layouts::kv_and_sliding_window, read through the tensors that the model writes.
+ */
+class window_recording {
+  public:
+    at::Tensor sequence_offsets;  // int32 [2, max_running_requests + 1]
+    at::Tensor sequence_rope_positions;  // int32 [max_running_requests x slot blocks]
+
+    window_recording()
+    : sequence_offsets(at::zeros({2, 4}, at::device(device).dtype(at::kInt))),
+      sequence_rope_positions(at::zeros({3 * (8 + 5)}, at::device(device).dtype(at::kInt))) {}
+
+    std::move_only_function<model_modules()> modules() const {
+        return [sequence_offsets = this->sequence_offsets, sequence_rope_positions = this->sequence_rope_positions]() {
+            return model_modules{
+                .model = std::make_unique<list_recording_model>(
+                    model_layouts::kv_and_sliding_window,
+                    sequence_offsets,
+                    sequence_rope_positions
+                ),
+                .lm_head = std::make_unique<successor_head>(),
+                .draft_model = nullptr,
+            };
+        };
+    }
+
+    /*!
+     * @return The RoPE positions of the blocks of request request of the last step in the layout at position layout.
+     */
+    std::vector<std::int32_t> rope_positions(std::int64_t layout, std::int64_t request = 0) const {
+        const std::vector<std::int32_t> offsets = host_copy<std::int32_t>(this->sequence_offsets);
+        const std::vector<std::int32_t> positions = host_copy<std::int32_t>(this->sequence_rope_positions);
+        return std::vector<std::int32_t>(
+            positions.begin() + offsets[layout * 4 + request],
+            positions.begin() + offsets[layout * 4 + request + 1]
+        );
+    }
+};
+
+/*!
+ * @return The first page of the history whose end is after history_position minus successor_window, which is the
+ * first page of the sliding window list of a step at history_position.
+ */
+std::uint64_t first_window_page(std::uint64_t history_position) {
+    std::uint64_t page = 0;
+    while ((page + 1) * page_size + successor_window <= history_position) {
+        page++;
+    }
+    return page;
+}
+
+/*!
+ * @brief Requires that the sliding window list of request 0 of the last step, which started at history_position with
+ * input_token_count input tokens, contains the last kv blocks of the pages from first_window_page(history_position) to
+ * the page of its last input token, and fits the capacity of the layout.
+ */
+void require_window_list(
+    const window_recording& recording,
+    std::uint64_t history_position,
+    std::uint64_t input_token_count
+) {
+    const std::vector<std::int32_t> kv_positions = recording.rope_positions(0);
+    const std::vector<std::int32_t> window_positions = recording.rope_positions(1);
+    const std::uint64_t window_pages = (history_position + input_token_count - 1) / page_size -
+        first_window_page(history_position) + 1;
+    REQUIRE(window_positions.size() == window_pages);
+    REQUIRE(
+        window_positions.size() <=
+        layout_block_capacity(
+            successor_descriptors(model_layouts::kv_and_sliding_window, false, successor_block_bytes)[1],
+            shard_shape()
+        )
+    );
+    REQUIRE(kv_positions.size() >= window_positions.size());
+    REQUIRE((
+        std::vector<std::int32_t>(kv_positions.end() - static_cast<std::ptrdiff_t>(window_pages), kv_positions.end()) ==
+        window_positions
+    ));
+}
+
+eviction_policy window_policy_without_eviction() {
+    eviction_policy policy = policy_without_eviction();
+    policy.n_working = 2 * page_size;
+    return policy;
+}
+
+/*!
+ * @brief A policy of cycles of 2 pages with one sink page and a capacity of 5 pages, whose working window of 2 pages
+ * covers successor_window. At the cycle end after 16 tokens, the age rule removes page 1 and keeps the sink page 0,
+ * which the sliding window list of a request that reached 16 tokens with a prefill chunk from 8 still contains.
+ */
+eviction_policy sink_gap_policy() {
+    return eviction_policy{
+        .n_sink = 1,
+        .n_working = 8,
+        .cycle_tokens = 8,
+        .mass_tokens = std::nullopt,
+        .max_context_capacity = 20,
+        .eviction_threshold = 0.0,
+        .eviction_warmup = 1,
+        .attention_mass_decay = 0.25,
+    };
+}
+
+/*!
+ * @brief Adds a request in slot 1 that starts from state with the input token next_token, runs it in the same steps
+ * as the request in slot 0, which has the same history and the same next token, and requires that both generate the
+ * same tokens with equal block lists for decode_steps steps.
+ */
+void require_resumed_request_follows(
+    shard_setup& setup,
+    const window_recording& recording,
+    const block_store::lease& lease,
+    const state_record& state,
+    const eviction_policy& policy,
+    std::int64_t next_token,
+    std::size_t decode_steps
+) {
+    const std::vector<digest> page_digests = make_page_digests(
+        root_digest,
+        successors(1, state.token_count),
+        page_size
+    );
+    const add_request_params params{
+        .tokens = {next_token},
+        .sampling = sampling_params{},
+        .max_generated_tokens = 100,
+        .eviction = policy,
+        .last_page_digest = page_digests.back(),
+        .state = state,
+    };
+    REQUIRE(setup.add(1, params, lease).has_value());
+    for (std::size_t step = 0; step < decode_steps; step++) {
+        const token_lists_type generated = setup.generate(plan({0, 1}, {1, 1}));
+        REQUIRE((generated == token_lists_type{{next_token + 1}, {next_token + 1}}));
+        next_token++;
+        for (const std::int64_t layout : {0, 1}) {
+            REQUIRE((recording.rope_positions(layout, 0) == recording.rope_positions(layout, 1)));
+        }
+        require_window_list(recording, state.token_count + step, 1);
+    }
+}
+
+/*!
+ * @brief A capacity policy of 4 pages whose working window of 2 pages covers successor_window.
+ */
+eviction_policy window_capacity_policy() {
+    return eviction_policy{
+        .n_sink = 4,
+        .n_working = 8,
+        .cycle_tokens = 4,
+        .mass_tokens = std::nullopt,
+        .max_context_capacity = 16,
+        .eviction_threshold = 0.0,
+        .eviction_warmup = 1,
+        .attention_mass_decay = 0.25,
+    };
+}
+
 }  // namespace
 
 TEST_CASE(
@@ -1067,6 +1227,164 @@ TEST_CASE("two shards on one GPU with one store run requests at the same time fr
         REQUIRE((generated[thread] == successors(4 + 10 * static_cast<std::int64_t>(thread), decoding_steps + 1)));
         REQUIRE(stored[thread]);
     }
+}
+
+TEST_CASE("a request longer than its sliding window plus the old capacity keeps a bounded window list and generates") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = successor_descriptors(
+        model_layouts::kv_and_sliding_window,
+        false,
+        successor_block_bytes
+    );
+    REQUIRE(layout_block_capacity(descriptors[1], shard_shape()) == 5);
+    test_store store(descriptors);
+    window_recording recording;
+    shard_setup setup(store.store, recording.modules(), slab_bytes());
+    const block_store::lease lease = store.store.open_lease();
+    REQUIRE(setup.add(0, new_request(successors(1, 8), setup.descriptors(), window_policy_without_eviction()), lease)
+                .has_value());
+
+    REQUIRE((setup.generate(plan({0}, {8})) == token_lists_type{{9}}));
+    require_window_list(recording, 0, 8);
+    for (std::uint64_t h = 8; h < 28; h++) {
+        REQUIRE((setup.decode(0) == successors(static_cast<std::int64_t>(h) + 2, 1)));
+        require_window_list(recording, h, 1);
+        const std::vector<std::int32_t> window_positions = recording.rope_positions(1);
+        REQUIRE(window_positions.front() == static_cast<std::int32_t>(first_window_page(h) * page_size));
+    }
+    REQUIRE(recording.rope_positions(0).size() == 7);
+    setup.remove(0);
+    REQUIRE(setup.statistics().referenced_blocks == 0);
+}
+
+TEST_CASE("a sliding window list under a capacity policy loses only pages that the age rule or the window removes") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = successor_descriptors(
+        model_layouts::kv_and_sliding_window,
+        false,
+        successor_block_bytes
+    );
+    test_store store(descriptors);
+    window_recording recording;
+    shard_setup setup(store.store, recording.modules(), slab_bytes());
+    const block_store::lease lease = store.store.open_lease();
+    REQUIRE(
+        setup.add(0, new_request(successors(1, 4), setup.descriptors(), window_capacity_policy()), lease).has_value()
+    );
+    REQUIRE((setup.generate(plan({0}, {4})) == token_lists_type{{5}}));
+    require_window_list(recording, 0, 4);
+
+    for (std::uint64_t cycle_end = 1; cycle_end <= 6; cycle_end++) {
+        const std::uint64_t pages = cycle_end;
+        const std::vector<std::int64_t> history = successors(1, 4 * cycle_end);
+        const std::vector<digest> page_digests = make_page_digests(root_digest, history, page_size);
+        std::vector<std::uint64_t> kept_pages;
+        for (std::uint64_t page = 0; page < pages; page++) {
+            if (pages <= 3 || page == 0 || page + 2 >= pages) {
+                kept_pages.push_back(page);
+            }
+        }
+        const std::uint64_t last_step_position = cycle_end == 1 ? 0 : 4 * cycle_end - 1;
+        std::vector<digest> window_digests;
+        std::vector<std::int32_t> window_positions;
+        for (std::size_t rank = 0; rank < kept_pages.size(); rank++) {
+            if (kept_pages[rank] >= first_window_page(last_step_position)) {
+                window_digests.push_back(page_digests[kept_pages[rank]]);
+                window_positions.push_back(static_cast<std::int32_t>(rank * page_size));
+            }
+        }
+        const state_record state = setup.stored_state(0);
+        REQUIRE(state.token_count == history.size());
+        REQUIRE(state.layout_states.size() == 2);
+        REQUIRE((state.layout_states[1].page_digests == window_digests));
+        REQUIRE((state.layout_states[1].rope_positions == window_positions));
+        REQUIRE(state.layout_states[0].page_digests.size() == kept_pages.size());
+
+        for (std::uint64_t step = 0; step < 4; step++) {
+            const std::uint64_t h = 4 * cycle_end + step;
+            REQUIRE((setup.decode(0) == successors(static_cast<std::int64_t>(h) + 2, 1)));
+            require_window_list(recording, h, 1);
+        }
+    }
+    setup.remove(0);
+}
+
+TEST_CASE(
+    "the page-end state of a request without eviction lists the sliding window pages that end inside the window"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = successor_descriptors(
+        model_layouts::kv_and_sliding_window,
+        false,
+        successor_block_bytes
+    );
+    test_store store(descriptors);
+    window_recording recording;
+    shard_setup setup(store.store, recording.modules(), slab_bytes());
+    const block_store::lease lease = store.store.open_lease();
+    const block_store::lease resumed_lease = store.store.open_lease();
+    REQUIRE(setup.add(0, new_request(successors(1, 8), setup.descriptors(), window_policy_without_eviction()), lease)
+                .has_value());
+    REQUIRE((setup.generate(plan({0}, {8})) == token_lists_type{{9}}));
+    for (std::int64_t token = 10; token <= 17; token++) {
+        REQUIRE((setup.decode(0) == std::vector<std::int64_t>{token}));
+    }
+
+    const std::vector<digest> page_digests = make_page_digests(root_digest, successors(1, 16), page_size);
+    const state_record state = setup.stored_state(0);
+    REQUIRE(state.token_count == 16);
+    REQUIRE(state.rope_position == 16);
+    REQUIRE((state.layout_states[0] == page_layout_state(kv_layout, page_digests)));
+    REQUIRE(state.layout_states[1].layout_id == 2);
+    REQUIRE((state.layout_states[1].page_digests == std::vector<digest>{page_digests[2], page_digests[3]}));
+    REQUIRE((state.layout_states[1].rope_positions == std::vector<std::int32_t>{8, 12}));
+
+    require_resumed_request_follows(setup, recording, resumed_lease, state, window_policy_without_eviction(), 17, 6);
+    setup.remove(1);
+    setup.remove(0);
+    REQUIRE(setup.statistics().referenced_blocks == 0);
+}
+
+TEST_CASE("the cycle-end state leaves out a sink page that the sliding window list still contains before a gap") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors = successor_descriptors(
+        model_layouts::kv_and_sliding_window,
+        false,
+        successor_block_bytes
+    );
+    test_store store(descriptors);
+    window_recording recording;
+    shard_setup setup(store.store, recording.modules(), slab_bytes());
+    const block_store::lease lease = store.store.open_lease();
+    const block_store::lease resumed_lease = store.store.open_lease();
+    REQUIRE(setup.add(0, new_request(successors(1, 16), setup.descriptors(), sink_gap_policy()), lease).has_value());
+    REQUIRE((setup.generate(plan({0}, {8})) == token_lists_type{{}}));
+    REQUIRE((setup.generate(plan({0}, {8})) == token_lists_type{{17}}));
+    REQUIRE((recording.rope_positions(1) == std::vector<std::int32_t>{0, 4, 8, 12}));
+
+    const std::vector<digest> page_digests = make_page_digests(root_digest, successors(1, 16), page_size);
+    const state_record state = setup.stored_state(0);
+    REQUIRE(state.token_count == 16);
+    REQUIRE(state.rope_position == 12);
+    REQUIRE(
+        (state.layout_states[0].page_digests == std::vector<digest>{page_digests[0], page_digests[2], page_digests[3]})
+    );
+    REQUIRE((state.layout_states[0].rope_positions == std::vector<std::int32_t>{0, 4, 8}));
+    REQUIRE((state.layout_states[1].page_digests == std::vector<digest>{page_digests[2], page_digests[3]}));
+    REQUIRE((state.layout_states[1].rope_positions == std::vector<std::int32_t>{4, 8}));
+
+    require_resumed_request_follows(setup, recording, resumed_lease, state, sink_gap_policy(), 17, 7);
+    setup.remove(1);
+    setup.remove(0);
+    REQUIRE(setup.statistics().referenced_blocks == 0);
 }
 
 }  // namespace pulsarlm::core::testing

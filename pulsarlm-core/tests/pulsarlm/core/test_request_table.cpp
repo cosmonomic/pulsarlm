@@ -127,12 +127,40 @@ TEST_CASE("a layout of one page per block has one block for each page of the con
     );
 }
 
-TEST_CASE("a sliding window layout has one block for each page of its window plus one") {
+TEST_CASE("a sliding window layout has one block for each page of its window and the input tokens of a step plus one") {
     REQUIRE(
         layout_block_capacity(
             sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
             make_shape()
         ) == 4
+    );
+    REQUIRE(
+        layout_block_capacity(
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 5},
+            make_shape()
+        ) == 2
+    );
+    REQUIRE(
+        layout_block_capacity(
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 16},
+            make_shape()
+        ) == 3
+    );
+    engine_shape long_prefill_shape = make_shape();
+    long_prefill_shape.max_prefill_tokens = 30;
+    REQUIRE(
+        layout_block_capacity(
+            sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+            long_prefill_shape
+        ) == 6
+    );
+}
+
+TEST_CASE("a sliding window layout counts the draft slots when a step has more of them than prefill tokens") {
+    engine_shape shape = make_shape();
+    shape.draft_slots = 20;
+    REQUIRE(
+        layout_block_capacity(sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 16}, shape) == 4
     );
 }
 
@@ -223,6 +251,36 @@ TEST_CASE("the recurrent layout offsets are the offsets of the recurrent state l
         host_offsets.data_ptr<std::int64_t>() + host_offsets.numel()
     );
     REQUIRE((offsets == std::vector<std::int64_t>{11}));
+}
+
+TEST_CASE("the sliding window layouts are the positions of the sliding window layouts among the layouts") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors{
+        kv_descriptor,
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+        recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 3, .window = 8},
+    };
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
+    REQUIRE(table.sliding_window_layouts.scalar_type() == at::kLong);
+    REQUIRE(table.sliding_window_layouts.device() == device);
+    const at::Tensor host_layouts = table.sliding_window_layouts.cpu();
+    const std::vector<std::int64_t> layouts(
+        host_layouts.data_ptr<std::int64_t>(),
+        host_layouts.data_ptr<std::int64_t>() + host_layouts.numel()
+    );
+    REQUIRE((layouts == std::vector<std::int64_t>{1, 3}));
+}
+
+TEST_CASE("a table without a sliding window layout has no sliding window layouts") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors{kv_descriptor};
+    const request_table table = make_request_table(make_shape(), descriptors, 11, at::kHalf, communicator(), device);
+    REQUIRE(table.sliding_window_layouts.numel() == 0);
 }
 
 TEST_CASE("every entry of a new table is 0") {

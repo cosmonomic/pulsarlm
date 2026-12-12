@@ -51,6 +51,7 @@ std::vector<at::Tensor> parts_in_buffer_order(const step_change& change) {
         change.appended_block_offsets,
         change.replaced_block_slots,
         change.replaced_block_indices,
+        change.dropped_block_counts,
         change.reads_table_tokens,
         change.drafts,
         change.generates,
@@ -85,6 +86,7 @@ TEST_CASE("the parts of the change of a step have the sizes of their size bucket
     REQUIRE((change.replaced_block_slots.sizes() == at::IntArrayRef{8}));
     REQUIRE((change.replaced_block_indices.sizes() == at::IntArrayRef{8}));
     REQUIRE((change.replaced_block_ptrs.sizes() == at::IntArrayRef{8}));
+    REQUIRE((change.dropped_block_counts.sizes() == at::IntArrayRef{4, 1}));
 }
 
 TEST_CASE("the parts of the change of a step have their dtypes") {
@@ -107,6 +109,7 @@ TEST_CASE("the parts of the change of a step have their dtypes") {
     REQUIRE(change.appended_block_offsets.scalar_type() == at::kInt);
     REQUIRE(change.replaced_block_slots.scalar_type() == at::kInt);
     REQUIRE(change.replaced_block_indices.scalar_type() == at::kInt);
+    REQUIRE(change.dropped_block_counts.scalar_type() == at::kInt);
     REQUIRE(change.reads_table_tokens.scalar_type() == at::kBool);
     REQUIRE(change.drafts.scalar_type() == at::kBool);
     REQUIRE(change.generates.scalar_type() == at::kBool);
@@ -124,9 +127,10 @@ TEST_CASE("the buffer contains the parts one after another") {
         offsets.push_back(byte_offset(part, change.buffer));
     }
     REQUIRE(
-        (offsets == std::vector<std::int64_t>{0, 192, 336, 400, 416, 432, 448, 456, 528, 600, 672, 704, 736, 740, 744})
+        (offsets ==
+         std::vector<std::int64_t>{0, 192, 336, 400, 416, 432, 448, 456, 528, 600, 672, 704, 736, 752, 756, 760})
     );
-    REQUIRE(change.buffer.numel() == 752);
+    REQUIRE(change.buffer.numel() == 768);
 }
 
 TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has padding at its end") {
@@ -136,8 +140,8 @@ TEST_CASE("the buffer of a size bucket that does not end at a multiple of 16 has
     const std::vector<block_descriptor> descriptors = make_descriptors();
     const step_change change = make_step_change(make_shape(), descriptors, 1, device);
 
-    REQUIRE(byte_offset(change.generates, change.buffer) + change.generates.numel() == 504);
-    REQUIRE(change.buffer.numel() == 512);
+    REQUIRE(byte_offset(change.generates, change.buffer) + change.generates.numel() == 520);
+    REQUIRE(change.buffer.numel() == 528);
     REQUIRE(change.buffer.numel() % 16 == 0);
 }
 
@@ -213,6 +217,25 @@ TEST_CASE("the change of a step without recurrent state layouts has no replaced 
     REQUIRE((change.replaced_block_slots.sizes() == at::IntArrayRef{0}));
     REQUIRE((change.replaced_block_indices.sizes() == at::IntArrayRef{0}));
     REQUIRE((change.replaced_block_ptrs.sizes() == at::IntArrayRef{0}));
+}
+
+TEST_CASE("the change of a step has one column of dropped block counts for each sliding window layout") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> two_windows{
+        kv_descriptor,
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 40},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 2, .window = 8},
+    };
+    const std::vector<block_descriptor> no_window{kv_descriptor};
+
+    REQUIRE(
+        (make_step_change(make_shape(), two_windows, 24, device).dropped_block_counts.sizes() == at::IntArrayRef{4, 2})
+    );
+    REQUIRE(
+        (make_step_change(make_shape(), no_window, 24, device).dropped_block_counts.sizes() == at::IntArrayRef{4, 0})
+    );
 }
 
 }  // namespace pulsarlm::core::testing

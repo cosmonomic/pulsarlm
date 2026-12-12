@@ -935,6 +935,31 @@ TEST_CASE("a sliding window layout loses no block and a recurrent state layout s
     REQUIRE((host_copy<std::int64_t>(table.block_ptrs[0].narrow(0, 19, 3)) == recurrent_ptrs));
 }
 
+TEST_CASE(
+    "a sliding window list that reaches before the working window loses only the pages that the age rule removes"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<block_descriptor> descriptors{
+        kv_layout(0, 1),
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 32},
+    };
+    request_table table = make_table(descriptors, communicator());
+    set_two_evicting_kv_layouts(table, descriptors);
+    set_blocks(table, 0, 1, page_range(2, 10));
+    table.capacity_pages[0].fill_(10);
+
+    const request_table expected = evict_and_expect(table, descriptors, {0, scratch_slot});
+
+    REQUIRE(table_mismatch(table, expected) == "");
+    REQUIRE((list_ptrs(table, 0, 0) == block_ptrs_of_pages(0, 0, {0, 4, 5, 6, 7, 8, 9})));
+    REQUIRE((list_pages(table, 0, 0) == std::vector<std::int64_t>{0, 2, 3, 4, 5, 6, 7}));
+    REQUIRE((list_ptrs(table, 0, 1) == block_ptrs_of_pages(0, 1, {3, 4, 5, 6, 7, 8, 9})));
+    REQUIRE((list_pages(table, 0, 1) == page_range(1, 8)));
+    REQUIRE(table.rope_positions[0].item<std::int64_t>() == 8 * page_size);
+}
+
 TEST_CASE("the capacity evicts the oldest unprotected pages until the pages of one cycle fit") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");

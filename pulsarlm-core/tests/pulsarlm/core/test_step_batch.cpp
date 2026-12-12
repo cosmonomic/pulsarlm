@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <vector>
 
 namespace pulsarlm::core::testing {
@@ -140,12 +141,38 @@ void apply_reference(
     const std::int64_t slot_blocks = table.block_ptrs.size(1);
     const std::int64_t scratch_row = table.block_counts.size(0) - 1;
     const std::vector<std::int32_t> offsets = host_copy<std::int32_t>(table.layout_offsets);
+    const auto page_size = static_cast<std::int32_t>(table.page_size);
+
+    const std::vector<std::int32_t> request_slots = host_copy<std::int32_t>(change.request_slot_ids);
+    const std::vector<std::int64_t> window_layouts = host_copy<std::int64_t>(table.sliding_window_layouts);
+    const std::vector<std::int32_t> dropped_counts = host_copy<std::int32_t>(change.dropped_block_counts);
+    const auto windows = static_cast<std::int64_t>(window_layouts.size());
+    std::map<std::int64_t, std::int32_t> emptied_list_positions;
+    for (std::size_t r = 0; r < request_slots.size(); r++) {
+        for (std::int64_t w = 0; w < windows; w++) {
+            const std::int64_t slot = request_slots[r];
+            const std::int64_t layout = window_layouts[w];
+            const std::int32_t dropped = dropped_counts[r * windows + w];
+            if (dropped == 0) {
+                continue;
+            }
+            const std::int64_t list_start = slot * slot_blocks + offsets[layout];
+            const std::int32_t n = block_counts[slot * layouts + layout];
+            if (dropped == n) {
+                emptied_list_positions[slot * layouts + layout] = block_rope_positions[list_start + n - 1];
+            }
+            for (std::int32_t j = 0; j + dropped < n; j++) {
+                block_ptrs[list_start + j] = block_ptrs[list_start + j + dropped];
+                block_rope_positions[list_start + j] = block_rope_positions[list_start + j + dropped];
+            }
+            block_counts[slot * layouts + layout] -= dropped;
+        }
+    }
 
     const std::vector<std::int32_t> appended_slots = host_copy<std::int32_t>(change.appended_block_slots);
     const std::vector<std::int32_t> appended_layouts = host_copy<std::int32_t>(change.appended_block_layouts);
     const std::vector<std::int32_t> appended_offsets = host_copy<std::int32_t>(change.appended_block_offsets);
     const std::vector<std::int64_t> appended_ptrs = host_copy<std::int64_t>(change.appended_block_ptrs);
-    const auto page_size = static_cast<std::int32_t>(table.page_size);
     const std::vector<std::int32_t> counts_before = block_counts;
     const std::vector<std::int32_t> rope_positions_before = block_rope_positions;
     for (std::size_t i = 0; i < appended_slots.size(); i++) {
@@ -154,10 +181,15 @@ void apply_reference(
         const std::int64_t list_start = slot * slot_blocks + offsets[layout];
         const std::int32_t n = counts_before[slot * layouts + layout];
         const std::int32_t o = appended_offsets[i];
+        const auto emptied = emptied_list_positions.find(slot * layouts + layout);
         block_ptrs[list_start + n + o] = appended_ptrs[i];
-        block_rope_positions[list_start + n + o] = n > 0
-            ? rope_positions_before[list_start + n - 1] + (o + 1) * page_size
-            : o * page_size;
+        if (n > 0) {
+            block_rope_positions[list_start + n + o] = rope_positions_before[list_start + n - 1] + (o + 1) * page_size;
+        } else if (emptied != emptied_list_positions.end()) {
+            block_rope_positions[list_start + n + o] = emptied->second + (o + 1) * page_size;
+        } else {
+            block_rope_positions[list_start + n + o] = o * page_size;
+        }
     }
     for (std::size_t i = 0; i < appended_slots.size(); i++) {
         block_counts[appended_slots[i] * layouts + appended_layouts[i]] += 1;
@@ -458,7 +490,213 @@ std::vector<std::int32_t> sequence_offsets_row(const batch& step_batch, std::int
     return host_copy<std::int32_t>(step_batch.sequence_offsets[layout]);
 }
 
+/*!
+ * @brief A kv layout, a sliding window layout with a window of 4 tokens, a recurrent state layout and a sliding window
+ * layout with a window of 10 tokens, each with a capacity of 4 blocks.
+ */
+std::vector<block_descriptor> make_window_descriptors() {
+    return std::vector<block_descriptor>{
+        kv_block_descriptor{.bytes = 64, .layout_id = 0, .query_heads = 2},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 1, .window = 4},
+        recurrent_state_block_descriptor{.bytes = 64, .layout_id = 2},
+        sliding_window_block_descriptor{.bytes = 64, .layout_id = 3, .window = 10},
+    };
+}
+
+constexpr std::int64_t window_slot_blocks = 16;
+
+request_table make_window_table() {
+    const std::vector<block_descriptor> descriptors = make_window_descriptors();
+    return make_request_table(make_shape(), descriptors, 5, at::kFloat, communicator(), device);
+}
+
+void write_window_blocks(
+    const request_table& table,
+    std::int64_t slot,
+    std::int64_t layout,
+    const std::vector<std::int64_t>& ptrs,
+    const std::vector<std::int32_t>& rope_positions
+) {
+    const std::int64_t blocks = static_cast<std::int64_t>(ptrs.size());
+    assign(table.block_ptrs[slot].narrow(0, 4 * layout, blocks), ptrs);
+    assign(table.block_rope_positions[slot].narrow(0, 4 * layout, blocks), rope_positions);
+    table.block_counts[slot][layout].fill_(blocks);
+}
+
+/*!
+ * @brief A table of the window descriptors in which slots 0 and 1 have three blocks in each layout, at the RoPE
+ * positions 20, 24 and 28.
+ */
+request_table make_filled_window_table() {
+    request_table table = make_window_table();
+    for (std::int64_t slot = 0; slot < 2; slot++) {
+        for (std::int64_t layout = 0; layout < 4; layout++) {
+            const std::int64_t first = 100 * (slot + 1) + 10 * layout;
+            write_window_blocks(table, slot, layout, {first, first + 1, first + 2}, {20, 24, 28});
+        }
+    }
+    return table;
+}
+
+/*!
+ * @brief A change of the window descriptors whose requests are in the slots slots, followed by padding requests, with
+ * the dropped block counts dropped_counts of the two sliding window layouts of each request.
+ */
+step_change
+make_window_change(const std::vector<std::int32_t>& slots, const std::vector<std::int32_t>& dropped_counts) {
+    const std::vector<block_descriptor> descriptors = make_window_descriptors();
+    step_change change = make_step_change(make_shape(), descriptors, size_bucket, device);
+    std::vector<std::int32_t> request_slots(3, scratch_slot);
+    std::ranges::copy(slots, request_slots.begin());
+    std::vector<std::int32_t> counts(6, 0);
+    std::ranges::copy(dropped_counts, counts.begin());
+    assign(change.request_slot_ids, request_slots);
+    assign(change.dropped_block_counts, counts);
+    change.appended_block_slots.fill_(scratch_slot);
+    change.replaced_block_slots.fill_(scratch_slot);
+    return change;
+}
+
+/*!
+ * @brief Applies change to table and requires that the rows of the slots equal the rows that apply_reference makes.
+ */
+void require_reference_application(request_table& table, const step_change& change) {
+    std::vector<std::int64_t> expected_ptrs = host_copy<std::int64_t>(table.block_ptrs);
+    std::vector<std::int32_t> expected_rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
+    std::vector<std::int32_t> expected_counts = host_copy<std::int32_t>(table.block_counts);
+    apply_reference(expected_ptrs, expected_rope_positions, expected_counts, table, change);
+
+    apply_step_change(table, change, c10::cuda::getCurrentCUDAStream());
+
+    const std::vector<std::int64_t> ptrs = host_copy<std::int64_t>(table.block_ptrs);
+    const std::vector<std::int32_t> rope_positions = host_copy<std::int32_t>(table.block_rope_positions);
+    const std::vector<std::int32_t> counts = host_copy<std::int32_t>(table.block_counts);
+    REQUIRE((counts == expected_counts));
+    for (std::int64_t slot = 0; slot < 3; slot++) {
+        for (std::int64_t layout = 0; layout < 4; layout++) {
+            const std::int64_t start = slot * window_slot_blocks + 4 * layout;
+            const std::int64_t end = start + counts[slot * 4 + layout];
+            REQUIRE(
+                (std::vector<std::int64_t>(ptrs.begin() + start, ptrs.begin() + end) ==
+                 std::vector<std::int64_t>(expected_ptrs.begin() + start, expected_ptrs.begin() + end))
+            );
+            REQUIRE(
+                (std::vector<std::int32_t>(rope_positions.begin() + start, rope_positions.begin() + end) ==
+                 std::vector<std::int32_t>(
+                     expected_rope_positions.begin() + start,
+                     expected_rope_positions.begin() + end
+                 ))
+            );
+        }
+    }
+}
+
+std::vector<std::int64_t> window_list(const request_table& table, std::int64_t slot, std::int64_t layout) {
+    const std::int64_t count = host_copy<std::int32_t>(table.block_counts[slot])[layout];
+    return host_copy<std::int64_t>(table.block_ptrs[slot].narrow(0, 4 * layout, count));
+}
+
+std::vector<std::int32_t> window_rope_positions(const request_table& table, std::int64_t slot, std::int64_t layout) {
+    const std::int64_t count = host_copy<std::int32_t>(table.block_counts[slot])[layout];
+    return host_copy<std::int32_t>(table.block_rope_positions[slot].narrow(0, 4 * layout, count));
+}
+
 }  // namespace
+
+TEST_CASE("dropped blocks leave the front of a sliding window list and the remaining blocks move to its front") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    request_table table = make_filled_window_table();
+    const step_change change = make_window_change({1}, {2, 0});
+
+    require_reference_application(table, change);
+
+    REQUIRE((window_list(table, 1, 1) == std::vector<std::int64_t>{212}));
+    REQUIRE((window_rope_positions(table, 1, 1) == std::vector<std::int32_t>{28}));
+    REQUIRE((window_list(table, 1, 0) == std::vector<std::int64_t>{200, 201, 202}));
+    REQUIRE((window_list(table, 1, 3) == std::vector<std::int64_t>{230, 231, 232}));
+    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{110, 111, 112}));
+}
+
+TEST_CASE("a step that drops and appends blocks of one sliding window list puts the appended blocks after the rest") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    request_table table = make_filled_window_table();
+    const step_change change = make_window_change({0}, {1, 0});
+    write_appended_blocks(change, {0, 0, 0, 0}, {0, 1, 1, 3}, {0, 0, 1, 0}, {103, 113, 114, 133});
+
+    require_reference_application(table, change);
+
+    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{111, 112, 113, 114}));
+    REQUIRE((window_rope_positions(table, 0, 1) == std::vector<std::int32_t>{24, 28, 32, 36}));
+    REQUIRE((window_list(table, 0, 0) == std::vector<std::int64_t>{100, 101, 102, 103}));
+    REQUIRE((window_rope_positions(table, 0, 0) == std::vector<std::int32_t>{20, 24, 28, 32}));
+    REQUIRE((window_list(table, 0, 3) == std::vector<std::int64_t>{130, 131, 132, 133}));
+}
+
+TEST_CASE("a drop count of 0 leaves a sliding window list as the appended blocks make it") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    request_table table = make_filled_window_table();
+    const step_change change = make_window_change({1, 0}, {0, 0, 0, 0});
+    write_appended_blocks(change, {1}, {1}, {0}, {213});
+
+    require_reference_application(table, change);
+
+    REQUIRE((window_list(table, 1, 1) == std::vector<std::int64_t>{210, 211, 212, 213}));
+    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{110, 111, 112}));
+}
+
+TEST_CASE("two sliding window layouts of two requests drop their own numbers of blocks") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    request_table table = make_filled_window_table();
+    const step_change change = make_window_change({1, 0}, {1, 2, 2, 1});
+    write_appended_blocks(change, {0, 1, 1}, {3, 1, 3}, {0, 0, 0}, {133, 213, 233});
+
+    require_reference_application(table, change);
+
+    REQUIRE((window_list(table, 1, 1) == std::vector<std::int64_t>{211, 212, 213}));
+    REQUIRE((window_list(table, 1, 3) == std::vector<std::int64_t>{232, 233}));
+    REQUIRE((window_rope_positions(table, 1, 3) == std::vector<std::int32_t>{28, 32}));
+    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{112}));
+    REQUIRE((window_list(table, 0, 3) == std::vector<std::int64_t>{131, 132, 133}));
+    REQUIRE((window_list(table, 0, 0) == std::vector<std::int64_t>{100, 101, 102}));
+    REQUIRE((window_list(table, 1, 0) == std::vector<std::int64_t>{200, 201, 202}));
+}
+
+TEST_CASE(
+    "a block appended to a list that the drops empty continues from the RoPE position of the last dropped block"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    request_table table = make_filled_window_table();
+    const step_change change = make_window_change({0}, {3, 0});
+    write_appended_blocks(change, {0, 0}, {1, 1}, {0, 1}, {113, 114});
+
+    require_reference_application(table, change);
+
+    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{113, 114}));
+    REQUIRE((window_rope_positions(table, 0, 1) == std::vector<std::int32_t>{32, 36}));
+}
+
+TEST_CASE("the drops of padding requests leave the scratch row without blocks") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    request_table table = make_filled_window_table();
+    const step_change change = make_window_change({}, {});
+
+    require_reference_application(table, change);
+
+    REQUIRE((host_copy<std::int32_t>(table.block_counts[scratch_slot]) == std::vector<std::int32_t>(4, 0)));
+    REQUIRE((window_list(table, 0, 1) == std::vector<std::int64_t>{110, 111, 112}));
+}
 
 TEST_CASE("an appended block goes to the end of its block list and the count grows") {
     if (c10::cuda::device_count() == 0) {
