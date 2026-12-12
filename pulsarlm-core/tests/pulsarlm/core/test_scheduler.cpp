@@ -629,9 +629,10 @@ page_mass_draft_modules(const at::Tensor& page_masses, const at::Tensor& page_no
 
 /*!
  * @brief Runs the tokens 1 to 9 under policy with the stop token 12 in an engine of make_params(), whose decoding steps
- * have 2 input tokens, and requires the steps [], [10] and [11 12]. Without the stop token, a further step of the
- * request would compute the tokens 12 and 13 across the page end after 12 tokens. Then requires that a follow-up from
- * the request_end and a request with the whole history on a fresh engine deliver the same tokens.
+ * have 2 input tokens, and requires the steps [], [10] and [11 12], which compute 8, 1 and 2 tokens. Without the stop
+ * token, a further step of the request would compute the tokens 12 and 13 across the page end after 12 tokens. Then
+ * requires that a follow-up from the request_end and a request with the whole history on a fresh engine deliver the
+ * same tokens.
  */
 template <typename make_params_type>
 void require_stop_token_before_page_end(const eviction_policy& policy, const make_params_type& make_params) {
@@ -642,6 +643,7 @@ void require_stop_token_before_page_end(const eviction_policy& policy, const mak
     const std::vector<call_type> first = engine.run(make_submit_params(successors(1, 9), std::nullopt, policy));
     INFO("the calls of on_step have the tokens " << formatted_step_tokens(first));
     REQUIRE((step_tokens(first) == std::vector<std::vector<std::int64_t>>{{}, {10}, {11, 12}}));
+    REQUIRE((step_counts(first) == std::vector<step_counts_type>{{8, 0, 0}, {1, 0, 0}, {2, 1, 1}}));
     const digest last_page_digest = history_page_digest(root_digest, successors(1, 11), 1);
     require_request_end(first, last_page_digest, 4);
     REQUIRE(end_statistics(first).total_token_count == 12);
@@ -796,7 +798,7 @@ TEST_CASE("a stop token ends the request, and the request delivers the stop toke
         REQUIRE(end_statistics(calls).total_token_count == 11);
         engine.stop();
     }
-    SECTION("a stop token that a decoding step generates before another token") {
+    SECTION("a stop token that a decoding step accepts as a draft token, which the step does not compute") {
         params.stop_tokens = {10};
         test_engine engine(store.store, std::move(params));
 
@@ -805,11 +807,11 @@ TEST_CASE("a stop token ends the request, and the request delivers the stop toke
         INFO("the calls of on_step have the counts " << formatted_step_counts(calls));
 
         REQUIRE((step_tokens(calls) == std::vector<std::vector<std::int64_t>>{{7}, {8, 9}, {10}}));
-        REQUIRE((step_counts(calls) == std::vector<step_counts_type>{{6, 0, 0}, {2, 1, 1}, {2, 1, 1}}));
-        require_request_end(calls, history_page_digest(test_engine_digest, successors(1, 10), 1), 2);
+        REQUIRE((step_counts(calls) == std::vector<step_counts_type>{{6, 0, 0}, {2, 1, 1}, {1, 1, 0}}));
+        require_request_end(calls, history_page_digest(test_engine_digest, successors(1, 9), 1), 2);
         const request_statistics statistics = end_statistics(calls);
         REQUIRE(statistics.drafted_token_count == 2);
-        REQUIRE(statistics.accepted_draft_count == 2);
+        REQUIRE(statistics.accepted_draft_count == 1);
         REQUIRE(statistics.total_token_count == 10);
         engine.stop();
     }
@@ -1684,6 +1686,37 @@ TEST_CASE(
             return params;
         });
     }
+}
+
+TEST_CASE(
+    "a stop token ends one of two requests that decode at the same time with two unfinished steps, and the other "
+    "request delivers its tokens"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    test_engine_store store(draft_engine_descriptors());
+    test_engine_params params = draft_engine_params(agreeing_draft_step);
+    params.stop_tokens = {9};
+    test_engine engine(store.store, std::move(params));
+
+    request_recording& stopped = engine.submit(make_submit_params(successors(1, 3), 10));
+    request_recording& continued = engine.submit(make_submit_params(successors(20, 3), 10));
+    const std::vector<call_type> stopped_calls = finished(stopped);
+    const std::vector<call_type> continued_calls = finished(continued);
+    INFO("the calls of on_step of the stopped request have the tokens " << formatted_step_tokens(stopped_calls));
+    INFO("the calls of on_step of the stopped request have the counts " << formatted_step_counts(stopped_calls));
+
+    REQUIRE((step_tokens(stopped_calls) == std::vector<std::vector<std::int64_t>>{{4}, {5, 6}, {7, 8}, {9}}));
+    REQUIRE((step_counts(stopped_calls) == std::vector<step_counts_type>{{3, 0, 0}, {2, 1, 1}, {2, 1, 1}, {1, 1, 0}}));
+    require_request_end(stopped_calls, history_page_digest(test_engine_digest, successors(1, 8), 1), 1);
+    REQUIRE(end_statistics(stopped_calls).total_token_count == 9);
+    REQUIRE(end_statistics(stopped_calls).drafted_token_count == 3);
+    REQUIRE(end_statistics(stopped_calls).accepted_draft_count == 2);
+    REQUIRE((delivered_tokens(continued_calls) == successors(23, 10)));
+    require_request_end(continued_calls, history_page_digest(test_engine_digest, successors(20, 12), 2), 1);
+    REQUIRE(end_statistics(continued_calls).total_token_count == 13);
+    engine.stop();
 }
 
 TEST_CASE("two requests that decode at the same time with two unfinished steps both deliver their tokens") {

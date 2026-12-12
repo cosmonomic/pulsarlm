@@ -1128,4 +1128,163 @@ TEST_CASE("the set throws when a CUDA graph cannot capture the all-gather of the
     }
 }
 
+namespace {
+
+constexpr std::int64_t stop_token = 20;
+
+/*!
+ * @return The fields of the table other than the blocks, in the row of the request slot request_slot, on the host.
+ */
+std::vector<at::Tensor> state_rows(const request_table& table, std::int64_t request_slot) {
+    std::vector<at::Tensor> rows;
+    for (const at::Tensor& field : std::vector<at::Tensor>{
+             table.tokens,
+             table.draft_hidden,
+             table.history_positions,
+             table.rope_positions,
+             table.mass_sums,
+             table.mass_norms,
+             table.density_counts,
+             table.density_means,
+             table.density_m2s,
+             table.score_counts,
+             table.score_means,
+             table.score_m2s,
+         }) {
+        rows.push_back(field[request_slot].cpu().contiguous());
+    }
+    return rows;
+}
+
+void require_equal_bytes(const std::vector<at::Tensor>& first, const std::vector<at::Tensor>& second) {
+    REQUIRE(first.size() == second.size());
+    for (std::size_t field = 0; field < first.size(); field++) {
+        INFO("field " << field);
+        REQUIRE(at::equal(first[field].flatten().view(at::kByte), second[field].flatten().view(at::kByte)));
+    }
+}
+
+/*!
+ * @brief Runs eagerly and replayed one step in which the request in request slot 0 decodes at the history position 0
+ * with 2 input tokens, the request in request slot 1, whose token of the table is stop_token, would decode at the
+ * history position 1 with 2 input tokens and receives the appended block 4096, and the request in request slot 2 takes
+ * a prefill chunk of the tokens 5 and 6. Requires equal outputs and tables with the generated counts expected_counts,
+ * that the prefill chunk generates 7, and that the request in request slot 1 keeps its state and its blocks, with the
+ * appended block after its first block.
+ */
+void require_replayed_step_leaves_out_stop_token_request(
+    model_layouts layouts,
+    std::int64_t draft_step,
+    const std::vector<std::int32_t>& expected_counts
+) {
+    graph_setup setup(layouts, draft_step);
+    setup.stop_tokens = at::tensor(std::vector<std::int64_t>{13, stop_token}).to(device);
+    const queue_step_params params = setup.make_host_params(size_bucket);
+    setup.write_requests(params, {0, 1, 2}, {2, 2, 2});
+    setup.set_decoding(0, 0);
+    setup.set_decoding(1, 1);
+    setup.set_prefill(2, 0, 2);
+    for (request_table* table : setup.tables()) {
+        table->tokens[0].fill_(9);
+        table->tokens[1].fill_(stop_token);
+        table->rope_positions[1].fill_(1);
+        table->draft_hidden[1].fill_(0.5F);
+    }
+    assign(params.prefill_tokens, std::vector<std::int64_t>{25, 26, 27, 28, 5, 6, 0, 0});
+    params.appended_block_request_slots[0].fill_(1);
+    params.appended_block_layouts[0].fill_(0);
+    params.appended_block_offsets[0].fill_(0);
+    params.appended_block_ptrs[0].fill_(4096);
+    const bool recurrent = layouts == model_layouts::kv_and_recurrent_state;
+    if (recurrent) {
+        setup.set_recurrent_blocks(0, {700, 701, 702, 703});
+        setup.set_recurrent_blocks(1, {710, 711, 712, 713});
+        setup.set_recurrent_blocks(2, {720, 721, 722, 723});
+    }
+    const std::vector<at::Tensor> rows_before = state_rows(setup.replayed_table, 1);
+    const std::int64_t first_block = setup.replayed_table.block_ptrs[1][0].item<std::int64_t>();
+
+    require_equal_steps(setup, params, with_drafts, without_filters, expected_counts);
+
+    REQUIRE(setup.replayed_table.tokens[2].item<std::int64_t>() == 7);
+    require_equal_bytes(state_rows(setup.replayed_table, 1), rows_before);
+    REQUIRE(setup.replayed_table.block_counts[1][0].item<std::int32_t>() == 2);
+    REQUIRE(
+        (host_copy<std::int64_t>(setup.replayed_table.block_ptrs[1].narrow(0, 0, 2)) ==
+         std::vector<std::int64_t>{first_block, 4096})
+    );
+    REQUIRE(
+        (host_copy<std::int32_t>(setup.replayed_table.block_rope_positions[1].narrow(0, 0, 2)) ==
+         std::vector<std::int32_t>{0, 4})
+    );
+    if (recurrent) {
+        REQUIRE(
+            (host_copy<std::int64_t>(
+                 setup.replayed_table.block_ptrs[1].narrow(0, recurrent_layout_offset, recurrent_layout_capacity)
+             ) == std::vector<std::int64_t>{710, 711, 712, 713})
+        );
+    }
+}
+
+}  // namespace
+
+TEST_CASE(
+    "a replayed step leaves out a request whose token of the table is a stop token like the eager step, and the "
+    "request keeps its state"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    SECTION("with a draft that the other decoding request accepts") {
+        require_replayed_step_leaves_out_stop_token_request(model_layouts::kv, agreeing_draft_step, {2, 0, 1});
+    }
+    SECTION("with a recurrent state layout and a draft that the other decoding request rejects") {
+        require_replayed_step_leaves_out_stop_token_request(
+            model_layouts::kv_and_recurrent_state,
+            disagreeing_draft_step,
+            {1, 0, 1}
+        );
+    }
+}
+
+TEST_CASE(
+    "a replayed step after the replayed step that generated a stop token leaves the request out like the eager step"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    graph_setup setup(model_layouts::kv, std::nullopt);
+    setup.stop_tokens = at::tensor(std::vector<std::int64_t>{stop_token}).to(device);
+    const queue_step_params params = setup.make_host_params(size_bucket);
+    setup.write_requests(params, {1, 0}, {1, 1});
+    setup.set_decoding(1, 2);
+    setup.set_decoding(0, 1);
+    for (request_table* table : setup.tables()) {
+        table->tokens[1].fill_(stop_token - 1);
+        table->tokens[0].fill_(9);
+        table->rope_positions[1].fill_(2);
+        table->rope_positions[0].fill_(1);
+    }
+    setup.build_graphs();
+
+    const queue_step_output first_eager_output = setup.run_eager(params, without_drafts, without_filters);
+    const queue_step_output second_eager_output = setup.run_eager(params, without_drafts, without_filters);
+    const queue_step_output first_replayed_output = setup.run_replayed(params, without_drafts, without_filters);
+    const queue_step_output second_replayed_output = setup.run_replayed(params, without_drafts, without_filters);
+    setup.synchronize();
+
+    REQUIRE((host_copy<std::int32_t>(first_replayed_output.generated_counts) == std::vector<std::int32_t>{1, 1, 0}));
+    REQUIRE(first_replayed_output.generated_tokens[0][0].item<std::int64_t>() == stop_token);
+    REQUIRE(first_replayed_output.generated_tokens[1][0].item<std::int64_t>() == 10);
+    REQUIRE((host_copy<std::int32_t>(second_replayed_output.generated_counts) == std::vector<std::int32_t>{0, 1, 0}));
+    REQUIRE(second_replayed_output.generated_tokens[1][0].item<std::int64_t>() == 11);
+    require_equal_outputs(first_eager_output, first_replayed_output);
+    require_equal_outputs(second_eager_output, second_replayed_output);
+    require_equal_tables(setup.eager_table, setup.replayed_table);
+    REQUIRE(setup.replayed_table.tokens[1].item<std::int64_t>() == stop_token);
+    REQUIRE(setup.replayed_table.history_positions[1].item<std::int64_t>() == 3);
+    REQUIRE(setup.replayed_table.rope_positions[1].item<std::int64_t>() == 3);
+    REQUIRE(setup.replayed_table.history_positions[0].item<std::int64_t>() == 3);
+}
+
 }  // namespace pulsarlm::core::testing

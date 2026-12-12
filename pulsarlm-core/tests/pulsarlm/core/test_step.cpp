@@ -8,14 +8,18 @@
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAStream.h>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pulsarlm::core::testing {
@@ -1386,6 +1390,312 @@ TEST_CASE("a block given ahead has no accumulated mass after its step and receiv
     REQUIRE(norms_after_first_step[2] == 0.0F);
     REQUIRE(close_to(setup.table.mass_sums[1][2].item<float>(), 0.25 * 0.5));
     REQUIRE(close_to(setup.table.mass_norms[1][2].item<float>(), 0.25 * 1.5));
+}
+
+namespace {
+
+constexpr std::int64_t stop_token = 20;
+constexpr std::int64_t stopped_request_slot = 1;
+
+/*!
+ * @brief Makes the request in request slot 0 a decoding request at the history position 5, the request in request slot
+ * 1 a decoding request at the history position 10 whose token of the table is stop_token, and the request in request
+ * slot 2 a prefill chunk of the tokens 5 and 6 at the history position 0 that draws. Each request has the blocks
+ * 100 x (request_slot + 1) + 10 x layout + j of its pages in every kv and sliding window layout of the model, and the
+ * blocks 700 + 10 x request_slot + j in a recurrent state layout. The step has the requests in request_slots in that
+ * order, each decoding request with decode_tokens input tokens, and appends the block 203 to layout 0 of the request
+ * in request slot 1. The stop tokens of the setup are 13 and stop_token.
+ */
+void setup_requests_around_stop_token(
+    step_setup& setup,
+    const std::vector<std::int32_t>& request_slots,
+    std::int32_t decode_tokens
+) {
+    setup.stop_tokens = at::tensor(std::vector<std::int64_t>{13, stop_token}).to(device);
+    setup.set_decoding_at(0, 5);
+    setup.set_decoding_at(stopped_request_slot, 10);
+    setup.table.tokens[stopped_request_slot].fill_(stop_token);
+    setup.table.draft_hidden[stopped_request_slot].fill_(0.5F);
+    setup.set_prefill(2, 0, 2, true);
+    setup.table.rope_positions[2].fill_(0);
+    const std::vector<std::vector<std::int32_t>> page_rope_positions{{0, 4}, {0, 4, 8}, {0}};
+    for (std::size_t layout = 0; layout < setup.model.block_descriptors().size(); layout++) {
+        const block_descriptor& descriptor = setup.model.block_descriptors()[layout];
+        for (std::int64_t request_slot = 0; request_slot < used_request_slots; request_slot++) {
+            if (std::holds_alternative<recurrent_state_block_descriptor>(descriptor)) {
+                setup.set_recurrent_blocks(
+                    request_slot,
+                    {700 + 10 * request_slot, 701 + 10 * request_slot, 702 + 10 * request_slot, 703 + 10 * request_slot}
+                );
+            } else {
+                const std::vector<std::int32_t>&
+                    rope_positions = page_rope_positions[static_cast<std::size_t>(request_slot)];
+                std::vector<std::int64_t> block_ptrs;
+                for (std::size_t j = 0; j < rope_positions.size(); j++) {
+                    block_ptrs.push_back(
+                        100 * (request_slot + 1) + 10 * static_cast<std::int64_t>(layout) + static_cast<std::int64_t>(j)
+                    );
+                }
+                setup.set_blocks(request_slot, static_cast<std::int64_t>(layout), block_ptrs, rope_positions);
+            }
+        }
+    }
+
+    std::vector<std::int32_t> input_token_counts;
+    std::int64_t prefill_offset = 0;
+    for (const std::int32_t request_slot : request_slots) {
+        if (request_slot == 2) {
+            prefill_offset = std::accumulate(input_token_counts.begin(), input_token_counts.end(), std::int64_t{0});
+        }
+        input_token_counts.push_back(request_slot == 2 ? 2 : decode_tokens);
+    }
+    setup.write_step_requests(request_slots, input_token_counts);
+    std::vector<std::int64_t> prefill_tokens{25, 26, 27, 28, 29, 30, 31, 24};
+    prefill_tokens[static_cast<std::size_t>(prefill_offset)] = 5;
+    prefill_tokens[static_cast<std::size_t>(prefill_offset) + 1] = 6;
+    assign(setup.queue_params.prefill_tokens, prefill_tokens);
+    setup.append_blocks({stopped_request_slot}, {0}, {0}, {203});
+}
+
+/*!
+ * @return The fields of the table other than the blocks, in the row of the request slot request_slot, on the host.
+ */
+std::vector<at::Tensor> state_rows(const request_table& table, std::int64_t request_slot) {
+    std::vector<at::Tensor> rows;
+    for (const at::Tensor& field : std::vector<at::Tensor>{
+             table.tokens,
+             table.draft_hidden,
+             table.history_positions,
+             table.rope_positions,
+             table.mass_sums,
+             table.mass_norms,
+             table.density_counts,
+             table.density_means,
+             table.density_m2s,
+             table.score_counts,
+             table.score_means,
+             table.score_m2s,
+         }) {
+        rows.push_back(field[request_slot].cpu().contiguous());
+    }
+    return rows;
+}
+
+bool equal_bytes(const at::Tensor& first, const at::Tensor& second) {
+    return at::equal(first.contiguous().flatten().view(at::kByte), second.contiguous().flatten().view(at::kByte));
+}
+
+/*!
+ * @brief The fields other than the blocks of one request slot, and the blocks and their RoPE positions in each layout.
+ */
+using request_slot_state_type = std::
+    tuple<std::vector<at::Tensor>, std::vector<std::vector<std::int64_t>>, std::vector<std::vector<std::int32_t>>>;
+
+request_slot_state_type request_slot_state(const step_setup& setup, std::int64_t request_slot) {
+    std::vector<std::vector<std::int64_t>> block_lists;
+    std::vector<std::vector<std::int32_t>> rope_position_lists;
+    for (std::size_t layout = 0; layout < setup.descriptors.size(); layout++) {
+        block_lists.push_back(setup.blocks_of_list(request_slot, static_cast<std::int64_t>(layout)));
+        rope_position_lists.push_back(setup.rope_positions_of_list(request_slot, static_cast<std::int64_t>(layout)));
+    }
+    return request_slot_state_type{state_rows(setup.table, request_slot), block_lists, rope_position_lists};
+}
+
+/*!
+ * @brief Requires that the request slot of the state after has every field of the state before, and the blocks of
+ * before followed by appended_block_ptrs at appended_rope_positions in layout 0.
+ */
+void require_state_kept(
+    const request_slot_state_type& before,
+    const request_slot_state_type& after,
+    const std::vector<std::int64_t>& appended_block_ptrs,
+    const std::vector<std::int32_t>& appended_rope_positions
+) {
+    const auto& [rows_before, block_lists_before, rope_position_lists_before] = before;
+    const auto& [rows_after, block_lists_after, rope_position_lists_after] = after;
+    REQUIRE(rows_before.size() == rows_after.size());
+    for (std::size_t field = 0; field < rows_before.size(); field++) {
+        INFO("field " << field);
+        REQUIRE(equal_bytes(rows_before[field], rows_after[field]));
+    }
+    std::vector<std::vector<std::int64_t>> expected_block_lists = block_lists_before;
+    expected_block_lists[0]
+        .insert(expected_block_lists[0].end(), appended_block_ptrs.begin(), appended_block_ptrs.end());
+    std::vector<std::vector<std::int32_t>> expected_rope_position_lists = rope_position_lists_before;
+    expected_rope_position_lists[0]
+        .insert(expected_rope_position_lists[0].end(), appended_rope_positions.begin(), appended_rope_positions.end());
+    REQUIRE((block_lists_after == expected_block_lists));
+    REQUIRE((rope_position_lists_after == expected_rope_position_lists));
+}
+
+/*!
+ * @brief Requires that the output of the step of stopped, whose requests are in the request slots 0, 1 and 2, has the
+ * rows of the output of the step of reference, whose requests are in the request slots 0 and 2, for the requests in
+ * the request slots 0 and 2, and no generated token and no dropped block for the request in request slot 1. Requires
+ * that both models received the same input tokens, and that both tables have the same request slots.
+ */
+void require_step_without_stopped_request(
+    const step_setup& stopped,
+    const queue_step_output& stopped_output,
+    const step_setup& reference,
+    const queue_step_output& reference_output
+) {
+    const std::vector<std::int32_t> reference_counts = host_copy<std::int32_t>(reference_output.generated_counts);
+    REQUIRE(
+        (host_copy<std::int32_t>(stopped_output.generated_counts) ==
+         std::vector<std::int32_t>{reference_counts[0], 0, reference_counts[1]})
+    );
+    REQUIRE(reference_counts[2] == 0);
+    REQUIRE(
+        (generated_tokens(stopped_output, 0, reference_counts[0]) ==
+         generated_tokens(reference_output, 0, reference_counts[0]))
+    );
+    const at::Tensor stopped_dropped = stopped_output.dropped_block_counts.cpu();
+    const at::Tensor reference_dropped = reference_output.dropped_block_counts.cpu();
+    REQUIRE(at::equal(stopped_dropped[0], reference_dropped[0]));
+    REQUIRE(at::equal(stopped_dropped[1], at::zeros_like(stopped_dropped[1])));
+    REQUIRE(at::equal(stopped_dropped[2], reference_dropped[1]));
+    REQUIRE(
+        (generated_tokens(stopped_output, 2, reference_counts[1]) ==
+         generated_tokens(reference_output, 1, reference_counts[1]))
+    );
+
+    const std::vector<std::int32_t> stopped_offsets = host_copy<std::int32_t>(stopped.model.last_batch.request_offsets);
+    const std::vector<std::int32_t> reference_offsets = host_copy<std::int32_t>(
+        reference.model.last_batch.request_offsets
+    );
+    REQUIRE(
+        (host_copy<std::int64_t>(stopped.model.last_batch.request_token_ids.narrow(0, 0, stopped_offsets.back())) ==
+         host_copy<std::int64_t>(reference.model.last_batch.request_token_ids.narrow(0, 0, reference_offsets.back())))
+    );
+    if (stopped.draft_model.has_value()) {
+        REQUIRE(stopped.draft_model->passes.size() == reference.draft_model->passes.size());
+        REQUIRE((last_pass_tokens(*stopped.draft_model) == last_pass_tokens(*reference.draft_model)));
+    }
+    REQUIRE(equal_request_slots(stopped.table, reference.table));
+}
+
+/*!
+ * @brief Runs the step of setup_requests_around_stop_token with the requests in the request slots 0, 1 and 2, and the
+ * same step without the request in request slot 1, and requires that the request in request slot 1 takes no part.
+ */
+void require_stop_token_request_left_out(model_layouts layouts, std::optional<std::int64_t> draft_step) {
+    const std::int32_t decode_tokens = draft_step.has_value() ? 2 : 1;
+    const std::int64_t num_drafts = draft_step.has_value() ? one_draft : no_drafts;
+    step_setup stopped(layouts, draft_step);
+    step_setup reference(layouts, draft_step);
+    setup_requests_around_stop_token(stopped, {0, 1, 2}, decode_tokens);
+    setup_requests_around_stop_token(reference, {0, 2}, decode_tokens);
+    const request_slot_state_type before = request_slot_state(stopped, stopped_request_slot);
+
+    const queue_step_output stopped_output = stopped.run(num_drafts);
+    const queue_step_output reference_output = reference.run(num_drafts);
+
+    require_state_kept(before, request_slot_state(stopped, stopped_request_slot), {203}, {12});
+    REQUIRE(first_generated_token(stopped_output, 0) == 10);
+    require_step_without_stopped_request(stopped, stopped_output, reference, reference_output);
+    REQUIRE(first_generated_token(stopped_output, 2) == 7);
+}
+
+}  // namespace
+
+TEST_CASE(
+    "a request whose token of the table is a stop token takes no part in the step, keeps its state, and the other "
+    "requests run as in a step without it"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    SECTION("with drafts that the other decoding request accepts") {
+        require_stop_token_request_left_out(model_layouts::kv, agreeing_draft_step);
+    }
+    SECTION("without drafts") {
+        require_stop_token_request_left_out(model_layouts::kv, std::nullopt);
+    }
+    SECTION("with a recurrent state layout and drafts that the other decoding request rejects") {
+        require_stop_token_request_left_out(model_layouts::kv_and_recurrent_state, disagreeing_draft_step);
+    }
+    SECTION("with a sliding window layout whose first block the request has passed") {
+        require_stop_token_request_left_out(model_layouts::kv_and_sliding_window, std::nullopt);
+    }
+}
+
+TEST_CASE("a request whose token of the table is a stop token keeps its accumulated mass") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    constant_mass_model mass_model = make_column_0_mass_model();
+    step_setup stopped;
+    step_setup reference;
+    setup_requests_around_stop_token(stopped, {0, 1, 2}, 1);
+    setup_requests_around_stop_token(reference, {0, 2}, 1);
+    for (step_setup* setup : {&stopped, &reference}) {
+        set_mass_policy(*setup, 0, 16, 16, 0.25, 2.0F, 4.0F);
+        set_mass_policy(*setup, stopped_request_slot, 16, 16, 0.25, 2.0F, 4.0F);
+    }
+    const request_slot_state_type before = request_slot_state(stopped, stopped_request_slot);
+
+    const queue_step_output stopped_output = stopped.run_model(mass_model, no_drafts);
+    const queue_step_output reference_output = reference.run_model(mass_model, no_drafts);
+
+    REQUIRE((host_copy<std::int32_t>(stopped_output.generated_counts) == std::vector<std::int32_t>{1, 0, 1}));
+    REQUIRE((host_copy<std::int32_t>(reference_output.generated_counts) == std::vector<std::int32_t>{1, 1, 0}));
+    REQUIRE(first_generated_token(stopped_output, 0) == first_generated_token(reference_output, 0));
+    require_state_kept(before, request_slot_state(stopped, stopped_request_slot), {203}, {12});
+    REQUIRE(stopped.table.mass_sums[0][1].item<float>() > 0.0F);
+    REQUIRE(first_generated_token(stopped_output, 2) == first_generated_token(reference_output, 1));
+    REQUIRE(equal_request_slots(stopped.table, reference.table));
+}
+
+TEST_CASE(
+    "a step whose only request has a stop token as its token of the table generates nothing and keeps every state"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    step_setup setup(model_layouts::kv, agreeing_draft_step);
+    setup_requests_around_stop_token(setup, {stopped_request_slot}, 2);
+    std::vector<request_slot_state_type> before;
+    for (std::int64_t request_slot = 0; request_slot < used_request_slots; request_slot++) {
+        before.push_back(request_slot_state(setup, request_slot));
+    }
+
+    const queue_step_output output = setup.run(one_draft);
+
+    REQUIRE((host_copy<std::int32_t>(output.generated_counts) == std::vector<std::int32_t>{0, 0, 0}));
+    require_state_kept(before[0], request_slot_state(setup, 0), {}, {});
+    require_state_kept(before[1], request_slot_state(setup, 1), {203}, {12});
+    require_state_kept(before[2], request_slot_state(setup, 2), {}, {});
+}
+
+TEST_CASE("a prefill chunk whose token of the table is a stop token runs as without stop tokens") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const bool draws = GENERATE(true, false);
+    CAPTURE(draws);
+    step_setup with_stop_token;
+    step_setup without_stop_token;
+    for (step_setup* setup : {&with_stop_token, &without_stop_token}) {
+        setup_prefill_chunk_of_request_0(*setup, draws);
+        setup->set_blocks(0, 0, {100, 101, 102, 103}, {0, 4, 8, 12});
+        setup->table.tokens[0].fill_(stop_token);
+    }
+    with_stop_token.stop_tokens = at::tensor(std::vector<std::int64_t>{stop_token}).to(device);
+
+    const queue_step_output output = with_stop_token.run(no_drafts);
+    const queue_step_output reference_output = without_stop_token.run(no_drafts);
+
+    REQUIRE((host_copy<std::int32_t>(output.generated_counts) == std::vector<std::int32_t>{draws ? 1 : 0, 0, 0}));
+    REQUIRE(
+        (host_copy<std::int32_t>(output.generated_counts) == host_copy<std::int32_t>(reference_output.generated_counts))
+    );
+    if (draws) {
+        REQUIRE(first_generated_token(output, 0) == 8);
+    }
+    REQUIRE(entry(with_stop_token.table.tokens, 0) == (draws ? 8 : stop_token));
+    REQUIRE(entry(with_stop_token.table.history_positions, 0) == 13);
+    REQUIRE(equal_request_slots(with_stop_token.table, without_stop_token.table));
 }
 
 }  // namespace pulsarlm::core::testing

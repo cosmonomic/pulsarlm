@@ -237,17 +237,25 @@ class shard_setup {
   public:
     shard tested_shard;
 
-    shard_setup(block_store& store, std::move_only_function<model_modules()> make_modules, std::size_t capacity_bytes)
+    shard_setup(
+        block_store& store,
+        std::move_only_function<model_modules()> make_modules,
+        std::size_t capacity_bytes,
+        std::span<const std::int64_t> stop_tokens
+    )
     : tested_shard(
           device,
           std::move(make_modules),
           communicator(),
           shard_shape(),
-          std::span<const std::int64_t>(),
+          stop_tokens,
           capacity_bytes,
           store,
           single_attempt()
       ) {}
+
+    shard_setup(block_store& store, std::move_only_function<model_modules()> make_modules, std::size_t capacity_bytes)
+    : shard_setup(store, std::move(make_modules), capacity_bytes, std::span<const std::int64_t>()) {}
 
     shard_setup(
         block_store& store,
@@ -260,6 +268,14 @@ class shard_setup {
 
     shard_setup(block_store& store, model_layouts layouts, std::optional<std::int64_t> draft_step)
     : shard_setup(store, layouts, draft_step, successor_block_bytes, slab_bytes()) {}
+
+    shard_setup(
+        block_store& store,
+        model_layouts layouts,
+        std::optional<std::int64_t> draft_step,
+        std::span<const std::int64_t> stop_tokens
+    )
+    : shard_setup(store, successor_modules(layouts, draft_step, successor_block_bytes), slab_bytes(), stop_tokens) {}
 
     std::span<const block_descriptor> descriptors() const {
         return this->tested_shard.block_descriptors();
@@ -985,6 +1001,70 @@ void require_left_out_request_before_overlapping_step_follows_reference(const st
         reference.remove(request_slot);
     }
     REQUIRE(left_out.statistics().referenced_blocks == 0);
+}
+
+/*!
+ * @brief Runs the request in request slot 0 with the tokens 1 to prefill_tokens and the request in request slot 1 with
+ * the token 20 in two shards with the stop token stop_token, in steps in which each request has 2 input tokens when the
+ * shards have a draft model and 1 otherwise. In one shard, queues two steps of both requests before either step
+ * completes. In the other shard, runs the first of those steps and then a step of request 1 alone. Requires that the
+ * first step generates first_tokens for request 0 in both shards, that the second step generates no token for request
+ * 0, that request 1 generates the same tokens in both shards in those steps and in 2 later steps, and that both shards
+ * store the same states for both requests.
+ */
+void require_stop_token_ends_request_before_queued_step(
+    model_layouts layouts,
+    std::optional<std::int64_t> draft_step,
+    std::uint32_t prefill_tokens,
+    std::int64_t stop_token,
+    const std::vector<std::int64_t>& first_tokens
+) {
+    const std::vector<std::int64_t> stop_tokens{stop_token};
+    const std::vector<block_descriptor> descriptors = successor_descriptors(
+        layouts,
+        draft_step.has_value(),
+        successor_block_bytes
+    );
+    test_store store(descriptors);
+    shard_setup overlapped(store.store, layouts, draft_step, stop_tokens);
+    shard_setup stepped(store.store, layouts, draft_step, stop_tokens);
+    const block_store::lease lease = store.store.open_lease();
+    const std::uint32_t input_token_count = draft_step.has_value() ? 2 : 1;
+    for (shard_setup* setup : {&overlapped, &stepped}) {
+        setup->add_and_start(0, new_request(successors(1, prefill_tokens), setup->descriptors()), lease);
+        setup->add_and_start(1, new_request({20}, setup->descriptors()), lease);
+        REQUIRE(
+            (setup->generate(plan({0, 1}, {prefill_tokens, 1})) ==
+             token_lists_type{{static_cast<std::int64_t>(prefill_tokens) + 1}, {21}})
+        );
+    }
+
+    const std::vector<token_lists_type> overlapped_tokens = overlapped.generate_together(
+        {plan({0, 1}, {input_token_count, input_token_count}), plan({0, 1}, {input_token_count, input_token_count})}
+    );
+    const token_lists_type first_stepped_tokens = stepped.generate(
+        plan({0, 1}, {input_token_count, input_token_count})
+    );
+    const token_lists_type second_stepped_tokens = stepped.generate(plan({1}, {input_token_count}));
+
+    REQUIRE(overlapped_tokens.size() == 2);
+    REQUIRE((overlapped_tokens[0] == first_stepped_tokens));
+    REQUIRE((first_stepped_tokens[0] == first_tokens));
+    REQUIRE((overlapped_tokens[1] == token_lists_type{std::vector<std::int64_t>{}, second_stepped_tokens[0]}));
+    for (std::size_t step = 0; step < 2; step++) {
+        REQUIRE(
+            (overlapped.generate(plan({1}, {input_token_count})) == stepped.generate(plan({1}, {input_token_count})))
+        );
+    }
+    const std::optional<state_record> overlapped_state = overlapped.optional_state(0);
+    REQUIRE(overlapped_state.has_value());
+    REQUIRE((overlapped_state == stepped.optional_state(0)));
+    REQUIRE((overlapped.stored_state(1) == stepped.stored_state(1)));
+    for (shard_setup* setup : {&overlapped, &stepped}) {
+        setup->remove(0);
+        setup->remove(1);
+        REQUIRE(setup->statistics().referenced_blocks == 0);
+    }
 }
 
 }  // namespace
@@ -2199,6 +2279,74 @@ TEST_CASE(
     REQUIRE(!setup.optional_state(1).has_value());
     setup.remove(1);
     setup.remove(0);
+}
+
+TEST_CASE(
+    "a request that generates a stop token in a step generates no token in the step after it that was queued before "
+    "the stop token, and stores the state of the step with the stop token"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    SECTION("without a draft model, with a stop token that the step draws and a queued step that ends a page") {
+        require_stop_token_ends_request_before_queued_step(model_layouts::kv, std::nullopt, 6, 8, {8});
+    }
+    SECTION("with a stop token that the request accepts as a draft token and a queued step across a page end") {
+        require_stop_token_ends_request_before_queued_step(model_layouts::kv, agreeing_draft_step, 5, 7, {7});
+    }
+    SECTION("with a stop token that the step draws after an accepted draft token") {
+        require_stop_token_ends_request_before_queued_step(model_layouts::kv, agreeing_draft_step, 5, 8, {7, 8});
+    }
+    SECTION("with a recurrent state layout and a stop token that the step draws after a rejected draft token") {
+        require_stop_token_ends_request_before_queued_step(
+            model_layouts::kv_and_recurrent_state,
+            disagreeing_draft_step,
+            5,
+            7,
+            {7}
+        );
+    }
+}
+
+TEST_CASE(
+    "a prefill chunk after a request that generated a stop token in the step before reads its own tokens in the queued "
+    "step"
+) {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::vector<std::int64_t> stop_tokens{8};
+    test_store store(successor_descriptors(model_layouts::kv, false, successor_block_bytes));
+    shard_setup overlapped(store.store, model_layouts::kv, std::nullopt, stop_tokens);
+    shard_setup stepped(store.store, model_layouts::kv, std::nullopt, stop_tokens);
+    const block_store::lease lease = store.store.open_lease();
+    for (shard_setup* setup : {&overlapped, &stepped}) {
+        setup->add_and_start(0, new_request(successors(1, 6), setup->descriptors()), lease);
+        setup->add_and_start(1, new_request(successors(20, 8), setup->descriptors()), lease);
+        REQUIRE((setup->generate(plan({0, 1}, {6, 4})) == token_lists_type{{7}, std::vector<std::int64_t>{}}));
+    }
+
+    const std::vector<token_lists_type> overlapped_tokens = overlapped.generate_together(
+        {plan({0, 1}, {1, 2}), plan({0, 1}, {1, 2})}
+    );
+    const token_lists_type first_stepped_tokens = stepped.generate(plan({0, 1}, {1, 2}));
+    const token_lists_type second_stepped_tokens = stepped.generate(plan({1}, {2}));
+
+    REQUIRE((first_stepped_tokens == token_lists_type{{8}, std::vector<std::int64_t>{}}));
+    REQUIRE((second_stepped_tokens == token_lists_type{{28}}));
+    REQUIRE(overlapped_tokens.size() == 2);
+    REQUIRE((overlapped_tokens[0] == first_stepped_tokens));
+    REQUIRE(overlapped_tokens[1].size() == 2);
+    REQUIRE(overlapped_tokens[1][0].empty());
+    REQUIRE(overlapped_tokens[1][1].size() == 1);
+    REQUIRE(overlapped_tokens[1][1][0] == 28);
+    REQUIRE((overlapped.decode(1) == stepped.decode(1)));
+    REQUIRE((overlapped.stored_state(1) == stepped.stored_state(1)));
+    REQUIRE((overlapped.optional_state(0) == stepped.optional_state(0)));
+    for (shard_setup* setup : {&overlapped, &stepped}) {
+        setup->remove(0);
+        setup->remove(1);
+    }
 }
 
 }  // namespace pulsarlm::core::testing
