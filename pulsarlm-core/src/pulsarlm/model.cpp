@@ -5,6 +5,7 @@
 #include <span>
 #include <unordered_map>
 #include <variant>
+#include <vector>
 
 namespace pulsarlm {
 
@@ -80,6 +81,16 @@ bool check_block_descriptors(std::span<const block_descriptor> descriptors) {
         }
     }
     return true;
+}
+
+std::vector<block_descriptor> block_descriptors(const model_modules& modules) {
+    const std::span<const block_descriptor> model_descriptors = modules.model->block_descriptors();
+    std::vector<block_descriptor> descriptors(model_descriptors.begin(), model_descriptors.end());
+    if (modules.draft_model != nullptr) {
+        const std::span<const block_descriptor> draft_descriptors = modules.draft_model->block_descriptors();
+        descriptors.insert(descriptors.end(), draft_descriptors.begin(), draft_descriptors.end());
+    }
+    return descriptors;
 }
 
 }  // namespace pulsarlm

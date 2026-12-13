@@ -22,7 +22,6 @@
 #include <future>
 #include <limits>
 #include <optional>
-#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -37,23 +36,6 @@ std::uint32_t descriptor_layout_id(const block_descriptor& descriptor) {
 
 std::size_t descriptor_bytes(const block_descriptor& descriptor) {
     return std::visit([](const auto& kind) { return kind.bytes; }, descriptor);
-}
-
-/*!
- * @return The descriptors of the model followed by those of the draft model.
- * @throws std::invalid_argument When check_block_descriptors is false for them.
- */
-std::vector<block_descriptor> make_checked_descriptors(const model_modules& modules) {
-    const std::span<const block_descriptor> model_descriptors = modules.model->block_descriptors();
-    std::vector<block_descriptor> descriptors(model_descriptors.begin(), model_descriptors.end());
-    if (modules.draft_model != nullptr) {
-        const std::span<const block_descriptor> draft_descriptors = modules.draft_model->block_descriptors();
-        descriptors.insert(descriptors.end(), draft_descriptors.begin(), draft_descriptors.end());
-    }
-    if (!check_block_descriptors(descriptors)) {
-        throw std::invalid_argument("the block descriptors of the model and the draft model are not valid");
-    }
-    return descriptors;
 }
 
 request_table make_shard_request_table(
@@ -364,7 +346,7 @@ shard_state::shard_state(
   compute_stream(compute_stream),
   copy_stream(copy_stream),
   modules(std::move(modules)),
-  descriptors(make_checked_descriptors(this->modules)),
+  descriptors(pulsarlm::block_descriptors(this->modules)),
   comm(comm),
   table(make_shard_request_table(shape, this->descriptors, this->modules, this->comm, device)),
   layout_offsets(host_vector<std::int32_t>(this->table.layout_offsets)),
@@ -1159,7 +1141,7 @@ block_cache::statistics_type shard_state::statistics() const {
 
 shard::shard(
     at::Device device,
-    std::move_only_function<model_modules()> make_modules,
+    model_modules&& modules,
     communicator&& comm,
     const engine_shape& shape,
     std::span<const std::int64_t> stop_tokens,
@@ -1167,11 +1149,12 @@ shard::shard(
     block_store& store,
     retry_policy store_retry_policy
 ) {
+    assert(check_block_descriptors(pulsarlm::block_descriptors(modules)));
     std::promise<void> setup;
     std::future<void> setup_done = setup.get_future();
     this->shard_thread = std::thread([this,
                                       device,
-                                      make_modules = std::move(make_modules),
+                                      modules = std::move(modules),
                                       comm = std::move(comm),
                                       shape,
                                       stop_tokens = std::vector<std::int64_t>(stop_tokens.begin(), stop_tokens.end()),
@@ -1188,7 +1171,7 @@ shard::shard(
                 device,
                 compute_stream,
                 copy_stream,
-                make_modules(),
+                std::move(modules),
                 comm,
                 shape,
                 stop_tokens,
