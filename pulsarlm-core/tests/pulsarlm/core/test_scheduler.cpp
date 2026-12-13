@@ -389,7 +389,7 @@ void store_record(block_store& store, const digest& last_page_digest, std::vecto
 
 struct test_engine_params {
     engine_shape shape;
-    std::move_only_function<model_modules()> make_modules;
+    model_modules modules;
     std::size_t block_capacity_bytes;
     std::vector<std::int64_t> stop_tokens;
     std::size_t max_unfinished_steps;
@@ -409,7 +409,7 @@ engine_shape scheduler_shape(std::size_t max_decode_tokens, std::size_t max_runn
 test_engine_params draft_engine_params(std::int64_t draft_step) {
     return test_engine_params{
         .shape = scheduler_shape(2, 3),
-        .make_modules = successor_modules(model_layouts::kv, draft_step, successor_block_bytes),
+        .modules = successor_modules(model_layouts::kv, draft_step, successor_block_bytes),
         .block_capacity_bytes = slab_bytes(),
         .stop_tokens = {},
         .max_unfinished_steps = 2,
@@ -426,7 +426,7 @@ std::vector<block_descriptor> draft_engine_descriptors() {
 test_engine_params plain_engine_params() {
     return test_engine_params{
         .shape = scheduler_shape(1, 3),
-        .make_modules = successor_modules(model_layouts::kv, std::nullopt, successor_block_bytes),
+        .modules = successor_modules(model_layouts::kv, std::nullopt, successor_block_bytes),
         .block_capacity_bytes = slab_bytes(),
         .stop_tokens = {},
         .max_unfinished_steps = 2,
@@ -447,7 +447,7 @@ std::size_t small_block_bytes() {
 test_engine_params small_engine_params() {
     return test_engine_params{
         .shape = scheduler_shape(1, 3),
-        .make_modules = successor_modules(model_layouts::kv, std::nullopt, small_block_bytes()),
+        .modules = successor_modules(model_layouts::kv, std::nullopt, small_block_bytes()),
         .block_capacity_bytes = slab_bytes(),
         .stop_tokens = {},
         .max_unfinished_steps = 2,
@@ -470,7 +470,7 @@ class test_engine {
       recordings(),
       engine_shard(
           device,
-          std::move(params.make_modules),
+          std::move(params.modules),
           communicator(),
           params.shape,
           params.stop_tokens,
@@ -616,14 +616,11 @@ eviction_state one_block_eviction_state() {
  * @brief The modules of an engine with page_mass_model, decoding requests of 2 input tokens, and the successor draft
  * model that drafts the successor of its input token.
  */
-std::move_only_function<model_modules()>
-page_mass_draft_modules(const at::Tensor& page_masses, const at::Tensor& page_norms) {
-    return [page_masses, page_norms]() {
-        return model_modules{
-            .model = std::make_unique<page_mass_model>(page_masses, page_norms, page_size, 2),
-            .lm_head = std::make_unique<successor_head>(),
-            .draft_model = std::make_unique<successor_draft_model>(agreeing_draft_step),
-        };
+model_modules page_mass_draft_modules(const at::Tensor& page_masses, const at::Tensor& page_norms) {
+    return model_modules{
+        .model = std::make_unique<page_mass_model>(page_masses, page_norms, page_size, 2),
+        .lm_head = std::make_unique<successor_head>(),
+        .draft_model = std::make_unique<successor_draft_model>(agreeing_draft_step),
     };
 }
 
@@ -1103,7 +1100,7 @@ TEST_CASE("under a score policy, a request uses a stored state only when its tok
     set_page_masses(page_masses, page_norms, {});
     test_engine_store store(plain_engine_descriptors());
     test_engine_params params = plain_engine_params();
-    params.make_modules = page_mass_modules(page_masses, page_norms, 1);
+    params.modules = page_mass_modules(page_masses, page_norms, 1);
     test_engine engine(store.store, std::move(params));
     const eviction_policy policy = score_cycle_policy();
     const digest state_digest = history_page_digest(make_root_digest(test_engine_digest, policy), successors(1, 4), 0);
@@ -1534,7 +1531,7 @@ TEST_CASE("submit throws std::invalid_argument for a policy whose n_working is b
     }
     test_engine_store store(successor_descriptors(model_layouts::kv_and_sliding_window, false, successor_block_bytes));
     test_engine_params params = plain_engine_params();
-    params.make_modules = successor_modules(model_layouts::kv_and_sliding_window, std::nullopt, successor_block_bytes);
+    params.modules = successor_modules(model_layouts::kv_and_sliding_window, std::nullopt, successor_block_bytes);
     test_engine engine(store.store, std::move(params));
 
     REQUIRE_THROWS_AS(engine.submit(make_submit_params(successors(1, 4), 2, capacity_policy())), std::invalid_argument);
@@ -1563,7 +1560,7 @@ TEST_CASE("a recurrent state layout with two page digests in a stored record end
         )
     );
     test_engine_params params = plain_engine_params();
-    params.make_modules = successor_modules(model_layouts::kv_and_recurrent_state, std::nullopt, successor_block_bytes);
+    params.modules = successor_modules(model_layouts::kv_and_recurrent_state, std::nullopt, successor_block_bytes);
     test_engine engine(store.store, std::move(params));
 
     const std::vector<call_type> calls = engine.run(make_submit_params(successors(1, 6), 2));
@@ -1681,7 +1678,7 @@ TEST_CASE(
         set_page_masses(page_masses, page_norms, {});
         require_stop_token_before_page_end(score_cycle_policy(), [&page_masses, &page_norms] {
             test_engine_params params = draft_engine_params(agreeing_draft_step);
-            params.make_modules = page_mass_draft_modules(page_masses, page_norms);
+            params.modules = page_mass_draft_modules(page_masses, page_norms);
             params.stop_tokens = {12};
             return params;
         });

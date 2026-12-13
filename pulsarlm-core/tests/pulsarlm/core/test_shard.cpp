@@ -239,13 +239,13 @@ class shard_setup {
 
     shard_setup(
         block_store& store,
-        std::move_only_function<model_modules()> make_modules,
+        model_modules&& modules,
         std::size_t capacity_bytes,
         std::span<const std::int64_t> stop_tokens
     )
     : tested_shard(
           device,
-          std::move(make_modules),
+          std::move(modules),
           communicator(),
           shard_shape(),
           stop_tokens,
@@ -254,8 +254,8 @@ class shard_setup {
           single_attempt()
       ) {}
 
-    shard_setup(block_store& store, std::move_only_function<model_modules()> make_modules, std::size_t capacity_bytes)
-    : shard_setup(store, std::move(make_modules), capacity_bytes, std::span<const std::int64_t>()) {}
+    shard_setup(block_store& store, model_modules&& modules, std::size_t capacity_bytes)
+    : shard_setup(store, std::move(modules), capacity_bytes, std::span<const std::int64_t>()) {}
 
     shard_setup(
         block_store& store,
@@ -608,17 +608,15 @@ class window_recording {
     : sequence_offsets(at::zeros({2, 4}, at::device(device).dtype(at::kInt))),
       sequence_rope_positions(at::zeros({3 * (8 + 5)}, at::device(device).dtype(at::kInt))) {}
 
-    std::move_only_function<model_modules()> modules() const {
-        return [sequence_offsets = this->sequence_offsets, sequence_rope_positions = this->sequence_rope_positions]() {
-            return model_modules{
-                .model = std::make_unique<list_recording_model>(
-                    model_layouts::kv_and_sliding_window,
-                    sequence_offsets,
-                    sequence_rope_positions
-                ),
-                .lm_head = std::make_unique<successor_head>(),
-                .draft_model = nullptr,
-            };
+    model_modules modules() const {
+        return model_modules{
+            .model = std::make_unique<list_recording_model>(
+                model_layouts::kv_and_sliding_window,
+                this->sequence_offsets,
+                this->sequence_rope_positions
+            ),
+            .lm_head = std::make_unique<successor_head>(),
+            .draft_model = nullptr,
         };
     }
 
@@ -2347,6 +2345,38 @@ TEST_CASE(
         setup->remove(0);
         setup->remove(1);
     }
+}
+
+std::vector<std::uint32_t> layout_ids(std::span<const block_descriptor> descriptors) {
+    std::vector<std::uint32_t> ids;
+    for (const block_descriptor& descriptor : descriptors) {
+        ids.push_back(std::visit([](const auto& kind) { return kind.layout_id; }, descriptor));
+    }
+    return ids;
+}
+
+TEST_CASE("block_descriptors lists the descriptors of the model without a draft model") {
+    const model_modules modules = successor_modules(model_layouts::kv_and_sliding_window, std::nullopt, 64);
+
+    const std::vector<block_descriptor> descriptors = block_descriptors(modules);
+
+    REQUIRE((layout_ids(descriptors) == std::vector<std::uint32_t>{0, 2}));
+    REQUIRE(check_block_descriptors(descriptors));
+}
+
+TEST_CASE("block_descriptors lists the descriptors of the model followed by those of the draft model") {
+    const model_modules modules = successor_modules(model_layouts::kv_and_recurrent_state, agreeing_draft_step, 64);
+
+    const std::vector<block_descriptor> descriptors = block_descriptors(modules);
+
+    REQUIRE((layout_ids(descriptors) == std::vector<std::uint32_t>{0, 1, 10}));
+    REQUIRE(check_block_descriptors(descriptors));
+}
+
+TEST_CASE("check_block_descriptors is false for the descriptors of modules whose block bytes are no multiple of 16") {
+    const model_modules modules = successor_modules(model_layouts::kv, std::nullopt, 8);
+
+    REQUIRE_FALSE(check_block_descriptors(block_descriptors(modules)));
 }
 
 }  // namespace pulsarlm::core::testing
