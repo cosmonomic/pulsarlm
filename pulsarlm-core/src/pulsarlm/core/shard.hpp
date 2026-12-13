@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -101,25 +100,25 @@ class shard_state;
 class shard {
   public:
     /*!
-     * @brief Starts the thread of the shard, builds the modules on that thread, and captures the step graphs.
-     * Returns when the shard can take tasks.
+     * @brief Starts the thread of the shard and captures the step graphs on that thread. Returns when the shard can
+     * take tasks.
      *
      * The shards of an engine with more than one GPU capture collectives, so their constructors run at the same
      * time, each on its own thread.
      *
-     * @param make_modules Builds the modules of this GPU. The shard calls it once, on its own thread.
+     * @param modules The modules of this GPU. The shard destroys the modules on its own thread.
      * @param comm The member of this GPU in the group of the GPUs of the engine.
      * @param stop_tokens The tokens that end a request. A stop token that a request generates is the last token of
      * its step, and a later step leaves the request as it is and generates no token for the request.
      * @param block_capacity_bytes The largest amount of device memory that all blocks together can take.
      * @param store The block store of the engine, which every thread can call.
+     * @pre check_block_descriptors(block_descriptors(modules)) is true.
      * @pre store outlives the shard.
-     * @throws std::invalid_argument When check_block_descriptors is false for the layouts of the modules.
      * @throws std::runtime_error When the driver cannot reserve the block memory or the capture of a graph fails.
      */
     shard(
         at::Device device,
-        std::move_only_function<model_modules()> make_modules,
+        model_modules&& modules,
         communicator&& comm,
         const engine_shape& shape,
         std::span<const std::int64_t> stop_tokens,

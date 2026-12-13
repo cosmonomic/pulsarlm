@@ -351,6 +351,13 @@ struct model_modules {
 };
 
 /*!
+ * @brief The block descriptors of the modules of one GPU.
+ * @return The descriptors of modules.model, followed by the descriptors of modules.draft_model when the modules
+ * contain a draft model.
+ */
+std::vector<block_descriptor> block_descriptors(const model_modules& modules);
+
+/*!
  * @param weights The weights with the names of Hugging Face, on the device of the model. When comm has more than one
  * rank, the weights are the slices of the rank of comm.
  * @param max_decode_tokens The largest number of input tokens of one decode request, which is the pending token plus
