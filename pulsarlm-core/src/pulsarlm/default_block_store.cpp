@@ -1,13 +1,17 @@
-#include "pulsarlm/host_block_store.hpp"
+#include "pulsarlm/default_block_store.hpp"
 
 #include <c10/core/Device.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <stop_token>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -52,47 +56,48 @@ std::vector<std::size_t> distinct_sizes(const std::unordered_map<std::uint32_t, 
     return sizes;
 }
 
-}  // namespace
-
-class host_block_store::implementation_type {
+class host_cache {
   public:
-    implementation_type(
+    using lease = block_store::lease;
+    using block_store_io_error = block_store::block_store_io_error;
+    using statistics_type = block_store::statistics_type;
+
+    host_cache(
         std::span<const block_descriptor> descriptors,
         std::size_t capacity_bytes,
         std::unique_ptr<block_store>&& backing_store
     );
-    implementation_type(const implementation_type&) = delete;
-    implementation_type& operator=(const implementation_type&) = delete;
+    host_cache(const host_cache&) = delete;
+    host_cache& operator=(const host_cache&) = delete;
 
-    lease::id_type open_lease();
+    void open_lease(lease::id_type lease_id);
     task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>>
-    find_state(lease::id_type lease_id, std::span<const digest> page_digests, std::stop_token cancellation);
+    find_state(lease::id_type lease_id, std::vector<digest> page_digests, std::stop_token cancellation);
     task<std::expected<void, block_store_io_error>> read_blocks(
         lease::id_type lease_id,
-        std::span<const block_key> keys,
-        std::span<const std::uintptr_t> destinations,
+        std::vector<block_key> keys,
+        std::vector<std::uintptr_t> destinations,
         std::optional<c10::cuda::CUDAStream> stream,
         std::stop_token cancellation
     );
     task<std::expected<void, block_store_io_error>> write_blocks(
         lease::id_type lease_id,
-        std::span<const block_key> keys,
-        std::span<const std::size_t> block_bytes,
-        std::span<const std::uintptr_t> sources,
+        std::vector<block_key> keys,
+        std::vector<std::size_t> block_bytes,
+        std::vector<std::uintptr_t> sources,
         std::optional<c10::cuda::CUDAStream> stream,
         std::stop_token cancellation
     );
     task<std::expected<void, block_store_io_error>> write_state(
         lease::id_type lease_id,
-        const digest& last_page_digest,
-        std::vector<std::byte>&& record,
-        std::span<const block_key> block_keys,
+        digest last_page_digest,
+        std::vector<std::byte> record,
+        std::vector<block_key> block_keys,
         std::stop_token cancellation
     );
     void release_blocks(lease::id_type lease_id, std::span<const block_key> keys);
     void close_lease(lease::id_type lease_id);
     statistics_type statistics() const;
-    host_statistics_type host_statistics() const;
 
   private:
     using ptr_type = core::slab_allocator::ptr_type;
@@ -112,7 +117,6 @@ class host_block_store::implementation_type {
     std::unordered_map<std::uint32_t, std::size_t> layout_block_bytes;
     core::slab_allocator allocator;
     std::unique_ptr<block_store> backing_store;
-    std::size_t capacity_bytes;
     /*!
      * @brief The blocks whose content the host memory contains, including freed blocks whose memory no allocation has
      * reused yet.
@@ -120,11 +124,7 @@ class host_block_store::implementation_type {
     std::unordered_map<block_key, block_type, block_key_hash> blocks;
     std::unordered_map<ptr_type, block_key> block_keys;
     std::unordered_map<lease::id_type, block_store::lease> leases;
-    lease::id_type next_lease_id;
-    std::size_t host_block_bytes;
     statistics_type counters;
-    std::uint64_t dropped_blocks;
-    std::uint64_t backing_store_block_reads;
 
     const block_store::lease& backing_lease(lease::id_type lease_id) const;
     block_type& find_block(const block_key& key);
@@ -143,7 +143,7 @@ class host_block_store::implementation_type {
     task<bool> wait_for_copies(const std::optional<c10::cuda::CUDAStream>& stream);
 };
 
-host_block_store::implementation_type::implementation_type(
+host_cache::host_cache(
     std::span<const block_descriptor> descriptors,
     std::size_t capacity_bytes,
     std::unique_ptr<block_store>&& backing_store
@@ -156,12 +156,9 @@ host_block_store::implementation_type::implementation_type(
       [this](core::slab_allocator::ptr_range_type evicted_blocks) { this->erase_evicted_blocks(evicted_blocks); }
   ),
   backing_store(std::move(backing_store)),
-  capacity_bytes(capacity_bytes),
   blocks(),
   block_keys(),
   leases(),
-  next_lease_id(1),
-  host_block_bytes(0),
   counters{
       .state_hits = 0,
       .state_misses = 0,
@@ -176,25 +173,17 @@ host_block_store::implementation_type::implementation_type(
       .stored_block_bytes = 0,
       .stored_states = 0,
       .open_leases = 0,
-  },
-  dropped_blocks(0),
-  backing_store_block_reads(0) {
+  } {
     assert(this->backing_store != nullptr);
 }
 
-block_store::lease::id_type host_block_store::implementation_type::open_lease() {
-    const lease::id_type lease_id = this->next_lease_id;
-    this->next_lease_id++;
-    this->leases.emplace(lease_id, this->backing_store->open_lease());
-    return lease_id;
+void host_cache::open_lease(lease::id_type lease_id) {
+    [[maybe_unused]] const bool inserted = this->leases.try_emplace(lease_id, this->backing_store->open_lease()).second;
+    assert(inserted);
 }
 
 task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store::block_store_io_error>>
-host_block_store::implementation_type::find_state(
-    lease::id_type lease_id,
-    std::span<const digest> page_digests,
-    std::stop_token cancellation
-) {
+host_cache::find_state(lease::id_type lease_id, std::vector<digest> page_digests, std::stop_token cancellation) {
     if (cancellation.stop_requested()) {
         co_return std::unexpected(block_store_io_error{.cause = cause_type::cancelled, .keys = {}});
     }
@@ -212,10 +201,10 @@ host_block_store::implementation_type::find_state(
     co_return std::move(found);
 }
 
-task<std::expected<void, block_store::block_store_io_error>> host_block_store::implementation_type::read_blocks(
+task<std::expected<void, block_store::block_store_io_error>> host_cache::read_blocks(
     lease::id_type lease_id,
-    std::span<const block_key> keys,
-    std::span<const std::uintptr_t> destinations,
+    std::vector<block_key> keys,
+    std::vector<std::uintptr_t> destinations,
     std::optional<c10::cuda::CUDAStream> stream,
     std::stop_token cancellation
 ) {
@@ -327,7 +316,6 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
                 this->allocator.free(chunk_ptrs[c]);
                 continue;
             }
-            this->backing_store_block_reads++;
             if (!this->queue_copy(
                     destinations[chunk_positions[c]],
                     chunk_ptrs[c],
@@ -376,11 +364,11 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
     co_return {};
 }
 
-task<std::expected<void, block_store::block_store_io_error>> host_block_store::implementation_type::write_blocks(
+task<std::expected<void, block_store::block_store_io_error>> host_cache::write_blocks(
     lease::id_type lease_id,
-    std::span<const block_key> keys,
-    std::span<const std::size_t> block_bytes,
-    std::span<const std::uintptr_t> sources,
+    std::vector<block_key> keys,
+    std::vector<std::size_t> block_bytes,
+    std::vector<std::uintptr_t> sources,
     std::optional<c10::cuda::CUDAStream> stream,
     std::stop_token cancellation
 ) {
@@ -512,11 +500,11 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
     co_return {};
 }
 
-task<std::expected<void, block_store::block_store_io_error>> host_block_store::implementation_type::write_state(
+task<std::expected<void, block_store::block_store_io_error>> host_cache::write_state(
     lease::id_type lease_id,
-    const digest& last_page_digest,
-    std::vector<std::byte>&& record,
-    std::span<const block_key> block_keys,
+    digest last_page_digest,
+    std::vector<std::byte> record,
+    std::vector<block_key> block_keys,
     std::stop_token cancellation
 ) {
     if (cancellation.stop_requested()) {
@@ -537,16 +525,16 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::i
     co_return std::move(written);
 }
 
-void host_block_store::implementation_type::release_blocks(lease::id_type lease_id, std::span<const block_key> keys) {
+void host_cache::release_blocks(lease::id_type lease_id, std::span<const block_key> keys) {
     this->backing_store->release_blocks(this->backing_lease(lease_id), keys);
 }
 
-void host_block_store::implementation_type::close_lease(lease::id_type lease_id) {
+void host_cache::close_lease(lease::id_type lease_id) {
     [[maybe_unused]] const std::size_t erased = this->leases.erase(lease_id);
     assert(erased == 1);
 }
 
-block_store::statistics_type host_block_store::implementation_type::statistics() const {
+block_store::statistics_type host_cache::statistics() const {
     statistics_type result = this->counters;
     const statistics_type backing_statistics = this->backing_store->statistics();
     result.stored_blocks = backing_statistics.stored_blocks;
@@ -556,29 +544,19 @@ block_store::statistics_type host_block_store::implementation_type::statistics()
     return result;
 }
 
-host_block_store::host_statistics_type host_block_store::implementation_type::host_statistics() const {
-    return host_statistics_type{
-        .capacity_bytes = this->capacity_bytes,
-        .host_block_bytes = this->host_block_bytes,
-        .dropped_blocks = this->dropped_blocks,
-        .backing_store_block_reads = this->backing_store_block_reads,
-    };
-}
-
-const block_store::lease& host_block_store::implementation_type::backing_lease(lease::id_type lease_id) const {
+const block_store::lease& host_cache::backing_lease(lease::id_type lease_id) const {
     const auto entry = this->leases.find(lease_id);
     assert(entry != this->leases.end());
     return entry->second;
 }
 
-host_block_store::implementation_type::block_type&
-host_block_store::implementation_type::find_block(const block_key& key) {
+host_cache::block_type& host_cache::find_block(const block_key& key) {
     const auto entry = this->blocks.find(key);
     assert(entry != this->blocks.end());
     return entry->second;
 }
 
-void host_block_store::implementation_type::add_use(block_type& block) {
+void host_cache::add_use(block_type& block) {
     if (block.uses == 0) {
         [[maybe_unused]] const bool reclaimed = this->allocator.reclaim(block.ptr);
         assert(reclaimed);
@@ -586,7 +564,7 @@ void host_block_store::implementation_type::add_use(block_type& block) {
     block.uses++;
 }
 
-void host_block_store::implementation_type::remove_use(block_type& block) {
+void host_cache::remove_use(block_type& block) {
     assert(block.uses > 0);
     block.uses--;
     if (block.uses == 0) {
@@ -594,24 +572,22 @@ void host_block_store::implementation_type::remove_use(block_type& block) {
     }
 }
 
-void host_block_store::implementation_type::insert_block(const block_key& key, const block_type& block) {
-    this->host_block_bytes += block.bytes;
+void host_cache::insert_block(const block_key& key, const block_type& block) {
     [[maybe_unused]] const bool inserted = this->blocks.try_emplace(key, block).second;
     assert(inserted);
     [[maybe_unused]] const bool keyed = this->block_keys.try_emplace(block.ptr, key).second;
     assert(keyed);
 }
 
-void host_block_store::implementation_type::erase_block(const block_key& key) {
+void host_cache::erase_block(const block_key& key) {
     const auto entry = this->blocks.find(key);
     assert(entry != this->blocks.end() && entry->second.uses == 1);
-    this->host_block_bytes -= entry->second.bytes;
     this->allocator.free(entry->second.ptr);
     this->block_keys.erase(entry->second.ptr);
     this->blocks.erase(entry);
 }
 
-void host_block_store::implementation_type::erase_evicted_blocks(core::slab_allocator::ptr_range_type evicted_blocks) {
+void host_cache::erase_evicted_blocks(core::slab_allocator::ptr_range_type evicted_blocks) {
     for (const ptr_type ptr : evicted_blocks) {
         const auto key = this->block_keys.find(ptr);
         if (key == this->block_keys.end()) {
@@ -619,14 +595,12 @@ void host_block_store::implementation_type::erase_evicted_blocks(core::slab_allo
         }
         const auto block = this->blocks.find(key->second);
         assert(block != this->blocks.end() && block->second.uses == 0);
-        this->host_block_bytes -= block->second.bytes;
-        this->dropped_blocks++;
         this->blocks.erase(block);
         this->block_keys.erase(key);
     }
 }
 
-bool host_block_store::implementation_type::queue_copy(
+bool host_cache::queue_copy(
     std::uintptr_t destination,
     std::uintptr_t source,
     std::size_t bytes,
@@ -647,7 +621,7 @@ bool host_block_store::implementation_type::queue_copy(
     return result == cudaSuccess;
 }
 
-task<bool> host_block_store::implementation_type::wait_for_copies(const std::optional<c10::cuda::CUDAStream>& stream) {
+task<bool> host_cache::wait_for_copies(const std::optional<c10::cuda::CUDAStream>& stream) {
     if (!stream.has_value()) {
         co_return true;
     }
@@ -655,26 +629,106 @@ task<bool> host_block_store::implementation_type::wait_for_copies(const std::opt
     co_return synchronized.has_value();
 }
 
-host_block_store::host_block_store(
+}  // namespace
+
+class default_block_store::implementation_type {
+  public:
+    implementation_type(
+        std::span<const block_descriptor> descriptors,
+        std::size_t capacity_bytes,
+        std::unique_ptr<block_store>&& backing_store
+    );
+    implementation_type(const implementation_type&) = delete;
+    implementation_type& operator=(const implementation_type&) = delete;
+    ~implementation_type();
+
+    std::atomic<lease::id_type> next_lease_id;
+    event_loop loop;
+    /*!
+     * @brief Only this->store_thread reads and writes the members of the cache.
+     */
+    std::unique_ptr<host_cache> cache;
+    std::thread store_thread;
+};
+
+default_block_store::implementation_type::implementation_type(
+    std::span<const block_descriptor> descriptors,
+    std::size_t capacity_bytes,
+    std::unique_ptr<block_store>&& backing_store
+)
+: next_lease_id(1),
+  loop(),
+  cache(),
+  store_thread() {
+    std::promise<void> setup;
+    std::future<void> setup_done = setup.get_future();
+    this->store_thread = std::thread([this,
+                                      descriptors,
+                                      capacity_bytes,
+                                      backing_store = std::move(backing_store),
+                                      setup = std::move(setup)]() mutable {
+        try {
+            this->cache = std::make_unique<host_cache>(descriptors, capacity_bytes, std::move(backing_store));
+        } catch (...) {
+            setup.set_exception(std::current_exception());
+            return;
+        }
+        setup.set_value();
+        const std::exception_ptr panic = this->loop.run();
+        this->cache.reset();
+        if (panic != nullptr) {
+            std::rethrow_exception(panic);
+        }
+    });
+    try {
+        setup_done.get();
+    } catch (...) {
+        this->store_thread.join();
+        throw;
+    }
+}
+
+default_block_store::implementation_type::~implementation_type() {
+    this->loop.stop();
+    this->store_thread.join();
+}
+
+default_block_store::default_block_store(
     std::span<const block_descriptor> descriptors,
     std::size_t capacity_bytes,
     std::unique_ptr<block_store>&& backing_store
 )
 : implementation(std::make_unique<implementation_type>(descriptors, capacity_bytes, std::move(backing_store))) {}
 
-host_block_store::~host_block_store() = default;
+default_block_store::~default_block_store() = default;
 
-block_store::lease host_block_store::open_lease() {
-    return lease(*this, this->implementation->open_lease());
+block_store::lease default_block_store::open_lease() {
+    const lease::id_type lease_id = this->implementation->next_lease_id.fetch_add(1, std::memory_order_relaxed);
+    this->implementation->loop.spawn([](host_cache& cache, lease::id_type opened_lease_id) -> task<void> {
+        cache.open_lease(opened_lease_id);
+        co_return;
+    }(*this->implementation->cache, lease_id));
+    return lease(*this, lease_id);
 }
 
 task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store::block_store_io_error>>
-host_block_store::find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token cancellation) {
+default_block_store::find_state(
+    const lease& finder,
+    std::span<const digest> page_digests,
+    std::stop_token cancellation
+) {
     assert(finder.store == this);
-    return this->implementation->find_state(finder.id, page_digests, std::move(cancellation));
+    co_return co_await run_on(
+        this->implementation->loop,
+        this->implementation->cache->find_state(
+            finder.id,
+            std::vector<digest>(page_digests.begin(), page_digests.end()),
+            std::move(cancellation)
+        )
+    );
 }
 
-task<std::expected<void, block_store::block_store_io_error>> host_block_store::read_blocks(
+task<std::expected<void, block_store::block_store_io_error>> default_block_store::read_blocks(
     const lease& reader,
     std::span<const block_key> keys,
     std::span<const std::uintptr_t> destinations,
@@ -682,10 +736,19 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::r
     std::stop_token cancellation
 ) {
     assert(reader.store == this);
-    return this->implementation->read_blocks(reader.id, keys, destinations, stream, std::move(cancellation));
+    co_return co_await run_on(
+        this->implementation->loop,
+        this->implementation->cache->read_blocks(
+            reader.id,
+            std::vector<block_key>(keys.begin(), keys.end()),
+            std::vector<std::uintptr_t>(destinations.begin(), destinations.end()),
+            stream,
+            std::move(cancellation)
+        )
+    );
 }
 
-task<std::expected<void, block_store::block_store_io_error>> host_block_store::write_blocks(
+task<std::expected<void, block_store::block_store_io_error>> default_block_store::write_blocks(
     const lease& writer,
     std::span<const block_key> keys,
     std::span<const std::size_t> block_bytes,
@@ -694,10 +757,20 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::w
     std::stop_token cancellation
 ) {
     assert(writer.store == this);
-    return this->implementation->write_blocks(writer.id, keys, block_bytes, sources, stream, std::move(cancellation));
+    co_return co_await run_on(
+        this->implementation->loop,
+        this->implementation->cache->write_blocks(
+            writer.id,
+            std::vector<block_key>(keys.begin(), keys.end()),
+            std::vector<std::size_t>(block_bytes.begin(), block_bytes.end()),
+            std::vector<std::uintptr_t>(sources.begin(), sources.end()),
+            stream,
+            std::move(cancellation)
+        )
+    );
 }
 
-task<std::expected<void, block_store::block_store_io_error>> host_block_store::write_state(
+task<std::expected<void, block_store::block_store_io_error>> default_block_store::write_state(
     const lease& writer,
     const digest& last_page_digest,
     std::vector<std::byte>&& record,
@@ -705,25 +778,46 @@ task<std::expected<void, block_store::block_store_io_error>> host_block_store::w
     std::stop_token cancellation
 ) {
     assert(writer.store == this);
-    return this->implementation
-        ->write_state(writer.id, last_page_digest, std::move(record), block_keys, std::move(cancellation));
+    co_return co_await run_on(
+        this->implementation->loop,
+        this->implementation->cache->write_state(
+            writer.id,
+            last_page_digest,
+            std::move(record),
+            std::vector<block_key>(block_keys.begin(), block_keys.end()),
+            std::move(cancellation)
+        )
+    );
 }
 
-void host_block_store::release_blocks(const lease& owner, std::span<const block_key> keys) noexcept {
+void default_block_store::release_blocks(const lease& owner, std::span<const block_key> keys) noexcept {
     assert(owner.store == this);
-    this->implementation->release_blocks(owner.id, keys);
+    this->implementation->loop.spawn(
+        [](host_cache& cache, lease::id_type lease_id, std::vector<block_key> released_keys) -> task<void> {
+            cache.release_blocks(lease_id, released_keys);
+            co_return;
+        }(*this->implementation->cache, owner.id, std::vector<block_key>(keys.begin(), keys.end()))
+    );
 }
 
-void host_block_store::close_lease(lease::id_type lease_id) noexcept {
-    this->implementation->close_lease(lease_id);
+void default_block_store::close_lease(lease::id_type lease_id) noexcept {
+    this->implementation->loop.spawn([](host_cache& cache, lease::id_type closed_lease_id) -> task<void> {
+        cache.close_lease(closed_lease_id);
+        co_return;
+    }(*this->implementation->cache, lease_id));
 }
 
-block_store::statistics_type host_block_store::statistics() const {
-    return this->implementation->statistics();
-}
-
-host_block_store::host_statistics_type host_block_store::host_statistics() const {
-    return this->implementation->host_statistics();
+block_store::statistics_type default_block_store::statistics() const {
+    assert(event_loop::current() != &this->implementation->loop);
+    std::promise<statistics_type> answer;
+    std::future<statistics_type> answered = answer.get_future();
+    this->implementation->loop.spawn(
+        [](const host_cache& cache, std::promise<statistics_type> answering) -> task<void> {
+            answering.set_value(cache.statistics());
+            co_return;
+        }(*this->implementation->cache, std::move(answer))
+    );
+    return answered.get();
 }
 
 }  // namespace pulsarlm
