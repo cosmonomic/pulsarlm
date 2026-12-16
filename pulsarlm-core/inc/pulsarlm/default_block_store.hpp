@@ -2,6 +2,7 @@
 
 #include <c10/cuda/CUDAStream.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -9,16 +10,22 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "pulsarlm/block_key.hpp"
 #include "pulsarlm/block_store.hpp"
 #include "pulsarlm/digest.hpp"
+#include "pulsarlm/event_loop.hpp"
 #include "pulsarlm/model.hpp"
 #include "pulsarlm/task.hpp"
 
 namespace pulsarlm {
+
+namespace core {
+class host_cache;
+}  // namespace core
 
 /*!
  * @brief A block_store that contains the most recently used blocks in pinned host memory, between the engine and a
@@ -110,9 +117,13 @@ class default_block_store final : public block_store {
     void close_lease(lease::id_type lease_id) noexcept override;
 
   private:
-    class implementation_type;
-
-    std::unique_ptr<implementation_type> implementation;
+    std::atomic<lease::id_type> next_lease_id;
+    mutable event_loop loop;
+    /*!
+     * @brief Only this->store_thread constructs, calls and destroys the cache.
+     */
+    std::unique_ptr<core::host_cache> cache;
+    std::thread store_thread;
 };
 
 }  // namespace pulsarlm

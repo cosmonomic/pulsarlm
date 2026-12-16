@@ -56,6 +56,10 @@ std::vector<std::size_t> distinct_sizes(const std::unordered_map<std::uint32_t, 
     return sizes;
 }
 
+}  // namespace
+
+namespace core {
+
 class host_cache {
   public:
     using lease = block_store::lease;
@@ -629,29 +633,9 @@ task<bool> host_cache::wait_for_copies(const std::optional<c10::cuda::CUDAStream
     co_return synchronized.has_value();
 }
 
-}  // namespace
+}  // namespace core
 
-class default_block_store::implementation_type {
-  public:
-    implementation_type(
-        std::span<const block_descriptor> descriptors,
-        std::size_t capacity_bytes,
-        std::unique_ptr<block_store>&& backing_store
-    );
-    implementation_type(const implementation_type&) = delete;
-    implementation_type& operator=(const implementation_type&) = delete;
-    ~implementation_type();
-
-    std::atomic<lease::id_type> next_lease_id;
-    event_loop loop;
-    /*!
-     * @brief Only this->store_thread reads and writes the members of the cache.
-     */
-    std::unique_ptr<host_cache> cache;
-    std::thread store_thread;
-};
-
-default_block_store::implementation_type::implementation_type(
+default_block_store::default_block_store(
     std::span<const block_descriptor> descriptors,
     std::size_t capacity_bytes,
     std::unique_ptr<block_store>&& backing_store
@@ -668,7 +652,7 @@ default_block_store::implementation_type::implementation_type(
                                       backing_store = std::move(backing_store),
                                       setup = std::move(setup)]() mutable {
         try {
-            this->cache = std::make_unique<host_cache>(descriptors, capacity_bytes, std::move(backing_store));
+            this->cache = std::make_unique<core::host_cache>(descriptors, capacity_bytes, std::move(backing_store));
         } catch (...) {
             setup.set_exception(std::current_exception());
             return;
@@ -688,26 +672,17 @@ default_block_store::implementation_type::implementation_type(
     }
 }
 
-default_block_store::implementation_type::~implementation_type() {
+default_block_store::~default_block_store() {
     this->loop.stop();
     this->store_thread.join();
 }
 
-default_block_store::default_block_store(
-    std::span<const block_descriptor> descriptors,
-    std::size_t capacity_bytes,
-    std::unique_ptr<block_store>&& backing_store
-)
-: implementation(std::make_unique<implementation_type>(descriptors, capacity_bytes, std::move(backing_store))) {}
-
-default_block_store::~default_block_store() = default;
-
 block_store::lease default_block_store::open_lease() {
-    const lease::id_type lease_id = this->implementation->next_lease_id.fetch_add(1, std::memory_order_relaxed);
-    this->implementation->loop.spawn([](host_cache& cache, lease::id_type opened_lease_id) -> task<void> {
+    const lease::id_type lease_id = this->next_lease_id.fetch_add(1, std::memory_order_relaxed);
+    this->loop.spawn([](core::host_cache& cache, lease::id_type opened_lease_id) -> task<void> {
         cache.open_lease(opened_lease_id);
         co_return;
-    }(*this->implementation->cache, lease_id));
+    }(*this->cache, lease_id));
     return lease(*this, lease_id);
 }
 
@@ -719,8 +694,8 @@ default_block_store::find_state(
 ) {
     assert(finder.store == this);
     co_return co_await run_on(
-        this->implementation->loop,
-        this->implementation->cache->find_state(
+        this->loop,
+        this->cache->find_state(
             finder.id,
             std::vector<digest>(page_digests.begin(), page_digests.end()),
             std::move(cancellation)
@@ -737,8 +712,8 @@ task<std::expected<void, block_store::block_store_io_error>> default_block_store
 ) {
     assert(reader.store == this);
     co_return co_await run_on(
-        this->implementation->loop,
-        this->implementation->cache->read_blocks(
+        this->loop,
+        this->cache->read_blocks(
             reader.id,
             std::vector<block_key>(keys.begin(), keys.end()),
             std::vector<std::uintptr_t>(destinations.begin(), destinations.end()),
@@ -758,8 +733,8 @@ task<std::expected<void, block_store::block_store_io_error>> default_block_store
 ) {
     assert(writer.store == this);
     co_return co_await run_on(
-        this->implementation->loop,
-        this->implementation->cache->write_blocks(
+        this->loop,
+        this->cache->write_blocks(
             writer.id,
             std::vector<block_key>(keys.begin(), keys.end()),
             std::vector<std::size_t>(block_bytes.begin(), block_bytes.end()),
@@ -779,8 +754,8 @@ task<std::expected<void, block_store::block_store_io_error>> default_block_store
 ) {
     assert(writer.store == this);
     co_return co_await run_on(
-        this->implementation->loop,
-        this->implementation->cache->write_state(
+        this->loop,
+        this->cache->write_state(
             writer.id,
             last_page_digest,
             std::move(record),
@@ -792,31 +767,29 @@ task<std::expected<void, block_store::block_store_io_error>> default_block_store
 
 void default_block_store::release_blocks(const lease& owner, std::span<const block_key> keys) noexcept {
     assert(owner.store == this);
-    this->implementation->loop.spawn(
-        [](host_cache& cache, lease::id_type lease_id, std::vector<block_key> released_keys) -> task<void> {
+    this->loop.spawn(
+        [](core::host_cache& cache, lease::id_type lease_id, std::vector<block_key> released_keys) -> task<void> {
             cache.release_blocks(lease_id, released_keys);
             co_return;
-        }(*this->implementation->cache, owner.id, std::vector<block_key>(keys.begin(), keys.end()))
+        }(*this->cache, owner.id, std::vector<block_key>(keys.begin(), keys.end()))
     );
 }
 
 void default_block_store::close_lease(lease::id_type lease_id) noexcept {
-    this->implementation->loop.spawn([](host_cache& cache, lease::id_type closed_lease_id) -> task<void> {
+    this->loop.spawn([](core::host_cache& cache, lease::id_type closed_lease_id) -> task<void> {
         cache.close_lease(closed_lease_id);
         co_return;
-    }(*this->implementation->cache, lease_id));
+    }(*this->cache, lease_id));
 }
 
 block_store::statistics_type default_block_store::statistics() const {
-    assert(event_loop::current() != &this->implementation->loop);
+    assert(event_loop::current() != &this->loop);
     std::promise<statistics_type> answer;
     std::future<statistics_type> answered = answer.get_future();
-    this->implementation->loop.spawn(
-        [](const host_cache& cache, std::promise<statistics_type> answering) -> task<void> {
-            answering.set_value(cache.statistics());
-            co_return;
-        }(*this->implementation->cache, std::move(answer))
-    );
+    this->loop.spawn([](const core::host_cache& cache, std::promise<statistics_type> answering) -> task<void> {
+        answering.set_value(cache.statistics());
+        co_return;
+    }(*this->cache, std::move(answer)));
     return answered.get();
 }
 
