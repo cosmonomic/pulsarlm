@@ -36,11 +36,8 @@ namespace pulsarlm {
  * read_blocks and write_blocks accept addresses on a GPU and addresses of host memory. The store calls the backing
  * store with addresses of host memory only.
  *
- * Each function passes its work to the event loop of the thread of the store. A task of this store completes on the
- * event loop of its caller. The calls of one thread take effect in the order in which that thread made them. The
- * thread of the store calls the backing store, and no other thread does.
- *
- * @pre A task of this store runs on the thread of a running event loop.
+ * Each function passes its work to the event loop of the thread of the store. The calls of one thread take effect in
+ * the order in which that thread made them.
  */
 class default_block_store final : public block_store {
   public:
