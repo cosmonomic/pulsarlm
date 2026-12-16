@@ -102,12 +102,13 @@ class scheduler {
      * @param vocab_size The number of tokens of the model.
      * @param max_unfinished_steps The largest number of steps whose output the scheduler has not applied.
      * @param store_retry_policy The retry policy of every call of find_state and write_state.
-     * @pre shards is not empty, every shard has the shape shape, and shards and store outlive the scheduler.
+     * @pre shards is not empty, no element of shards is null, every shard has the shape shape, and the elements of
+     * shards, the shards and store outlive the scheduler.
      * @pre max_unfinished_steps is at least 1.
      * @pre stop_tokens are the stop tokens of every shard of shards.
      */
     scheduler(
-        std::span<shard> shards,
+        std::span<const std::unique_ptr<shard>> shards,
         block_store& store,
         const engine_shape& shape,
         const digest& engine_digest,
@@ -254,7 +255,7 @@ class scheduler {
         request_statistics statistics;
     };
 
-    std::span<shard> shards;
+    std::span<const std::unique_ptr<shard>> shards;
     /*!
      * @brief The block descriptors of each shard, in the order of the shards.
      */
