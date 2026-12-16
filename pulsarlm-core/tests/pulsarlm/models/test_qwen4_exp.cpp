@@ -531,7 +531,7 @@ void check_against_reference(
 /*!
  * @brief Builds model on one GPU in fp32.
  */
-model_modules make_one_gpu_model(const test_model& model) {
+model_module_set make_one_gpu_model(const test_model& model) {
     return make_model(
         make_config(model),
         rank_weights(make_weights(model), 0, 1, false),

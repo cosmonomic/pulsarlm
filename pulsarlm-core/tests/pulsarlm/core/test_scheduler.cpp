@@ -389,7 +389,7 @@ void store_record(block_store& store, const digest& last_page_digest, std::vecto
 
 struct test_engine_params {
     engine_shape shape;
-    model_modules modules;
+    model_module_set modules;
     std::size_t block_capacity_bytes;
     std::vector<std::int64_t> stop_tokens;
     std::size_t max_unfinished_steps;
@@ -616,8 +616,8 @@ eviction_state one_block_eviction_state() {
  * @brief The modules of an engine with page_mass_model, decoding requests of 2 input tokens, and the successor draft
  * model that drafts the successor of its input token.
  */
-model_modules page_mass_draft_modules(const at::Tensor& page_masses, const at::Tensor& page_norms) {
-    return model_modules{
+model_module_set page_mass_draft_modules(const at::Tensor& page_masses, const at::Tensor& page_norms) {
+    return model_module_set{
         .model = std::make_unique<page_mass_model>(page_masses, page_norms, page_size, 2),
         .lm_head = std::make_unique<successor_head>(),
         .draft_model = std::make_unique<successor_draft_model>(agreeing_draft_step),

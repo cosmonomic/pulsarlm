@@ -141,7 +141,7 @@ template <typename body_type> void on_every_model_rank(std::int64_t size, body_t
     c10::cuda::device_synchronize();
     on_every_rank(static_cast<std::size_t>(size), [&](std::size_t rank, c10::cuda::CUDAStream stream) {
         const communicator comm = communicators[rank];
-        model_modules modules = make_model(
+        model_module_set modules = make_model(
             config,
             sliced[rank],
             std::move(communicators[rank]),
@@ -170,7 +170,7 @@ template <typename body_type> void on_every_model_rank(std::int64_t size, body_t
  */
 at::Tensor run_prefixes(
     const model_schedule& schedule,
-    model_modules& modules,
+    model_module_set& modules,
     std::span<const block_descriptor> descriptors,
     const ops::testing::block_lists& lists,
     const ops::testing::block_memory& memory,
@@ -195,7 +195,7 @@ std::vector<draft_result> run_drafts(std::int64_t size, const std::vector<bool>&
         size,
         [&](std::size_t rank,
             const model_schedule& schedule,
-            model_modules& modules,
+            model_module_set& modules,
             std::span<const block_descriptor> descriptors,
             const ops::testing::block_lists& lists,
             const ops::testing::block_memory& memory,
@@ -293,7 +293,7 @@ std::vector<draft_result> run_drafts(std::int64_t size, const std::vector<bool>&
 
 key_pass_result run_key_pass(
     const model_schedule& schedule,
-    model_modules& modules,
+    model_module_set& modules,
     std::span<const block_descriptor> descriptors,
     const ops::testing::block_lists& lists,
     const ops::testing::block_memory& memory,
@@ -340,7 +340,7 @@ std::vector<key_pass_result> run_key_passes(std::int64_t size) {
         size,
         [&](std::size_t rank,
             const model_schedule& schedule,
-            model_modules& modules,
+            model_module_set& modules,
             std::span<const block_descriptor> descriptors,
             const ops::testing::block_lists& lists,
             const ops::testing::block_memory& memory,

@@ -648,7 +648,7 @@ void check_against_reference(
 /*!
  * @brief Builds full_model on one GPU with Gated DeltaNet convolutions of conv_kernel taps.
  */
-model_modules make_model_with_conv_kernel(std::int64_t conv_kernel) {
+model_module_set make_model_with_conv_kernel(std::int64_t conv_kernel) {
     qwen3_5_config config = make_dense_config(full_model, std::nullopt);
     config.linear_conv_kernel = conv_kernel;
     weight_map weights = make_weights(full_model);

@@ -118,7 +118,7 @@ class shard {
      */
     shard(
         at::Device device,
-        model_modules&& modules,
+        model_module_set&& modules,
         communicator&& comm,
         const engine_shape& shape,
         std::span<const std::int64_t> stop_tokens,

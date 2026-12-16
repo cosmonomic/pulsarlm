@@ -83,7 +83,7 @@ bool check_block_descriptors(std::span<const block_descriptor> descriptors) {
     return true;
 }
 
-std::vector<block_descriptor> block_descriptors(const model_modules& modules) {
+std::vector<block_descriptor> block_descriptors(const model_module_set& modules) {
     const std::span<const block_descriptor> model_descriptors = modules.model->block_descriptors();
     std::vector<block_descriptor> descriptors(model_descriptors.begin(), model_descriptors.end());
     if (modules.draft_model != nullptr) {

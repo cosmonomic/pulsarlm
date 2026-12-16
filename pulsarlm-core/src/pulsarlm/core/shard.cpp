@@ -41,7 +41,7 @@ std::size_t descriptor_bytes(const block_descriptor& descriptor) {
 request_table make_shard_request_table(
     const engine_shape& shape,
     std::span<const block_descriptor> descriptors,
-    const model_modules& modules,
+    const model_module_set& modules,
     const communicator& comm,
     at::Device device
 ) {
@@ -59,7 +59,7 @@ request_table make_shard_request_table(
 }
 
 std::optional<draft_sampler>
-make_shard_drafter(const model_modules& modules, const communicator& comm, const engine_shape& shape) {
+make_shard_drafter(const model_module_set& modules, const communicator& comm, const engine_shape& shape) {
     if (modules.draft_model == nullptr) {
         return std::nullopt;
     }
@@ -195,7 +195,7 @@ class shard_state {
         at::Device device,
         c10::cuda::CUDAStream compute_stream,
         c10::cuda::CUDAStream copy_stream,
-        model_modules&& modules,
+        model_module_set&& modules,
         const communicator& comm,
         const engine_shape& shape,
         std::span<const std::int64_t> stop_tokens,
@@ -269,7 +269,7 @@ class shard_state {
     engine_shape shape;
     c10::cuda::CUDAStream compute_stream;
     c10::cuda::CUDAStream copy_stream;
-    model_modules modules;
+    model_module_set modules;
     std::vector<block_descriptor> descriptors;
     communicator comm;
     request_table table;
@@ -333,7 +333,7 @@ shard_state::shard_state(
     at::Device device,
     c10::cuda::CUDAStream compute_stream,
     c10::cuda::CUDAStream copy_stream,
-    model_modules&& modules,
+    model_module_set&& modules,
     const communicator& comm,
     const engine_shape& shape,
     std::span<const std::int64_t> stop_tokens,
@@ -1141,7 +1141,7 @@ block_cache::statistics_type shard_state::statistics() const {
 
 shard::shard(
     at::Device device,
-    model_modules&& modules,
+    model_module_set&& modules,
     communicator&& comm,
     const engine_shape& shape,
     std::span<const std::int64_t> stop_tokens,

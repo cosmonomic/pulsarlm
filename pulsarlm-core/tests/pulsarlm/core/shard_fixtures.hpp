@@ -58,9 +58,9 @@ successor_descriptors(model_layouts layouts, bool has_draft_model, std::size_t b
     return descriptors;
 }
 
-inline model_modules
+inline model_module_set
 successor_modules(model_layouts layouts, std::optional<std::int64_t> draft_step, std::size_t block_bytes) {
-    return model_modules{
+    return model_module_set{
         .model = std::make_unique<successor_model>(layouts, block_bytes),
         .lm_head = std::make_unique<successor_head>(),
         .draft_model = draft_step.has_value() ? std::make_unique<successor_draft_model>(*draft_step) : nullptr,
@@ -145,16 +145,16 @@ inline at::Tensor make_page_table() {
     return at::zeros({mass_table_pages}, at::device(device).dtype(at::kFloat));
 }
 
-inline model_modules
+inline model_module_set
 page_mass_modules(const at::Tensor& page_masses, const at::Tensor& page_norms, std::size_t max_decode_tokens) {
-    return model_modules{
+    return model_module_set{
         .model = std::make_unique<page_mass_model>(page_masses, page_norms, page_size, max_decode_tokens),
         .lm_head = std::make_unique<successor_head>(),
         .draft_model = nullptr,
     };
 }
 
-inline model_modules page_mass_modules(const at::Tensor& page_masses, const at::Tensor& page_norms) {
+inline model_module_set page_mass_modules(const at::Tensor& page_masses, const at::Tensor& page_norms) {
     return page_mass_modules(page_masses, page_norms, shard_shape().max_decode_tokens);
 }
 

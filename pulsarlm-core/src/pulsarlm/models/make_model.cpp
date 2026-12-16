@@ -46,7 +46,7 @@ std::unique_ptr<model> make_dense(
 }
 
 template <typename config_type>
-model_modules make_qwen3_5(
+model_module_set make_qwen3_5(
     const config_type& config,
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
@@ -80,14 +80,14 @@ model_modules make_qwen3_5(
                                                                 static_cast<std::int64_t>(max_context_window)
                                                             )
                                                           : nullptr;
-    return model_modules{
+    return model_module_set{
         .model = std::move(model),
         .lm_head = std::move(lm_head),
         .draft_model = std::move(draft),
     };
 }
 
-model_modules make_qwen4_exp(
+model_module_set make_qwen4_exp(
     const models::qwen4_exp_config& config,
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
@@ -121,14 +121,14 @@ model_modules make_qwen4_exp(
                                                                 static_cast<std::int64_t>(max_context_window)
                                                             )
                                                           : nullptr;
-    return model_modules{
+    return model_module_set{
         .model = std::move(model),
         .lm_head = std::move(lm_head),
         .draft_model = std::move(draft),
     };
 }
 
-model_modules make_dense_model(
+model_module_set make_dense_model(
     const model_config& config,
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
@@ -176,7 +176,7 @@ model_modules make_dense_model(
     } else {
         throw std::invalid_argument("unknown architecture " + config.architecture);
     }
-    return model_modules{
+    return model_module_set{
         .model = std::move(model),
         .lm_head = std::move(lm_head),
         .draft_model = nullptr,
@@ -198,7 +198,7 @@ std::size_t vocab_size(const any_model_config& config) {
     );
 }
 
-model_modules make_model(
+model_module_set make_model(
     const any_model_config& config,
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,
@@ -225,7 +225,7 @@ model_modules make_model(
             gemma->vocab_size,
             comm
         );
-        return model_modules{
+        return model_module_set{
             .model = std::make_unique<models::gemma4>(
                 *gemma,
                 weights,

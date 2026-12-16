@@ -344,7 +344,7 @@ std::size_t vocab_size(const any_model_config& config);
 /*!
  * @brief The modules of one architecture, which share the tensors of the weights that they have in common.
  */
-struct model_modules {
+struct model_module_set {
     std::unique_ptr<pulsarlm::model> model;
     std::unique_ptr<pulsarlm::lm_head> lm_head;
     std::unique_ptr<pulsarlm::draft_model> draft_model;  // null for an architecture without draft layers
@@ -355,7 +355,7 @@ struct model_modules {
  * @return The descriptors of modules.model, followed by the descriptors of modules.draft_model when the modules
  * contain a draft model.
  */
-std::vector<block_descriptor> block_descriptors(const model_modules& modules);
+std::vector<block_descriptor> block_descriptors(const model_module_set& modules);
 
 /*!
  * @param weights The weights with the names of Hugging Face, on the device of the model. When comm has more than one
@@ -367,7 +367,7 @@ std::vector<block_descriptor> block_descriptors(const model_modules& modules);
  * lists a position at or past max_context_window, so a request has at most ceil(max_context_window / page_size)
  * blocks of a page layout in one step.
  */
-model_modules make_model(
+model_module_set make_model(
     const any_model_config& config,
     const std::unordered_map<std::string, at::Tensor>& weights,
     communicator&& comm,

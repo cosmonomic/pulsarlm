@@ -239,7 +239,7 @@ class shard_setup {
 
     shard_setup(
         block_store& store,
-        model_modules&& modules,
+        model_module_set&& modules,
         std::size_t capacity_bytes,
         std::span<const std::int64_t> stop_tokens
     )
@@ -254,7 +254,7 @@ class shard_setup {
           single_attempt()
       ) {}
 
-    shard_setup(block_store& store, model_modules&& modules, std::size_t capacity_bytes)
+    shard_setup(block_store& store, model_module_set&& modules, std::size_t capacity_bytes)
     : shard_setup(store, std::move(modules), capacity_bytes, std::span<const std::int64_t>()) {}
 
     shard_setup(
@@ -608,8 +608,8 @@ class window_recording {
     : sequence_offsets(at::zeros({2, 4}, at::device(device).dtype(at::kInt))),
       sequence_rope_positions(at::zeros({3 * (8 + 5)}, at::device(device).dtype(at::kInt))) {}
 
-    model_modules modules() const {
-        return model_modules{
+    model_module_set modules() const {
+        return model_module_set{
             .model = std::make_unique<list_recording_model>(
                 model_layouts::kv_and_sliding_window,
                 this->sequence_offsets,
@@ -2356,7 +2356,7 @@ std::vector<std::uint32_t> layout_ids(std::span<const block_descriptor> descript
 }
 
 TEST_CASE("block_descriptors lists the descriptors of the model without a draft model") {
-    const model_modules modules = successor_modules(model_layouts::kv_and_sliding_window, std::nullopt, 64);
+    const model_module_set modules = successor_modules(model_layouts::kv_and_sliding_window, std::nullopt, 64);
 
     const std::vector<block_descriptor> descriptors = block_descriptors(modules);
 
@@ -2365,7 +2365,7 @@ TEST_CASE("block_descriptors lists the descriptors of the model without a draft 
 }
 
 TEST_CASE("block_descriptors lists the descriptors of the model followed by those of the draft model") {
-    const model_modules modules = successor_modules(model_layouts::kv_and_recurrent_state, agreeing_draft_step, 64);
+    const model_module_set modules = successor_modules(model_layouts::kv_and_recurrent_state, agreeing_draft_step, 64);
 
     const std::vector<block_descriptor> descriptors = block_descriptors(modules);
 
@@ -2374,7 +2374,7 @@ TEST_CASE("block_descriptors lists the descriptors of the model followed by thos
 }
 
 TEST_CASE("check_block_descriptors is false for the descriptors of modules whose block bytes are no multiple of 16") {
-    const model_modules modules = successor_modules(model_layouts::kv, std::nullopt, 8);
+    const model_module_set modules = successor_modules(model_layouts::kv, std::nullopt, 8);
 
     REQUIRE_FALSE(check_block_descriptors(block_descriptors(modules)));
 }

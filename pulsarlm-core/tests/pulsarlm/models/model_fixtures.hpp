@@ -582,7 +582,7 @@ run_schedule(const any_model_config& config, const std::vector<weight_map>& weig
         : communicator::make_on_one_device(device, weights.size());
     std::vector<rank_result> results(weights.size());
     on_every_rank(weights.size(), [&](std::size_t rank, c10::cuda::CUDAStream stream) {
-        model_modules modules = make_model(
+        model_module_set modules = make_model(
             config,
             weights[rank],
             std::move(communicators[rank]),
