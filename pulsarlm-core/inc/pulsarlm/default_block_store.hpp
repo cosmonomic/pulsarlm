@@ -22,7 +22,7 @@ namespace pulsarlm {
 
 /*!
  * @brief A block_store that contains the most recently used blocks in pinned host memory, between the engine and a
- * backing store.
+ * backing store. The store runs on its own thread, and every thread can call the store.
  *
  * The store is a cache that writes through. write_blocks copies each block into the host memory and then into the
  * backing store, and completes with the result of the backing store. find_state, write_state, release_blocks and the
@@ -35,29 +35,17 @@ namespace pulsarlm {
  *
  * read_blocks and write_blocks accept addresses on a GPU and addresses of host memory. The store calls the backing
  * store with addresses of host memory only.
+ *
+ * Each function passes its work to the event loop of the thread of the store. A task of this store completes on the
+ * event loop of its caller. The calls of one thread take effect in the order in which that thread made them. The
+ * thread of the store calls the backing store, and no other thread does.
+ *
+ * @pre A task of this store runs on the thread of a running event loop.
  */
-class host_block_store final : public block_store {
+class default_block_store final : public block_store {
   public:
     /*!
-     * @brief Counters and sizes of the host memory, which statistics() does not contain.
-     */
-    struct host_statistics_type {
-        std::size_t capacity_bytes;
-        /*!
-         * @brief The bytes of the blocks that the host memory contains now.
-         */
-        std::size_t host_block_bytes;
-        /*!
-         * @brief The blocks whose host memory the store reused for other blocks.
-         */
-        std::uint64_t dropped_blocks;
-        /*!
-         * @brief The blocks of read_blocks that the store read from the backing store.
-         */
-        std::uint64_t backing_store_block_reads;
-    };
-
-    /*!
+     * @brief Starts the thread of the store.
      * @param descriptors The descriptors of the block layouts of every GPU of the engine.
      * @param capacity_bytes The largest amount of pinned host memory that the blocks take.
      * @param backing_store The store behind the host memory, which accepts addresses of host memory.
@@ -67,14 +55,19 @@ class host_block_store final : public block_store {
      * @pre backing_store is not null.
      * @throws std::runtime_error When the driver cannot reserve the memory.
      */
-    host_block_store(
+    default_block_store(
         std::span<const block_descriptor> descriptors,
         std::size_t capacity_bytes,
         std::unique_ptr<block_store>&& backing_store
     );
-    host_block_store(const host_block_store&) = delete;
-    host_block_store& operator=(const host_block_store&) = delete;
-    ~host_block_store() override;
+    default_block_store(const default_block_store&) = delete;
+    default_block_store& operator=(const default_block_store&) = delete;
+
+    /*!
+     * @brief Stops the thread of the store. The thread of the store destroys the backing store.
+     * @pre No task of this store is incomplete, and every lease of this store is destroyed.
+     */
+    ~default_block_store() override;
 
     lease open_lease() override;
     task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>>
@@ -101,15 +94,22 @@ class host_block_store final : public block_store {
         std::span<const block_key> block_keys,
         std::stop_token cancellation
     ) override;
-    void release_blocks(const lease& owner, std::span<const block_key> keys) noexcept override;
-    statistics_type statistics() const override;
 
     /*!
-     * @return The current counters and sizes of the host memory.
+     * @brief Returns before the thread of the store has released the blocks.
      */
-    host_statistics_type host_statistics() const;
+    void release_blocks(const lease& owner, std::span<const block_key> keys) noexcept override;
+
+    /*!
+     * @brief Waits until the thread of the store has answered.
+     * @pre The calling thread is not the thread of the store.
+     */
+    statistics_type statistics() const override;
 
   protected:
+    /*!
+     * @brief Returns before the thread of the store has closed the lease.
+     */
     void close_lease(lease::id_type lease_id) noexcept override;
 
   private:

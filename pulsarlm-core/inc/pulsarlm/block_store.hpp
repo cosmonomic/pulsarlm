@@ -29,9 +29,10 @@ namespace pulsarlm {
  * read_blocks and write_blocks copy between the store and memory of the caller, which is memory of a GPU or host
  * memory. Each implementation states which of the two it accepts.
  *
- * The caller calls every function from the thread of the event loop of the engine, and every returned task completes
- * on that loop. No function blocks, and no function throws. Every task takes a cancellation, and a task whose
- * cancellation is requested stops waiting and completes with the cause cancelled.
+ * Each implementation states which threads can call it. An implementation that states nothing has one calling thread,
+ * and every returned task completes on the event loop of that thread. No function blocks, and no function throws.
+ * Every task takes a cancellation, and a task whose cancellation is requested stops waiting and completes with the
+ * cause cancelled.
  */
 class block_store {
   public:
