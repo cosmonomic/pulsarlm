@@ -4,8 +4,7 @@
 #include "pulsarlm/core/cuda_fixtures.hpp"
 #include "pulsarlm/core/shard_fixtures.hpp"
 #include "pulsarlm/core/step_fixtures.hpp"
-#include "pulsarlm/core/threaded_block_store.hpp"
-#include "pulsarlm/host_block_store.hpp"
+#include "pulsarlm/default_block_store.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>
@@ -342,25 +341,19 @@ class switched_block_store final : public forwarding_block_store {
 };
 
 /*!
- * @brief The engine store of a test, which is a threaded store over a host store over a switched_block_store over
+ * @brief The engine store of a test, which is a default_block_store over a switched_block_store over
  * memory_block_store.
  */
 class test_engine_store {
   public:
     store_switches switches;
     memory_block_store back;
-    threaded_block_store store;
+    default_block_store store;
 
     explicit test_engine_store(std::span<const block_descriptor> descriptors)
     : switches(),
       back(),
-      store(
-          std::make_unique<host_block_store>(
-              descriptors,
-              4 * host_slab_bytes(),
-              std::make_unique<switched_block_store>(this->back, this->switches)
-          )
-      ) {}
+      store(descriptors, 4 * host_slab_bytes(), std::make_unique<switched_block_store>(this->back, this->switches)) {}
 };
 
 task<void> write_record(block_store& store, digest last_page_digest, std::vector<std::byte> record, bool& written) {

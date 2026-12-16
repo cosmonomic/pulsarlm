@@ -4,7 +4,7 @@
 
 #include "pulsarlm/block_store_fixtures.hpp"
 #include "pulsarlm/core/cuda_fixtures.hpp"
-#include "pulsarlm/host_block_store.hpp"
+#include "pulsarlm/default_block_store.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>
@@ -241,7 +241,7 @@ class manager_fixture {
     std::vector<block_descriptor> layouts;
     std::vector<block_key> released_keys;
     memory_block_store back;
-    host_block_store front;
+    default_block_store front;
     block_manager manager;
 
     manager_fixture()
@@ -267,6 +267,15 @@ class manager_fixture {
       ) {
         REQUIRE(check_block_descriptors(this->layouts));
         REQUIRE(core::testing::host_slab_bytes() >= core::testing::slab_bytes() / 2);
+    }
+
+    /*!
+     * @return The keys of every call of release_blocks so far. The call of statistics runs after the releases on the
+     * thread of the store.
+     */
+    std::vector<block_key> released() {
+        this->front.statistics();
+        return this->released_keys;
     }
 };
 
@@ -962,7 +971,7 @@ task<void> removal_from_front_and_middle(manager_fixture& f) {
     );
     REQUIRE(f.manager.statistics().referenced_blocks == referenced_before + 3 - 5);
     REQUIRE(
-        (f.released_keys ==
+        (f.released() ==
          std::vector<block_key>{
              key(1, kv_layout),
              key(3, kv_layout),
@@ -1035,9 +1044,7 @@ task<void> request_without_kept_blocks_is_unchanged(manager_fixture& f) {
          std::vector<std::int64_t>{second_before[3][0], second_before[3][1], appended[5]})
     );
     REQUIRE(ptrs(f.manager, 1, kv_layout).size() == 2);
-    REQUIRE(
-        (f.released_keys == std::vector<block_key>{key(1, kv_layout), key(1, wide_kv_layout), key(1, hidden_layout)})
-    );
+    REQUIRE((f.released() == std::vector<block_key>{key(1, kv_layout), key(1, wide_kv_layout), key(1, hidden_layout)}));
 }
 
 task<void> store_blocks_after_removal(manager_fixture& f) {
@@ -1148,7 +1155,7 @@ class kv_fixture {
     std::vector<block_descriptor> layouts;
     std::vector<block_key> released_keys;
     memory_block_store back;
-    host_block_store front;
+    default_block_store front;
     block_manager manager;
 
     kv_fixture()
@@ -1503,7 +1510,7 @@ class window_fixture {
     std::vector<block_descriptor> layouts;
     std::vector<block_key> released_keys;
     memory_block_store back;
-    host_block_store front;
+    default_block_store front;
     block_manager manager;
 
     window_fixture()
@@ -1525,6 +1532,15 @@ class window_fixture {
           single_attempt()
       ) {
         REQUIRE(check_block_descriptors(this->layouts));
+    }
+
+    /*!
+     * @return The keys of every call of release_blocks so far. The call of statistics runs after the releases on the
+     * thread of the store.
+     */
+    std::vector<block_key> released() {
+        this->front.statistics();
+        return this->released_keys;
     }
 };
 
@@ -1668,7 +1684,7 @@ task<void> window_lists_keep_blocks_before_window(window_fixture& f) {
     step_window_request(f.manager, 1, a, 5, 1, 1, {0, 0});
     REQUIRE(ptrs(f.manager, 1, short_window_layout).size() == 2);
     REQUIRE(ptrs(f.manager, 1, page_window_layout).size() == 2);
-    REQUIRE(f.released_keys.empty());
+    REQUIRE(f.released().empty());
 }
 
 task<void> prefill_chunk_fits_window_capacity(window_fixture& f) {
@@ -1698,7 +1714,7 @@ task<void> dropped_block_is_released_and_stays_hot(window_fixture& f) {
     step_window_request(f.manager, 1, a, 12, 1, 1, {1, 1});
     REQUIRE(!std::ranges::contains(ptrs(f.manager, 1, short_window_layout), short_page_0));
     REQUIRE(!std::ranges::contains(ptrs(f.manager, 1, page_window_layout), page_window_page_0));
-    REQUIRE((f.released_keys == std::vector<block_key>{key(0, short_window_layout), key(0, page_window_layout)}));
+    REQUIRE((f.released() == std::vector<block_key>{key(0, short_window_layout), key(0, page_window_layout)}));
     REQUIRE(f.manager.statistics().referenced_blocks == referenced_before + 3 - 2);
 
     std::vector<std::vector<block_key>> lists(3);
@@ -1736,7 +1752,7 @@ task<void> stored_window_list_drops_its_first_pages(window_fixture& f) {
     REQUIRE(passed_blocks(5 * page_size, page_window, 3) == 0);
     const block_manager::new_block_list blocks = step_window_request(f.manager, 1, a, 5 * page_size, 1, 1, {1, 0});
     REQUIRE((blocks.appended_pages == std::vector<std::uint64_t>{5, 5, 5}));
-    REQUIRE((f.released_keys == std::vector<block_key>{key(2, short_window_layout)}));
+    REQUIRE((f.released() == std::vector<block_key>{key(2, short_window_layout)}));
     REQUIRE(
         (ptrs(f.manager, 1, short_window_layout) ==
          std::vector<std::int64_t>{short_before[1], short_before[2], blocks.appended_block_ptrs[1]})
@@ -1764,19 +1780,19 @@ task<void> failed_allocation_leaves_window_lists(window_fixture& f) {
     REQUIRE(!failed.has_value());
     REQUIRE((ptrs(f.manager, 1, short_window_layout) == short_before));
     REQUIRE((ptrs(f.manager, 1, page_window_layout) == page_before));
-    REQUIRE(f.released_keys.empty());
+    REQUIRE(f.released().empty());
 
     const block_manager::new_block_list second = step_window_request(f.manager, 1, a, 12, 1, 1, {1, 1});
     apply_step(table_lists, second, {1, 1});
     for (std::size_t position = 0; position < 3; position++) {
         REQUIRE((ptrs(f.manager, 1, window_fixture_layouts[position]) == table_lists[position]));
     }
-    REQUIRE((f.released_keys == std::vector<block_key>{key(0, short_window_layout), key(0, page_window_layout)}));
+    REQUIRE((f.released() == std::vector<block_key>{key(0, short_window_layout), key(0, page_window_layout)}));
 
     REQUIRE(passed_blocks(13, short_window, 1) == 0);
     REQUIRE(passed_blocks(13, page_window, 1) == 0);
     step_window_request(f.manager, 1, a, 13, 1, 1, {0, 0});
-    REQUIRE(f.released_keys.size() == 2);
+    REQUIRE(f.released().size() == 2);
 }
 
 task<void> drop_and_eviction_in_one_step(window_fixture& f) {
@@ -1816,7 +1832,7 @@ task<void> drop_and_eviction_in_one_step(window_fixture& f) {
         ptrs(f.manager, 1, page_window_layout) == std::vector<std::int64_t>{page_before[2], page_before[3], appended[2]}
     ));
     REQUIRE(
-        (f.released_keys ==
+        (f.released() ==
          std::vector<block_key>{
              key(0, short_window_layout),
              key(1, short_window_layout),
@@ -2041,7 +2057,7 @@ TEST_CASE("store_blocks with a failing store returns the store error and a later
     }
     const std::vector<block_descriptor> layouts = manager_descriptors();
     memory_block_store back;
-    host_block_store front(
+    default_block_store front(
         layouts,
         8 * core::testing::host_slab_bytes(),
         std::make_unique<forwarding_block_store>(back)
@@ -2113,7 +2129,7 @@ TEST_CASE("a removal during store_blocks leaves every written remaining block st
     }
     const std::vector<block_descriptor> layouts = manager_descriptors();
     memory_block_store back;
-    host_block_store front(
+    default_block_store front(
         layouts,
         8 * core::testing::host_slab_bytes(),
         std::make_unique<forwarding_block_store>(back)

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <expected>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -108,6 +109,9 @@ block_reads_as(block_store& store, const block_store::lease& reader, const block
     co_return read.has_value() && gpu_contains_only(destination, value);
 }
 
+/*!
+ * @brief A store in host memory that every thread can call.
+ */
 class memory_block_store final : public block_store {
     using key_set_type = std::unordered_set<block_key, block_key_hash>;
     /*!
@@ -119,6 +123,7 @@ class memory_block_store final : public block_store {
      */
     using state_type = std::pair<std::vector<std::byte>, std::vector<block_key>>;
 
+    mutable std::mutex mutex;
     lease::id_type next_lease_id;
     std::unordered_map<lease::id_type, key_set_type> leases;
     std::unordered_map<block_key, stored_block_type, block_key_hash> blocks;
@@ -160,7 +165,8 @@ class memory_block_store final : public block_store {
 
   public:
     memory_block_store()
-    : next_lease_id(1),
+    : mutex(),
+      next_lease_id(1),
       leases(),
       blocks(),
       states(),
@@ -181,6 +187,7 @@ class memory_block_store final : public block_store {
       } {}
 
     lease open_lease() override {
+        const std::lock_guard lock(this->mutex);
         const lease::id_type id = this->next_lease_id;
         this->next_lease_id++;
         this->leases.try_emplace(id);
@@ -189,6 +196,7 @@ class memory_block_store final : public block_store {
 
     task<std::expected<std::optional<std::pair<std::size_t, std::vector<std::byte>>>, block_store_io_error>>
     find_state(const lease& finder, std::span<const digest> page_digests, std::stop_token) override {
+        const std::lock_guard lock(this->mutex);
         key_set_type& referenced = this->referenced_keys(finder);
         for (std::size_t p = page_digests.size(); p > 0; p--) {
             const auto found = this->states.find(page_digests[p - 1]);
@@ -218,6 +226,7 @@ class memory_block_store final : public block_store {
         std::optional<c10::cuda::CUDAStream> stream,
         std::stop_token
     ) override {
+        const std::lock_guard lock(this->mutex);
         assert(reader.store == this);
         assert(!stream.has_value());
         assert(keys.size() == destinations.size());
@@ -252,6 +261,7 @@ class memory_block_store final : public block_store {
         std::optional<c10::cuda::CUDAStream> stream,
         std::stop_token
     ) override {
+        const std::lock_guard lock(this->mutex);
         assert(!stream.has_value());
         assert(keys.size() == block_bytes.size() && keys.size() == sources.size());
         key_set_type& referenced = this->referenced_keys(writer);
@@ -280,6 +290,7 @@ class memory_block_store final : public block_store {
         std::span<const block_key> block_keys,
         std::stop_token
     ) override {
+        const std::lock_guard lock(this->mutex);
         const key_set_type& referenced = this->referenced_keys(writer);
         std::vector<block_key> missing_keys;
         for (const block_key& k : block_keys) {
@@ -315,6 +326,7 @@ class memory_block_store final : public block_store {
     }
 
     void release_blocks(const lease& owner, std::span<const block_key> keys) noexcept override {
+        const std::lock_guard lock(this->mutex);
         key_set_type& referenced = this->referenced_keys(owner);
         for (const block_key& k : keys) {
             if (referenced.erase(k) == 1) {
@@ -324,6 +336,7 @@ class memory_block_store final : public block_store {
     }
 
     statistics_type statistics() const override {
+        const std::lock_guard lock(this->mutex);
         statistics_type result = this->counters;
         result.stored_blocks = this->blocks.size();
         result.stored_block_bytes = 0;
@@ -339,11 +352,13 @@ class memory_block_store final : public block_store {
      * @brief Erases the block of k without changing any lease or state, as a store that lost the block does.
      */
     void lose_block(const block_key& k) {
+        const std::lock_guard lock(this->mutex);
         this->blocks.erase(k);
     }
 
   protected:
     void close_lease(lease::id_type lease_id) noexcept override {
+        const std::lock_guard lock(this->mutex);
         const auto found = this->leases.find(lease_id);
         assert(found != this->leases.end());
         for (const block_key& k : found->second) {

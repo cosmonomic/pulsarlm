@@ -4,8 +4,7 @@
 #include "pulsarlm/core/cuda_fixtures.hpp"
 #include "pulsarlm/core/shard_fixtures.hpp"
 #include "pulsarlm/core/step_fixtures.hpp"
-#include "pulsarlm/core/threaded_block_store.hpp"
-#include "pulsarlm/host_block_store.hpp"
+#include "pulsarlm/default_block_store.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAFunctions.h>
@@ -176,29 +175,27 @@ task<block_cache::statistics_type> read_statistics(const shard& target) {
 }
 
 /*!
- * @brief The engine store of a test: a threaded store over a host store over a store that records the released keys
- * over memory_block_store.
+ * @brief The engine store of a test, which is a default_block_store over a store that records the released keys over
+ * memory_block_store.
  */
 class test_store {
   public:
     std::vector<block_key> released_keys;
     memory_block_store back;
-    threaded_block_store store;
+    default_block_store store;
 
     explicit test_store(std::span<const block_descriptor> layouts)
     : released_keys(),
       back(),
       store(
-          std::make_unique<host_block_store>(
-              layouts,
-              4 * host_slab_bytes(),
-              std::make_unique<release_recording_block_store>(this->back, this->released_keys)
-          )
+          layouts,
+          4 * host_slab_bytes(),
+          std::make_unique<release_recording_block_store>(this->back, this->released_keys)
       ) {}
 
     /*!
      * @return The keys of every call of release_blocks so far. The call of statistics runs after the releases on the
-     * thread of the threaded store.
+     * thread of the store.
      */
     std::vector<block_key> released() {
         this->store.statistics();
@@ -1293,7 +1290,11 @@ TEST_CASE(
         SKIP("no CUDA device");
     }
     memory_block_store back;
-    threaded_block_store store(std::make_unique<refusing_read_block_store>(back));
+    default_block_store store(
+        successor_descriptors(model_layouts::kv, false, successor_block_bytes),
+        4 * host_slab_bytes(),
+        std::make_unique<refusing_read_block_store>(back)
+    );
     shard_setup setup(store, model_layouts::kv, std::nullopt);
     const block_store::lease lease = store.open_lease();
     const add_request_params params{
