@@ -355,11 +355,12 @@ qsa(const at::Tensor& q,
     );
     assert(
         rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
-        rope_turns.device() == q.device()
+        rope_turns.device() == q.device() && rope_turns.is_contiguous()
     );
     assert(
         index_rope_turns.scalar_type() == at::kLong && index_rope_turns.dim() == 1 &&
-        index_rope_turns.size(0) == index_queries.size(2) / 2 && index_rope_turns.device() == index_queries.device()
+        index_rope_turns.size(0) == index_queries.size(2) / 2 && index_rope_turns.device() == index_queries.device() &&
+        index_rope_turns.is_contiguous()
     );
     at::Tensor o = at::empty_like(q);
     if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
@@ -495,11 +496,12 @@ at::Tensor draft_qsa(
     );
     assert(
         rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
-        rope_turns.device() == q.device()
+        rope_turns.device() == q.device() && rope_turns.is_contiguous()
     );
     assert(
         index_rope_turns.scalar_type() == at::kLong && index_rope_turns.dim() == 1 &&
-        index_rope_turns.size(0) == index_queries.size(2) / 2 && index_rope_turns.device() == index_queries.device()
+        index_rope_turns.size(0) == index_queries.size(2) / 2 && index_rope_turns.device() == index_queries.device() &&
+        index_rope_turns.is_contiguous()
     );
     at::Tensor o = at::empty_like(q);
     if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {

@@ -141,7 +141,7 @@ swa(const at::Tensor& q,
     check_attention_inputs("swa", q, tokens, blocks, local_kv_heads, key_offset, value_offset, max_context_window);
     assert(
         rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
-        rope_turns.device() == q.device()
+        rope_turns.device() == q.device() && rope_turns.is_contiguous()
     );
     TORCH_CHECK(blocks.sequence_offsets.size(0) == 1, "swa: sequence_offsets must have one row");
     at::Tensor o = at::empty_like(q);

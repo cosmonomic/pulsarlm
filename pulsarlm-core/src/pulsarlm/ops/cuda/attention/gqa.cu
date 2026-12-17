@@ -294,7 +294,7 @@ gqa(const at::Tensor& q,
     check_attention_inputs("gqa", q, tokens, blocks, n_kv_heads, key_offset, value_offset, max_context_window);
     assert(
         rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
-        rope_turns.device() == q.device()
+        rope_turns.device() == q.device() && rope_turns.is_contiguous()
     );
     TORCH_CHECK(
         !k_norm_weight.has_value() ||
@@ -402,7 +402,7 @@ at::Tensor draft_gqa(
     check_attention_inputs("draft_gqa", q, tokens, blocks, n_kv_heads, key_offset, value_offset, max_context_window);
     assert(
         rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
-        rope_turns.device() == q.device()
+        rope_turns.device() == q.device() && rope_turns.is_contiguous()
     );
     at::Tensor o = at::empty_like(q);
     if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {

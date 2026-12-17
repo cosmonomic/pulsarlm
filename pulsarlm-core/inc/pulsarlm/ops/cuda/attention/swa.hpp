@@ -34,7 +34,7 @@ namespace pulsarlm::ops::cuda::attention {
  * input tokens.
  * @pre The number of local query heads is a multiple of local_kv_heads.
  * @pre window is at least 1.
- * @pre rope_turns is int64 [head_dim / 2] on the device of q.
+ * @pre rope_turns is contiguous int64 [head_dim / 2] on the device of q.
  * @return [input tokens, local query heads, head_dim], the attention output in the dtype of q. The rows of the padding
  * tokens have undefined contents.
  * @throws c10::Error When a tensor has another dtype, shape or device, or is not contiguous.
