@@ -237,9 +237,9 @@ TEST_CASE("qsa scores for each KV head only the pages that its row keeps, and fi
         index.ratio,
         index.top_key_groups,
         index.max_context_window,
-        c.rope,
+        b.rope_turns(),
         scale_of(c),
-        index.index_rope(),
+        b.index_rope_turns(),
         index.index_scale
     );
     const auto [expected_output, expected] = reference_attention(b, scale_of(c), selection_masks(b));

@@ -462,18 +462,20 @@ class test_engine {
       call_sequence(0),
       recordings(),
       engine_shard(
-          device,
-          std::move(params.modules),
-          communicator(),
-          params.shape,
-          params.stop_tokens,
-          params.block_capacity_bytes,
-          store,
-          single_attempt()
+          std::make_unique<shard>(
+              device,
+              std::move(params.modules),
+              communicator(),
+              params.shape,
+              params.stop_tokens,
+              params.block_capacity_bytes,
+              store,
+              single_attempt()
+          )
       ),
       tested() {
         this->tested.emplace(
-            std::span<shard>(&this->engine_shard, 1),
+            std::span<const std::unique_ptr<shard>>(&this->engine_shard, 1),
             store,
             params.shape,
             test_engine_digest,
@@ -528,7 +530,7 @@ class test_engine {
     block_store& store;
     std::atomic<std::uint64_t> call_sequence;
     std::deque<request_recording> recordings;
-    shard engine_shard;
+    std::unique_ptr<shard> engine_shard;
     std::optional<scheduler> tested;
 };
 

@@ -24,7 +24,7 @@ measured_attention run_gqa(const attention_batch& b, const expected_mass& layout
         b.key_offset(),
         b.value_offset(),
         context_window_of(b),
-        c.rope,
+        b.rope_turns(),
         scale_of(c),
         b.k_norm_weight,
         mass,
@@ -240,7 +240,7 @@ TEST_CASE("draft_gqa returns the output of gqa") {
             b.key_offset(),
             b.value_offset(),
             context_window_of(b),
-            c.rope,
+            b.rope_turns(),
             scale_of(c)
         );
         require_real_rows_close(b, output, expected_output);

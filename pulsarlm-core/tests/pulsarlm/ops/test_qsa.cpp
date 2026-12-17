@@ -49,9 +49,9 @@ TEST_CASE("qsa returns bitwise equal outputs, mass and norms in two runs, and dr
             index.ratio,
             index.top_key_groups,
             index.max_context_window,
-            c.rope,
+            b.rope_turns(),
             scale_of(c),
-            index.index_rope(),
+            b.index_rope_turns(),
             index.index_scale
         );
         const std::int64_t real_tokens = b.host_request_offsets.back();

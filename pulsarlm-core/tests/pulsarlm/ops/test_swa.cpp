@@ -56,7 +56,7 @@ at::Tensor run_swa(const attention_batch& b) {
         b.key_offset(),
         b.value_offset(),
         context_window_of(b),
-        c.rope,
+        b.rope_turns(),
         scale_of(c),
         c.window
     );

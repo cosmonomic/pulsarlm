@@ -300,6 +300,14 @@ class attention_batch {
         return int64_device(this->c.rope_positions);
     }
 
+    at::Tensor rope_turns() const {
+        return make_rope_turns(this->c.rope, this->c.head_dim, this->q.device());
+    }
+
+    at::Tensor index_rope_turns() const {
+        return make_rope_turns(this->c.index->index_rope(), this->c.index->index_head_dim, this->q.device());
+    }
+
     at::Tensor offset_rows() const {
         return this->sequence.offsets.narrow(0, 1, this->c.rows());
     }
@@ -965,9 +973,9 @@ inline measured_attention run_qsa(const attention_batch& b, const expected_mass&
         index.ratio,
         index.top_key_groups,
         index.max_context_window,
-        c.rope,
+        b.rope_turns(),
         scale_of(c),
-        index.index_rope(),
+        b.index_rope_turns(),
         index.index_scale,
         mass,
         measured.counters
