@@ -5,6 +5,7 @@
 #include "pulsarlm/core/cuda_fixtures.hpp"
 #include "pulsarlm/default_block_store.hpp"
 #include "pulsarlm/models/dense_model_fixtures.hpp"
+#include "pulsarlm/models/gemma4_fixtures.hpp"
 #include "pulsarlm/models/qwen3_5_fixtures.hpp"
 #include "pulsarlm/models/qwen4_exp_fixtures.hpp"
 
@@ -47,25 +48,25 @@ constexpr std::chrono::seconds call_timeout(120);
 const models::dense_config config = models::testing::make_dense_config({.theta = 1e6}, true);
 
 /*!
- * @brief Random weights of a Qwen3 model with tied embeddings, with the names of Hugging Face, in fp32 on the first
+ * @brief Random weights of a Qwen3 model with tied embeddings, with the names of Hugging Face, in dtype on the first
  * GPU.
  */
-weight_map make_weights() {
+weight_map make_weights(at::ScalarType dtype) {
     at::manual_seed(11);
-    weight_map weights = models::testing::make_dense_weights(config, at::kFloat);
+    weight_map weights = models::testing::make_dense_weights(config, dtype);
     for (std::int64_t layer = 0; layer < models::testing::dense_sizes::n_layers; layer++) {
         const std::string prefix = models::testing::layer_prefix(layer);
         models::testing::add_weight(
             weights,
             prefix + "self_attn.q_norm.weight",
             models::testing::random_norm(models::testing::dense_sizes::head_dim),
-            at::kFloat
+            dtype
         );
         models::testing::add_weight(
             weights,
             prefix + "self_attn.k_norm.weight",
             models::testing::random_norm(models::testing::dense_sizes::head_dim),
-            at::kFloat
+            dtype
         );
     }
     return weights;
@@ -314,15 +315,21 @@ request_end require_successful_end(request_recording& recording, std::size_t max
 /*!
  * @brief Generates 9 tokens with temperature 0 on an engine of model_config on the first GPU, whose loader returns
  * weights, and requires that on_end was called once with a request_end after the 9 tokens.
- * @pre weights contains the weights of rank 0 of 1 on the first GPU.
+ * @pre weights contains the weights of rank 0 of 1 on the first GPU, in kv_dtype.
  */
-void require_generation(any_model_config&& model_config, const weight_map& weights, std::size_t max_decode_tokens) {
+void require_generation(
+    any_model_config&& model_config,
+    const weight_map& weights,
+    std::size_t max_decode_tokens,
+    at::ScalarType kv_dtype
+) {
     engine_params params = make_model_params(
         std::move(model_config),
         [&weights](std::size_t, std::size_t) { return weights; },
         {core::testing::device}
     );
     params.shape.max_decode_tokens = max_decode_tokens;
+    params.kv_dtype = kv_dtype;
     request_recording recording;
 
     run_request(std::move(params), make_submit_params(prompt_tokens(3, 21), 9), recording);
@@ -391,7 +398,7 @@ TEST_CASE("a request generates max_tokens tokens, ends once, and generates the t
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const weight_map weights = make_weights();
+    const weight_map weights = make_weights(at::kFloat);
     const std::vector<std::int64_t> tokens = prompt_tokens(3, 21);
     request_recording first;
     request_recording second;
@@ -411,7 +418,7 @@ TEST_CASE(
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const weight_map weights = make_weights();
+    const weight_map weights = make_weights(at::kFloat);
     const std::vector<std::int64_t> first_tokens = prompt_tokens(5, 20);
     const std::vector<std::int64_t> new_tokens = prompt_tokens(100, 3);
     request_recording first;
@@ -447,7 +454,7 @@ TEST_CASE("a stop requested on the cancellation of a running request ends the re
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const weight_map weights = make_weights();
+    const weight_map weights = make_weights(at::kFloat);
     request_recording cancelled;
     {
         engine tested(make_one_gpu_params(weights));
@@ -473,7 +480,7 @@ TEST_CASE("submit throws invalid_argument for a request without tokens") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const weight_map weights = make_weights();
+    const weight_map weights = make_weights(at::kFloat);
     engine tested(make_one_gpu_params(weights));
     request_recording recording;
 
@@ -484,7 +491,7 @@ TEST_CASE("the constructor throws invalid_argument for params that the engine do
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const weight_map weights = make_weights();
+    const weight_map weights = make_weights(at::kFloat);
 
     SECTION("no device") {
         REQUIRE_THROWS_AS(engine(make_engine_params(weights, {})), std::invalid_argument);
@@ -508,7 +515,7 @@ TEST_CASE("an exception of the weight loader or of the block store factory leave
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const weight_map weights = make_weights();
+    const weight_map weights = make_weights(at::kFloat);
     engine_params params = make_one_gpu_params(weights);
 
     SECTION("the weight loader") {
@@ -541,7 +548,7 @@ TEST_CASE(
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const weight_map weights = make_weights();
+    const weight_map weights = make_weights(at::kFloat);
     const engine_shape shape = test_shape();
     const std::vector<block_descriptor> expected = block_descriptors(make_model(
         model_config{"qwen3", config},
@@ -571,9 +578,15 @@ TEST_CASE(
     REQUIRE((layout_ids(factory_calls.front()) == layout_ids(expected)));
 }
 
-TEST_CASE("an engine of each architecture with test fixtures generates max_tokens tokens") {
+TEST_CASE("an engine of each architecture with test fixtures generates max_tokens tokens in fp32 and in bf16") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
+    }
+    const at::ScalarType dtype = GENERATE(at::kFloat, at::kBFloat16);
+    CAPTURE(dtype);
+
+    SECTION("qwen3") {
+        require_generation(model_config{"qwen3", config}, make_weights(dtype), 1, dtype);
     }
 
     SECTION("llama") {
@@ -590,37 +603,37 @@ TEST_CASE("an engine of each architecture with test fixtures generates max_token
             false
         );
         at::manual_seed(11);
-        const weight_map weights = models::testing::make_dense_weights(llama_config, at::kFloat);
-        require_generation(model_config{"llama", llama_config}, weights, 1);
+        const weight_map weights = models::testing::make_dense_weights(llama_config, dtype);
+        require_generation(model_config{"llama", llama_config}, weights, 1, dtype);
     }
 
     SECTION("qwen2") {
         using namespace models::testing::dense_sizes;
         const models::dense_config qwen2_config = models::testing::make_dense_config({.theta = 1e6}, true);
         at::manual_seed(11);
-        weight_map weights = models::testing::make_dense_weights(qwen2_config, at::kFloat);
+        weight_map weights = models::testing::make_dense_weights(qwen2_config, dtype);
         for (std::int64_t layer = 0; layer < n_layers; layer++) {
             const std::string prefix = models::testing::layer_prefix(layer);
             models::testing::add_weight(
                 weights,
                 prefix + "self_attn.q_proj.bias",
                 0.5 * at::randn({n_heads * head_dim}),
-                at::kFloat
+                dtype
             );
             models::testing::add_weight(
                 weights,
                 prefix + "self_attn.k_proj.bias",
                 0.5 * at::randn({n_kv_heads * head_dim}),
-                at::kFloat
+                dtype
             );
             models::testing::add_weight(
                 weights,
                 prefix + "self_attn.v_proj.bias",
                 0.5 * at::randn({n_kv_heads * head_dim}),
-                at::kFloat
+                dtype
             );
         }
-        require_generation(model_config{"qwen2", qwen2_config}, weights, 1);
+        require_generation(model_config{"qwen2", qwen2_config}, weights, 1, dtype);
     }
 
     SECTION("qwen3_5") {
@@ -633,13 +646,13 @@ TEST_CASE("an engine of each architecture with test fixtures generates max_token
         );
         CAPTURE(model.experts);
         const weight_map weights = fixtures::rank_weights(
-            fixtures::model_weights(fixtures::make_weights(model), at::kFloat, std::nullopt).first,
+            fixtures::model_weights(fixtures::make_weights(model), dtype, std::nullopt).first,
             0,
             1,
             std::nullopt,
             false
         );
-        require_generation(fixtures::make_config(model, std::nullopt), weights, max_decode_tokens);
+        require_generation(fixtures::make_config(model, std::nullopt), weights, max_decode_tokens, dtype);
     }
 
     SECTION("qwen4_exp") {
@@ -647,12 +660,27 @@ TEST_CASE("an engine of each architecture with test fixtures generates max_token
         const std::size_t max_decode_tokens = GENERATE(1, 2);
         CAPTURE(max_decode_tokens);
         const weight_map weights = fixtures::rank_weights(
-            fixtures::model_weights(fixtures::make_weights(fixtures::full_model), at::kFloat).first,
+            fixtures::model_weights(fixtures::make_weights(fixtures::full_model), dtype).first,
             0,
             1,
             false
         );
-        require_generation(fixtures::make_config(fixtures::full_model), weights, max_decode_tokens);
+        require_generation(fixtures::make_config(fixtures::full_model), weights, max_decode_tokens, dtype);
+    }
+
+    SECTION("gemma4") {
+        namespace fixtures = models::testing::gemma4_fixtures;
+        const models::gemma4_config gemma4_config = GENERATE(
+            fixtures::shared_kv_config(),
+            fixtures::values_only_config(),
+            fixtures::moe_config(fixtures::n_experts)
+        );
+        CAPTURE(gemma4_config.attention_k_eq_v, gemma4_config.enable_moe_block);
+        weight_map weights;
+        for (const auto& [name, weight] : fixtures::make_weights(gemma4_config, dtype)) {
+            weights.emplace(name, fixtures::slice_weight(name, weight, gemma4_config, 0, 1, false));
+        }
+        require_generation(models::gemma4_config(gemma4_config), weights, 1, dtype);
     }
 }
 
@@ -660,7 +688,7 @@ TEST_CASE("the statistics after a completed request show the block caches, the a
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
     }
-    const weight_map weights = make_weights();
+    const weight_map weights = make_weights(at::kFloat);
     request_recording recording;
     engine tested(make_one_gpu_params(weights));
     submit_recorded(tested, make_submit_params(prompt_tokens(3, 21), 9), recording);
@@ -685,7 +713,7 @@ TEST_CASE("on two GPUs, the engine loads the weights of each rank once and compl
     if (c10::cuda::device_count() < 2) {
         SKIP("fewer than two CUDA devices");
     }
-    const weight_map weights = make_weights();
+    const weight_map weights = make_weights(at::kFloat);
     loader_recording loader_calls;
     engine_params params = make_engine_params(weights, {at::Device(at::kCUDA, 0), at::Device(at::kCUDA, 1)});
     record_loader_calls(params, loader_calls);
