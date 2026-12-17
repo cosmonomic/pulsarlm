@@ -19,8 +19,8 @@ namespace pulsarlm::ops::cuda::attention {
  * and request r whose RoPE position is at most P. A block contains blocks.page_size unrotated keys, [page_size,
  * head_dim] at key_offset bytes, and page_size values, [page_size, head_dim] at value_offset bytes. The op reads no
  * key whose RoPE position is past the last input token of the request. The op multiplies each key by k_norm_weight
- * when k_norm_weight is given, and then rotates the query and the key to their RoPE positions with rope, in the
- * convention of ops::rope_parameters. Local query head h reads local KV head h / (local query heads / local KV heads).
+ * when k_norm_weight is given, and then rotates the query and the key to their RoPE positions with rope_turns, the
+ * result of ops::make_rope_turns for head_dim. Local query head h reads local KV head h / (local query heads / local KV heads).
  *
  * The columns, the segments and the positions of the query heads in the mass are those that mass describes. An input
  * token attends a block when the input token attends a key of the block. For each block and each column of an input
@@ -57,7 +57,7 @@ gqa(const at::Tensor& q,
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,  // int64 [head_dim / 2]
     double scale,
     const std::optional<at::Tensor>& k_norm_weight,
     mass_output& mass,
@@ -89,7 +89,7 @@ at::Tensor draft_gqa(
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,  // int64 [head_dim / 2]
     double scale
 );
 

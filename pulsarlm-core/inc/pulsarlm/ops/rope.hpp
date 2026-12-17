@@ -33,6 +33,13 @@ struct rope_parameters {
     auto operator<=>(const rope_parameters&) const = default;
 };
 
+/*!
+ * @brief The RoPE frequencies of the pairs of one head, in turns per position as 64-bit fixed point.
+ * @return The table on device, int64 [head_dim / 2]. Entry j is the inverse frequency of pair j divided by 2 pi and
+ * multiplied by 2^64, so that a position times an entry, modulo 2^64, is the fraction of a turn of the angle.
+ */
+at::Tensor make_rope_turns(const rope_parameters& rope, std::int64_t head_dim, at::Device device);
+
 // x with its trailing head_dim axis rotated to position in the rotate_half convention. The angle is in fp64, and only
 // cos and sin round to fp32. position broadcasts against x's leading axes once given a trailing frequency axis, so a
 // 0-dim tensor turns every row by one angle and a [rows, 1] tensor turns each row by its own. Rotations compose:

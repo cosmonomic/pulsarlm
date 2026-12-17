@@ -17,8 +17,8 @@ namespace pulsarlm::ops::cuda::attention {
  * input token attends the keys of request r whose RoPE positions lie in [P - window + 1, P]. The blocks of request r
  * are those of row 0 of blocks.sequence_offsets for every local KV head. A block contains the unrotated keys of every local KV head,
  * [page_size, local_kv_heads, head_dim] at key_offset bytes, and the values, [page_size, local_kv_heads, head_dim] at
- * value_offset bytes. The op rotates the query and the key to their RoPE positions with rope, in the convention of
- * ops::rope_parameters. Local query head h reads local KV head h / (local query heads / local_kv_heads).
+ * value_offset bytes. The op rotates the query and the key to their RoPE positions with rope_turns, the result of
+ * ops::make_rope_turns for head_dim. Local query head h reads local KV head h / (local query heads / local_kv_heads).
  *
  * @param q [input tokens, local query heads, head_dim], unrotated, float32, float16 or bfloat16.
  * @param tokens The input tokens of the batch.
@@ -46,7 +46,7 @@ swa(const at::Tensor& q,
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,  // int64 [head_dim / 2]
     double scale,
     std::int64_t window);
 

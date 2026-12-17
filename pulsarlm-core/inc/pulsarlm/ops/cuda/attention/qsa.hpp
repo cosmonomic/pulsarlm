@@ -18,11 +18,12 @@ namespace pulsarlm::ops::cuda::attention {
  * blocks.sequence_offsets also lists, that is, a block whose first RoPE position is the first RoPE position of a block
  * in row k. A key group is complete when its last RoPE position is at most P. The score of a key group is index_scale
  * times the sum over the index heads of relu(index query · key group), after the op rotates the index query and the key
- * group to P and to the RoPE position of the first index key of the key group, with index_rope in the convention of
- * ops::rope_parameters, with cos and sin rounded to the dtype of q. For KV head k, the input token selects the
- * min(top_key_groups, scored key groups) key groups with the highest scores, the key group with the lower position
- * first among equal scores, and the key group that contains P. The input token then attends the keys of KV head k at
- * most at P in the selected key groups as gqa attends keys, and the op writes the mass as gqa writes it.
+ * group to P and to the RoPE position of the first index key of the key group, with index_rope_turns, the result of
+ * ops::make_rope_turns for index_head_dim, with cos and sin rounded to the dtype of q. For KV head k, the input
+ * token selects the min(top_key_groups, scored key groups) key groups with the highest scores, the key group with
+ * the lower position first among equal scores, and the key group that contains P. The input token then attends the
+ * keys of KV head k at most at P in the selected key groups as gqa attends keys, and the op writes the mass as gqa
+ * writes it.
  *
  * @param q [input tokens, local query heads, head_dim], unrotated, float32, float16 or bfloat16.
  * @param index_queries [input tokens, index heads, index_head_dim], normalized and unrotated, in the dtype of q,
@@ -61,9 +62,9 @@ qsa(const at::Tensor& q,
     std::int64_t ratio,
     std::int64_t top_key_groups,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,  // int64 [head_dim / 2]
     double scale,
-    const rope_parameters& index_rope,
+    const at::Tensor& index_rope_turns,  // int64 [index_head_dim / 2]
     double index_scale,
     mass_output& mass,
     at::Tensor& counters);
@@ -95,9 +96,9 @@ at::Tensor draft_qsa(
     std::int64_t ratio,
     std::int64_t top_key_groups,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,  // int64 [head_dim / 2]
     double scale,
-    const rope_parameters& index_rope,
+    const at::Tensor& index_rope_turns,  // int64 [index_head_dim / 2]
     double index_scale
 );
 

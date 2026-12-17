@@ -28,7 +28,7 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
     std::int64_t ratio,
     std::int64_t top_key_groups,
     std::int64_t max_context_window,
-    const rope_parameters& index_rope,
+    const at::Tensor& index_rope_turns,  // int64 [index_head_dim / 2]
     double index_scale
 );
 

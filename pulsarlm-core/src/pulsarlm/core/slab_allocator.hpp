@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "pulsarlm/block_cache_statistics.hpp"
 #include "pulsarlm/core/free_list.hpp"
 
 namespace pulsarlm::core {
@@ -139,32 +140,8 @@ class slab_allocator {
      */
     ptr_type pool_ptr(std::size_t size_class_id) const;
 
-    struct pool_statistics_type {
-        std::size_t block_bytes;
-        /*!
-         * @brief The number of slabs that are mapped in the pool now.
-         */
-        std::size_t mapped_slabs;
-        /*!
-         * @brief The number of freed blocks on the free list of the pool now.
-         */
-        std::size_t free_blocks;
-    };
-
-    struct statistics_type {
-        /*!
-         * @brief The number of slabs that exist in all pools together.
-         */
-        std::size_t slab_capacity;
-        /*!
-         * @brief The number of slabs that contain no allocated block now, in any pool, mapped or not.
-         */
-        std::size_t free_slabs;
-        /*!
-         * @brief One entry for each size class, by size class id.
-         */
-        std::vector<pool_statistics_type> pools;
-    };
+    using pool_statistics_type = slab_pool_statistics;
+    using statistics_type = slab_allocator_statistics;
 
     /*!
      * @return The current numbers of slabs and blocks. The call takes time in proportion to the number of size

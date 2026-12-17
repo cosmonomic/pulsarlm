@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "pulsarlm/block_cache_statistics.hpp"
 #include "pulsarlm/block_store.hpp"
 #include "pulsarlm/engine_shape.hpp"
 #include "pulsarlm/event_loop.hpp"
@@ -76,6 +77,17 @@ struct engine_params {
 };
 
 /*!
+ * @brief The counters and sizes of the parts of an engine.
+ */
+struct engine_statistics {
+    /*!
+     * @brief The statistics of the block cache of every GPU, in the order of the ranks.
+     */
+    std::vector<block_cache_statistics> block_caches;
+    block_store::statistics_type block_store;
+};
+
+/*!
  * @brief Runs requests on the model of one checkpoint, on one GPU or on several GPUs of one node.
  */
 class engine {
@@ -118,6 +130,13 @@ class engine {
      * @throws std::invalid_argument When the engine does not accept params.
      */
     void submit(submit_params&& params, std::unique_ptr<request_callbacks>&& callbacks, std::stop_token cancellation);
+
+    /*!
+     * @brief Waits until the thread of every shard and the block store have answered. The parts of the result are not
+     * of one instant.
+     * @pre The calling thread is not a thread of the engine or of the block store.
+     */
+    engine_statistics statistics() const;
 
   private:
     std::unique_ptr<block_store> store;
