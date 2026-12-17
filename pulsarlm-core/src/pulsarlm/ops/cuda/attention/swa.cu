@@ -5,11 +5,11 @@
 #include "pulsarlm/ops/cuda/attention/splits.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/launch.cuh"
-#include "pulsarlm/ops/rope_tables.hpp"
 
 #include <ATen/ATen.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -134,14 +134,17 @@ swa(const at::Tensor& q,
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,
     double scale,
     std::int64_t window) {
     TORCH_CHECK(window >= 1 && window <= int32_max, "swa: window must be at least 1 and fit a 32-bit index");
     check_attention_inputs("swa", q, tokens, blocks, local_kv_heads, key_offset, value_offset, max_context_window);
+    assert(
+        rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
+        rope_turns.device() == q.device()
+    );
     TORCH_CHECK(blocks.sequence_offsets.size(0) == 1, "swa: sequence_offsets must have one row");
     at::Tensor o = at::empty_like(q);
-    const at::Tensor rope_turns = rope_turns_per_position(rope, q.size(2), q.device());
     if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
         return o;
     }

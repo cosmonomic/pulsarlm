@@ -3,7 +3,6 @@
 #include "pulsarlm/model.hpp"
 #include "pulsarlm/models/index_key_layout.hpp"
 #include "pulsarlm/models/kv_layout_group.hpp"
-#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/core/Tensor.h>
 
@@ -19,14 +18,15 @@ class draft_qsa_attention {
   public:
     /*!
      * @param scale The factor of the dot product of a query and a key.
-     * @param index_rope The RoPE of the index queries and the key groups.
+     * @param index_rope_turns The result of ops::make_rope_turns for the RoPE of the index queries and the key
+     * groups and for index_head_dim.
      * @param index_scale The factor of the scores of the key groups.
      * @param top_key_groups The largest number of complete key groups that one input token selects.
      */
     draft_qsa_attention(
-        const ops::rope_parameters& rope,
+        const at::Tensor& rope_turns,
         double scale,
-        const ops::rope_parameters& index_rope,
+        const at::Tensor& index_rope_turns,
         double index_scale,
         std::int64_t top_key_groups,
         std::int64_t max_context_window
@@ -49,9 +49,9 @@ class draft_qsa_attention {
     ) const;
 
   private:
-    ops::rope_parameters rope;
+    at::Tensor rope_turns;  // int64 [head_dim / 2]
     double scale;
-    ops::rope_parameters index_rope;
+    at::Tensor index_rope_turns;  // int64 [index_head_dim / 2]
     double index_scale;
     std::int64_t top_key_groups;
     std::int64_t max_context_window;

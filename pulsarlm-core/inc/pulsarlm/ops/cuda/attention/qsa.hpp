@@ -45,6 +45,8 @@ namespace pulsarlm::ops::cuda::attention {
  * @pre ratio divides blocks.page_size.
  * @pre Every request with input tokens has blocks in every row, and those blocks contain the RoPE positions of its
  * input tokens.
+ * @pre rope_turns is int64 [head_dim / 2] on the device of q.
+ * @pre index_rope_turns is int64 [index_head_dim / 2] on the device of index_queries.
  * @pre The other parameters and preconditions are those of gqa.
  * @return [input tokens, local query heads, head_dim], the attention output in the dtype of q. The rows of the padding
  * tokens have undefined contents.
@@ -82,6 +84,8 @@ std::int64_t qsa_counters(std::int64_t max_sequence_blocks);
  * The input tokens, the blocks, the selection and the result are those of qsa. The op measures no mass.
  *
  * @pre The preconditions of qsa that do not concern the mass hold.
+ * @pre rope_turns is int64 [head_dim / 2] on the device of q.
+ * @pre index_rope_turns is int64 [index_head_dim / 2] on the device of index_queries.
  * @throws c10::Error When a tensor has another dtype, shape or device, or is not contiguous.
  */
 at::Tensor draft_qsa(

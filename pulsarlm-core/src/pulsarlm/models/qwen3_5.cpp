@@ -9,6 +9,7 @@
 #include "pulsarlm/ops/cuda/gated_deltanet.hpp"
 #include "pulsarlm/ops/cuda/gating.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -106,7 +107,6 @@ qwen3_5_model<config_type>::qwen3_5_model(
 : config(base_config(model_config)),
   comm(std::move(comm)),
   heads(this->config.n_heads, this->config.n_kv_heads, this->comm),
-  rope(qwen3_5_rope(this->config)),
   page_size(page_size),
   max_decode_tokens(max_decode_tokens),
   embed_tokens(embedding_weight(weights, this->config.vocab_size, this->comm), this->comm) {
@@ -135,6 +135,7 @@ qwen3_5_model<config_type>::qwen3_5_model(
     const std::int64_t local_channels = 2 * local_key_heads * config.linear_key_head_dim +
         local_value_heads * config.linear_value_head_dim;
     const at::Tensor permutation = qwen3_5_rope_permutation(config, device);
+    const at::Tensor rope_turns = ops::make_rope_turns(qwen3_5_rope(config), config.head_dim, device);
     this->norm = zero_centered(shaped_weight(weights, model_name, text_weight_name("norm.weight"), {hidden_dim}));
 
     std::vector<std::uint32_t> kv_layout_ids;
@@ -167,7 +168,7 @@ qwen3_5_model<config_type>::qwen3_5_model(
                 gqa_attention attention(
                     layouts,
                     this->descriptors,
-                    this->rope,
+                    rope_turns,
                     1.0 / std::sqrt(static_cast<double>(config.head_dim)),
                     std::nullopt,
                     max_decode_tokens,

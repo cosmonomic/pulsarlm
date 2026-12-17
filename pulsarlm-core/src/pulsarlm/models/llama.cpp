@@ -3,6 +3,7 @@
 #include "pulsarlm/models/weights.hpp"
 #include "pulsarlm/ops/cuda/attention/gqa.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -66,6 +67,7 @@ llama::llama(
     this->norm = shaped_weight(weights, model_name, "model.norm.weight", {hidden_dim});
     const std::int64_t query_rows = this->heads.local_query_heads * config.head_dim;
     const std::int64_t kv_rows = this->heads.local_kv_heads * config.head_dim;
+    const at::Tensor rope_turns = ops::make_rope_turns(config.rope, config.head_dim, embedding.device());
 
     for (std::int64_t layer_index = 0; layer_index < config.n_layers; layer_index++) {
         auto weight = [&](const std::string& name, at::IntArrayRef sizes) {
@@ -88,7 +90,7 @@ llama::llama(
         gqa_attention attention(
             layouts,
             this->descriptors,
-            config.rope,
+            rope_turns,
             1.0 / std::sqrt(static_cast<double>(config.head_dim)),
             std::nullopt,
             max_decode_tokens,

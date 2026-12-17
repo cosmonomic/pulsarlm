@@ -2,7 +2,6 @@
 
 #include "pulsarlm/model.hpp"
 #include "pulsarlm/models/kv_layout_group.hpp"
-#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/core/Tensor.h>
 
@@ -28,7 +27,7 @@ class gqa_attention {
     gqa_attention(
         kv_layout_group& layouts,
         std::vector<block_descriptor>& descriptors,
-        const ops::rope_parameters& rope,
+        const at::Tensor& rope_turns,
         double scale,
         const std::optional<at::Tensor>& k_norm_weight,
         std::int64_t max_decode_tokens,
@@ -57,7 +56,7 @@ class gqa_attention {
     ) const;
 
   private:
-    ops::rope_parameters rope;
+    at::Tensor rope_turns;  // int64 [head_dim / 2]
     double scale;
     std::optional<at::Tensor> k_norm_weight;  // [head_dim]
     std::int64_t max_decode_tokens;

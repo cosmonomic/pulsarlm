@@ -3,6 +3,7 @@
 #include "pulsarlm/models/weights.hpp"
 #include "pulsarlm/ops/cuda/attention/gqa.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -116,6 +117,16 @@ gemma4::gemma4(
     this->sliding_ones = at::ones({config.head_dim}, options);
     this->full_ones = at::ones({config.global_head_dim}, options);
     this->hidden_ones = at::ones({hidden_dim}, options);
+    const at::Tensor sliding_rope_turns = ops::make_rope_turns(
+        config.sliding_rope,
+        config.head_dim,
+        embedding.device()
+    );
+    const at::Tensor full_rope_turns = ops::make_rope_turns(
+        config.full_rope,
+        config.global_head_dim,
+        embedding.device()
+    );
 
     const std::int64_t first_shared = n_layers - config.num_kv_shared_layers;
     const auto size = static_cast<std::int64_t>(this->comm.size());
@@ -198,7 +209,7 @@ gemma4::gemma4(
         std::variant<gqa_attention, swa_attention> attention = sliding
             ? std::variant<gqa_attention, swa_attention>(
                   std::in_place_type<swa_attention>,
-                  config.sliding_rope,
+                  sliding_rope_turns,
                   1.0,
                   max_context_window
               )
@@ -206,7 +217,7 @@ gemma4::gemma4(
                   std::in_place_type<gqa_attention>,
                   this->full_layouts[layout_index],
                   this->descriptors,
-                  config.full_rope,
+                  full_rope_turns,
                   1.0,
                   values_only
                       ? std::optional<at::Tensor>(

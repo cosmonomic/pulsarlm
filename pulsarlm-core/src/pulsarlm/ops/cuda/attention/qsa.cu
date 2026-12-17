@@ -6,7 +6,6 @@
 #include "pulsarlm/ops/cuda/attention/splits.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/launch.cuh"
-#include "pulsarlm/ops/rope_tables.hpp"
 
 #include <ATen/ATen.h>
 
@@ -333,9 +332,9 @@ qsa(const at::Tensor& q,
     std::int64_t ratio,
     std::int64_t top_key_groups,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,
     double scale,
-    const rope_parameters& index_rope,
+    const at::Tensor& index_rope_turns,
     double index_scale,
     mass_output& mass,
     at::Tensor& counters) {
@@ -354,8 +353,15 @@ qsa(const at::Tensor& q,
         max_context_window,
         index_scale
     );
+    assert(
+        rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
+        rope_turns.device() == q.device()
+    );
+    assert(
+        index_rope_turns.scalar_type() == at::kLong && index_rope_turns.dim() == 1 &&
+        index_rope_turns.size(0) == index_queries.size(2) / 2 && index_rope_turns.device() == index_queries.device()
+    );
     at::Tensor o = at::empty_like(q);
-    const at::Tensor rope_turns = rope_turns_per_position(rope, q.size(2), q.device());
     if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
         return o;
     }
@@ -369,7 +375,7 @@ qsa(const at::Tensor& q,
         ratio,
         top_key_groups,
         max_context_window,
-        index_rope,
+        index_rope_turns,
         index_scale
     );
     const std::int64_t requests = tokens.request_offsets.size(0) - 1;
@@ -468,9 +474,9 @@ at::Tensor draft_qsa(
     std::int64_t ratio,
     std::int64_t top_key_groups,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,
     double scale,
-    const rope_parameters& index_rope,
+    const at::Tensor& index_rope_turns,
     double index_scale
 ) {
     const std::int64_t n_kv_heads = blocks.sequence_offsets.dim() == 2 ? blocks.sequence_offsets.size(0) : 0;
@@ -487,8 +493,15 @@ at::Tensor draft_qsa(
         max_context_window,
         index_scale
     );
+    assert(
+        rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
+        rope_turns.device() == q.device()
+    );
+    assert(
+        index_rope_turns.scalar_type() == at::kLong && index_rope_turns.dim() == 1 &&
+        index_rope_turns.size(0) == index_queries.size(2) / 2 && index_rope_turns.device() == index_queries.device()
+    );
     at::Tensor o = at::empty_like(q);
-    const at::Tensor rope_turns = rope_turns_per_position(rope, q.size(2), q.device());
     if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
         return o;
     }
@@ -502,7 +515,7 @@ at::Tensor draft_qsa(
         ratio,
         top_key_groups,
         max_context_window,
-        index_rope,
+        index_rope_turns,
         index_scale
     );
     const std::int64_t requests = tokens.request_offsets.size(0) - 1;

@@ -528,6 +528,7 @@ void bench_gqa() {
     for (const request_shape& s : request_shapes) {
         const attention_batch batch = make_attention_batch(s, kv_heads, 1);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
+        const at::Tensor rope_turns = pulsarlm::ops::make_rope_turns(attention_rope, head_dim, q.device());
         const at::Tensor mass_weights = at::ones({batch.tokens}, on_gpu(at::kFloat));
         const std::optional<at::Tensor> k_norm_weight = at::ones({head_dim}, on_gpu(at::kFloat));
         at::Tensor counters = at::zeros({cuda_ops::attention::gqa_counters(batch.blocks)}, on_gpu(at::kInt));
@@ -550,7 +551,7 @@ void bench_gqa() {
                 batch.key_offset,
                 batch.value_offset,
                 max_context_window,
-                attention_rope,
+                rope_turns,
                 attention_scale,
                 k_norm_weight,
                 mass,
@@ -564,6 +565,7 @@ void bench_draft_gqa() {
     for (const request_shape& s : request_shapes) {
         const attention_batch batch = make_attention_batch(s, kv_heads, 1);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
+        const at::Tensor rope_turns = pulsarlm::ops::make_rope_turns(attention_rope, head_dim, q.device());
         const cuda_ops::token_list tokens = attention_tokens(batch);
         const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets);
         time_op("draft_gqa", s.phase, s.name, [&] {
@@ -574,7 +576,7 @@ void bench_draft_gqa() {
                 batch.key_offset,
                 batch.value_offset,
                 max_context_window,
-                attention_rope,
+                rope_turns,
                 attention_scale
             );
         });
@@ -585,6 +587,7 @@ void bench_swa() {
     for (const request_shape& s : request_shapes) {
         const attention_batch batch = make_attention_batch(s, 1, kv_heads);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
+        const at::Tensor rope_turns = pulsarlm::ops::make_rope_turns(attention_rope, head_dim, q.device());
         const cuda_ops::token_list tokens = attention_tokens(batch);
         const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.narrow(0, 0, 1));
         time_op("swa", s.phase, s.name, [&] {
@@ -596,7 +599,7 @@ void bench_swa() {
                 batch.key_offset,
                 batch.value_offset,
                 max_context_window,
-                attention_rope,
+                rope_turns,
                 attention_scale,
                 swa_window
             );
@@ -632,6 +635,8 @@ void bench_qsa() {
         const attention_batch batch = make_attention_batch(s, kv_heads + 1, 1);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
         const at::Tensor index_queries = at::randn({batch.tokens, index_heads, index_head_dim}, on_gpu(at::kBFloat16));
+        const at::Tensor rope_turns = pulsarlm::ops::make_rope_turns(attention_rope, head_dim, q.device());
+        const at::Tensor index_rope_turns = pulsarlm::ops::make_rope_turns(index_rope, index_head_dim, q.device());
         const cuda_ops::token_list tokens = attention_tokens(batch);
         const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.narrow(0, 0, kv_heads));
         const at::Tensor index_sequence_offsets = batch.sequence_offsets.narrow(0, kv_heads, 1);
@@ -658,9 +663,9 @@ void bench_qsa() {
                 key_group_ratio,
                 top_key_groups,
                 max_context_window,
-                attention_rope,
+                rope_turns,
                 attention_scale,
-                index_rope,
+                index_rope_turns,
                 index_scale,
                 mass,
                 counters
@@ -675,6 +680,8 @@ void bench_draft_qsa() {
         const attention_batch batch = make_attention_batch(s, kv_heads + 1, 1);
         const at::Tensor q = at::randn({batch.tokens, query_heads, head_dim}, on_gpu(at::kBFloat16));
         const at::Tensor index_queries = at::randn({batch.tokens, index_heads, index_head_dim}, on_gpu(at::kBFloat16));
+        const at::Tensor rope_turns = pulsarlm::ops::make_rope_turns(attention_rope, head_dim, q.device());
+        const at::Tensor index_rope_turns = pulsarlm::ops::make_rope_turns(index_rope, index_head_dim, q.device());
         const cuda_ops::token_list tokens = attention_tokens(batch);
         const cuda_ops::block_list blocks = attention_blocks(batch, batch.sequence_offsets.narrow(0, 0, kv_heads));
         const at::Tensor index_sequence_offsets = batch.sequence_offsets.narrow(0, kv_heads, 1);
@@ -691,9 +698,9 @@ void bench_draft_qsa() {
                 key_group_ratio,
                 top_key_groups,
                 max_context_window,
-                attention_rope,
+                rope_turns,
                 attention_scale,
-                index_rope,
+                index_rope_turns,
                 index_scale
             );
         });

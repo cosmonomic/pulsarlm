@@ -84,7 +84,7 @@ struct engine_statistics {
      * @brief The statistics of the block cache of every GPU, in the order of the ranks.
      */
     std::vector<block_cache_statistics> block_caches;
-    block_store::statistics_type block_store;
+    pulsarlm::block_store::statistics_type block_store;
 };
 
 /*!

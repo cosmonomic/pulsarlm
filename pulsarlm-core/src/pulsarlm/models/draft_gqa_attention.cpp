@@ -4,12 +4,8 @@
 
 namespace pulsarlm::models {
 
-draft_gqa_attention::draft_gqa_attention(
-    const ops::rope_parameters& rope,
-    double scale,
-    std::int64_t max_context_window
-)
-: rope(rope),
+draft_gqa_attention::draft_gqa_attention(const at::Tensor& rope_turns, double scale, std::int64_t max_context_window)
+: rope_turns(rope_turns),
   scale(scale),
   max_context_window(max_context_window) {}
 
@@ -29,7 +25,7 @@ at::Tensor draft_gqa_attention::operator()(const at::Tensor& q, const kv_layout_
         layouts.key_offset(),
         layouts.value_offset(),
         this->max_context_window,
-        this->rope,
+        this->rope_turns,
         this->scale
     );
 }

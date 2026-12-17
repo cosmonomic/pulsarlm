@@ -9,13 +9,13 @@ namespace pulsarlm::models {
 gqa_attention::gqa_attention(
     kv_layout_group& layouts,
     std::vector<block_descriptor>& descriptors,
-    const ops::rope_parameters& rope,
+    const at::Tensor& rope_turns,
     double scale,
     const std::optional<at::Tensor>& k_norm_weight,
     std::int64_t max_decode_tokens,
     std::int64_t max_context_window
 )
-: rope(rope),
+: rope_turns(rope_turns),
   scale(scale),
   k_norm_weight(k_norm_weight),
   max_decode_tokens(max_decode_tokens),
@@ -55,7 +55,7 @@ at::Tensor gqa_attention::operator()(
         layouts.key_offset(),
         layouts.value_offset(),
         this->max_context_window,
-        this->rope,
+        this->rope_turns,
         this->scale,
         this->k_norm_weight,
         mass,

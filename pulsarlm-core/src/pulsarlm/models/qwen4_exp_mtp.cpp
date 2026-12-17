@@ -6,6 +6,7 @@
 #include "pulsarlm/ops/cuda/gating.hpp"
 #include "pulsarlm/ops/cuda/hyper_connection.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -135,9 +136,9 @@ qwen4_exp_mtp::qwen4_exp_mtp(
       this->descriptors
   ),
   attention(
-      qwen4_exp_rope(config),
+      ops::make_rope_turns(qwen4_exp_rope(config), config.head_dim, embedding_weight(weights).device()),
       1.0 / std::sqrt(static_cast<double>(config.head_dim)),
-      qwen4_exp_index_rope(config),
+      ops::make_rope_turns(qwen4_exp_index_rope(config), config.indexer_head_dim, embedding_weight(weights).device()),
       1.0 / std::sqrt(static_cast<double>(config.indexer_head_dim)),
       config.indexer_budget / config.indexer_compress_ratio,
       max_context_window

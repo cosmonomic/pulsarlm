@@ -6,8 +6,8 @@
 
 namespace pulsarlm::models {
 
-swa_attention::swa_attention(const ops::rope_parameters& rope, double scale, std::int64_t max_context_window)
-: rope(rope),
+swa_attention::swa_attention(const at::Tensor& rope_turns, double scale, std::int64_t max_context_window)
+: rope_turns(rope_turns),
   scale(scale),
   max_context_window(max_context_window) {}
 
@@ -29,7 +29,7 @@ at::Tensor swa_attention::operator()(const at::Tensor& q, const sliding_window_l
         layout.key_offset(),
         layout.value_offset(),
         this->max_context_window,
-        this->rope,
+        this->rope_turns,
         this->scale,
         layout.window()
     );

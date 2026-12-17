@@ -3,6 +3,7 @@
 #include "pulsarlm/core/eviction.hpp"
 
 #include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime_api.h>
@@ -152,6 +153,7 @@ step_graph_set::step_graph_set(
         }
     }
     c10::cuda::CUDAStreamGuard guard(stream);
+    at::cuda::getCurrentCUDABlasHandle();
     const at::cuda::MempoolId_t pool = at::cuda::graph_pool_handle();
 
     std::vector<std::int64_t> draft_counts{0};

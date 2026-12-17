@@ -46,6 +46,7 @@ namespace pulsarlm::ops::cuda::attention {
  * input tokens.
  * @pre The number of local query heads is a multiple of the number of local KV heads.
  * @pre mass.mass_head_offset plus the number of query heads per local KV head is at most mass.mass_column_stride.
+ * @pre rope_turns is int64 [head_dim / 2] on the device of q.
  * @return [input tokens, local query heads, head_dim], the attention output in the dtype of q. The rows of the padding
  * tokens have undefined contents.
  * @throws c10::Error When a tensor has another dtype, shape or device, or is not contiguous.
@@ -80,6 +81,7 @@ std::int64_t gqa_counters(std::int64_t max_sequence_blocks);
  * @pre Every request with input tokens has blocks in every row, and those blocks contain the RoPE positions of its
  * input tokens.
  * @pre The number of local query heads is a multiple of the number of local KV heads.
+ * @pre rope_turns is int64 [head_dim / 2] on the device of q.
  * @throws c10::Error When a tensor has another dtype, shape or device, or is not contiguous.
  */
 at::Tensor draft_gqa(

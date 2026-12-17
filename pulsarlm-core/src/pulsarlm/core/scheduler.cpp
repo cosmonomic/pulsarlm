@@ -24,10 +24,10 @@ std::uint32_t descriptor_layout_id(const block_descriptor& descriptor) {
     return std::visit([](const auto& kind) { return kind.layout_id; }, descriptor);
 }
 
-std::vector<std::vector<block_descriptor>> make_shard_descriptors(std::span<shard> shards) {
+std::vector<std::vector<block_descriptor>> make_shard_descriptors(std::span<const std::unique_ptr<shard>> shards) {
     std::vector<std::vector<block_descriptor>> descriptors;
-    for (const shard& target : shards) {
-        const std::span<const block_descriptor> shard_descriptors = target.block_descriptors();
+    for (const std::unique_ptr<shard>& target : shards) {
+        const std::span<const block_descriptor> shard_descriptors = target->block_descriptors();
         descriptors.emplace_back(shard_descriptors.begin(), shard_descriptors.end());
     }
     return descriptors;
@@ -393,10 +393,11 @@ task<std::expected<void, block_store::block_store_io_error>> write_record_copy(
         .write_state(writer, last_page_digest, std::move(record), block_keys, std::move(cancellation));
 }
 
-template <typename call_type> auto pass_to_every_shard(std::span<shard> shards, const call_type& call) {
+template <typename call_type>
+auto pass_to_every_shard(std::span<const std::unique_ptr<shard>> shards, const call_type& call) {
     std::vector<std::invoke_result_t<const call_type&, shard&>> pending;
-    for (shard& target : shards) {
-        pending.push_back(call(target));
+    for (const std::unique_ptr<shard>& target : shards) {
+        pending.push_back(call(*target));
     }
     return pending;
 }
@@ -471,7 +472,7 @@ step_params make_step_params(std::span<const request_progress> requests, const e
 }
 
 scheduler::scheduler(
-    std::span<shard> shards,
+    std::span<const std::unique_ptr<shard>> shards,
     block_store& store,
     const engine_shape& shape,
     const digest& engine_digest,
@@ -898,7 +899,7 @@ task<void> scheduler::remove_from_shards(std::uint32_t request_slot, std::vector
     std::vector<external_task<void>> removals;
     for (std::size_t rank = 0; rank < this->shards.size(); rank++) {
         if (holding_shards[rank]) {
-            shard& target = this->shards[rank];
+            shard& target = *this->shards[rank];
             removals.push_back(run_on(target.loop(), target.remove_request(request_slot)));
         }
     }
@@ -940,7 +941,7 @@ task<void> scheduler::start_request(std::uint64_t request_id) {
     const std::uint64_t start_max_generated_tokens = request.max_generated_tokens - request.generated_token_count;
     std::vector<external_task<add_result_type>> pending_adds;
     for (std::size_t rank = 0; rank < this->shards.size(); rank++) {
-        shard& target = this->shards[rank];
+        shard& target = *this->shards[rank];
         pending_adds.push_back(run_on(
             target.loop(),
             target.add_request(

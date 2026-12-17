@@ -16,7 +16,6 @@
 #include "pulsarlm/models/row_parallel_linear.hpp"
 #include "pulsarlm/models/vocab_parallel_embedding.hpp"
 #include "pulsarlm/ops/activation.hpp"
-#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAStream.h>
@@ -112,8 +111,6 @@ class qwen4_exp final : public model {
     qwen4_exp_config config;
     communicator comm;
     attention_heads heads;
-    ops::rope_parameters rope;
-    ops::rope_parameters index_rope;
     std::int64_t page_size;
     std::int64_t max_decode_tokens;
     std::vector<block_descriptor> descriptors;

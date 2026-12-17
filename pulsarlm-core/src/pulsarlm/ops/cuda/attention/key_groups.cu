@@ -7,7 +7,6 @@
 #include "pulsarlm/ops/cuda/reductions.cuh"
 #include "pulsarlm/ops/cuda/rope_rotation.cuh"
 #include "pulsarlm/ops/cuda/search.cuh"
-#include "pulsarlm/ops/rope_tables.hpp"
 
 #include <ATen/ATen.h>
 
@@ -465,7 +464,7 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
     std::int64_t ratio,
     std::int64_t top_key_groups,
     std::int64_t max_context_window,
-    const rope_parameters& index_rope,
+    const at::Tensor& index_rope_turns,
     double index_scale
 ) {
     const std::int64_t input_tokens = index_queries.size(0);
@@ -488,7 +487,6 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
     constexpr std::int64_t score_budget = std::int64_t{1} << 26;
     const std::int64_t chunk_tokens = std::clamp<std::int64_t>(score_budget / max_groups, 1, input_tokens);
     at::Tensor scores = at::empty({chunk_tokens, max_groups}, index_queries.options().dtype(at::kFloat));
-    const at::Tensor index_turns = rope_turns_per_position(index_rope, dim, index_queries.device());
     const std::int64_t tokens_per_tile = kernel::score_rows / index_heads;
     const std::int64_t slices = (max_groups + kernel::score_groups_per_slice - 1) / kernel::score_groups_per_slice;
     dispatch<attention::supported_dtypes, attention::supported_page_dims, attention::supported_index_head_dims>(
@@ -523,7 +521,7 @@ std::pair<at::Tensor, at::Tensor> select_key_groups(
                             },
                         .index_queries = index_queries.data_ptr<scalar_type>(),
                         .index_heads = static_cast<int>(index_heads),
-                        .index_turns = static_cast<const std::uint64_t*>(index_turns.data_ptr()),
+                        .index_turns = static_cast<const std::uint64_t*>(index_rope_turns.data_ptr()),
                         .index_scale = static_cast<float>(index_scale),
                         .key_group_offset = key_group_offset,
                         .ratio = static_cast<int>(ratio),

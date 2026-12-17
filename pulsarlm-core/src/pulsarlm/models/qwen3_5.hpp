@@ -13,7 +13,6 @@
 #include "pulsarlm/models/qwen3_5_moe_mlp.hpp"
 #include "pulsarlm/models/row_parallel_linear.hpp"
 #include "pulsarlm/models/vocab_parallel_embedding.hpp"
-#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAStream.h>
@@ -102,7 +101,6 @@ template <typename config_type> class qwen3_5_model final : public model {
     qwen3_5_config config;
     communicator comm;
     attention_heads heads;
-    ops::rope_parameters rope;
     std::int64_t page_size;
     std::int64_t max_decode_tokens;
     std::vector<block_descriptor> descriptors;

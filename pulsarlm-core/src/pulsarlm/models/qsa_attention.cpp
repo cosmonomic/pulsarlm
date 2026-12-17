@@ -8,17 +8,17 @@ namespace pulsarlm::models {
 qsa_attention::qsa_attention(
     kv_layout_group& layouts,
     std::vector<block_descriptor>& descriptors,
-    const ops::rope_parameters& rope,
+    const at::Tensor& rope_turns,
     double scale,
-    const ops::rope_parameters& index_rope,
+    const at::Tensor& index_rope_turns,
     double index_scale,
     std::int64_t top_key_groups,
     std::int64_t max_decode_tokens,
     std::int64_t max_context_window
 )
-: rope(rope),
+: rope_turns(rope_turns),
   scale(scale),
-  index_rope(index_rope),
+  index_rope_turns(index_rope_turns),
   index_scale(index_scale),
   top_key_groups(top_key_groups),
   max_decode_tokens(max_decode_tokens),
@@ -65,9 +65,9 @@ at::Tensor qsa_attention::operator()(
         index_layout.ratio(),
         this->top_key_groups,
         this->max_context_window,
-        this->rope,
+        this->rope_turns,
         this->scale,
-        this->index_rope,
+        this->index_rope_turns,
         this->index_scale,
         mass,
         counters

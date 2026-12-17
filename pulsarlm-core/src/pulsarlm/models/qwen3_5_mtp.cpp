@@ -4,6 +4,7 @@
 #include "pulsarlm/models/weights.hpp"
 #include "pulsarlm/ops/cuda/gating.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -133,7 +134,7 @@ qwen3_5_mtp_model<config_type>::qwen3_5_mtp_model(
       )
   ),
   attention(
-      qwen3_5_rope(this->config),
+      ops::make_rope_turns(qwen3_5_rope(this->config), this->config.head_dim, embedding_weight(weights).device()),
       1.0 / std::sqrt(static_cast<double>(this->config.head_dim)),
       max_context_window
   ),

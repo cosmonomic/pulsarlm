@@ -5,7 +5,6 @@
 #include "pulsarlm/ops/cuda/attention/splits.cuh"
 #include "pulsarlm/ops/cuda/device.hpp"
 #include "pulsarlm/ops/cuda/launch.cuh"
-#include "pulsarlm/ops/rope_tables.hpp"
 
 #include <ATen/ATen.h>
 
@@ -286,13 +285,17 @@ gqa(const at::Tensor& q,
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,
     double scale,
     const std::optional<at::Tensor>& k_norm_weight,
     mass_output& mass,
     at::Tensor& counters) {
     const std::int64_t n_kv_heads = blocks.sequence_offsets.dim() == 2 ? blocks.sequence_offsets.size(0) : 0;
     check_attention_inputs("gqa", q, tokens, blocks, n_kv_heads, key_offset, value_offset, max_context_window);
+    assert(
+        rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
+        rope_turns.device() == q.device()
+    );
     TORCH_CHECK(
         !k_norm_weight.has_value() ||
             (on_cuda(*k_norm_weight) && contiguous_of(*k_norm_weight, at::kFloat, 1) &&
@@ -301,7 +304,6 @@ gqa(const at::Tensor& q,
     );
     check_mass("gqa", q, n_kv_heads, mass, counters);
     at::Tensor o = at::empty_like(q);
-    const at::Tensor rope_turns = rope_turns_per_position(rope, q.size(2), q.device());
     if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
         return o;
     }
@@ -393,13 +395,16 @@ at::Tensor draft_gqa(
     std::int64_t key_offset,
     std::int64_t value_offset,
     std::int64_t max_context_window,
-    const rope_parameters& rope,
+    const at::Tensor& rope_turns,
     double scale
 ) {
     const std::int64_t n_kv_heads = blocks.sequence_offsets.dim() == 2 ? blocks.sequence_offsets.size(0) : 0;
     check_attention_inputs("draft_gqa", q, tokens, blocks, n_kv_heads, key_offset, value_offset, max_context_window);
+    assert(
+        rope_turns.scalar_type() == at::kLong && rope_turns.dim() == 1 && rope_turns.size(0) == q.size(2) / 2 &&
+        rope_turns.device() == q.device()
+    );
     at::Tensor o = at::empty_like(q);
-    const at::Tensor rope_turns = rope_turns_per_position(rope, q.size(2), q.device());
     if (tokens.request_offsets.size(0) == 1 || q.size(0) == 0) {
         return o;
     }

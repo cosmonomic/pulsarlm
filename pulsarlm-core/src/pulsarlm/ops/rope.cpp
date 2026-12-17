@@ -1,15 +1,10 @@
 #include "pulsarlm/ops/rope.hpp"
 
-#include "pulsarlm/ops/rope_tables.hpp"
-
 #include <ATen/ATen.h>
 
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <map>
-#include <mutex>
-#include <tuple>
 #include <vector>
 
 namespace pulsarlm::ops {
@@ -52,37 +47,24 @@ long double rope_frequency(const rope_parameters& rope, int64_t head_dim, int64_
     return rope.llama3_scaling ? llama3_scaled(frequency, *rope.llama3_scaling) : frequency;
 }
 
-// Device table of head_dim/2 entries, entry j = per_frequency(rope_frequency(rope, head_dim, j)), built once per
-// (rope, head_dim, device) and never freed; the reference stays valid for the process.
 template <typename Element, Element (*per_frequency)(long double)>
-const at::Tensor&
+at::Tensor
 rope_frequency_table(const rope_parameters& rope, int64_t head_dim, at::Device device, at::ScalarType dtype) {
-    using cache_key = std::tuple<rope_parameters, int64_t, int8_t>;
-    static std::mutex guard;
-    static auto* cache = new std::map<cache_key, at::Tensor>();
-
-    const cache_key key{rope, head_dim, device.index()};
-    const std::lock_guard<std::mutex> lock(guard);
-    if (const auto found = cache->find(key); found != cache->end()) {
-        return found->second;
-    }
-
     const int64_t pairs = head_dim / 2;
     std::vector<Element> entries(pairs);
     for (int64_t j = 0; j < pairs; ++j) {
         entries[j] = per_frequency(rope_frequency(rope, head_dim, j));
     }
-    auto tensor = at::tensor(entries, at::dtype(dtype)).to(device);
-    return cache->emplace(key, std::move(tensor)).first->second;
+    return at::tensor(entries, at::dtype(dtype)).to(device);
+}
+
+at::Tensor make_rope_quadrants(const rope_parameters& rope, int64_t head_dim, at::Device device) {
+    return rope_frequency_table<double, quadrants_per_position>(rope, head_dim, device, at::kDouble);
 }
 
 }  // namespace
 
-const at::Tensor& rope_quadrants_per_position(const rope_parameters& rope, int64_t head_dim, at::Device device) {
-    return rope_frequency_table<double, quadrants_per_position>(rope, head_dim, device, at::kDouble);
-}
-
-const at::Tensor& rope_turns_per_position(const rope_parameters& rope, int64_t head_dim, at::Device device) {
+at::Tensor make_rope_turns(const rope_parameters& rope, std::int64_t head_dim, at::Device device) {
     return rope_frequency_table<int64_t, fixed_point_turns_per_position>(rope, head_dim, device, at::kLong);
 }
 
@@ -96,11 +78,7 @@ at::Tensor rope_rotate(
     constexpr double quadrant_radians = 1.57079632679489661923;
     const int64_t head_dim = x.size(-1), half = head_dim / 2;
     at::Tensor angle = position.to(at::kDouble).unsqueeze(-1) *
-        rope_quadrants_per_position(
-                           rope_parameters{theta, partial_rotary_factor, llama3_scaling},
-                           head_dim,
-                           x.device()
-        ) *
+        make_rope_quadrants(rope_parameters{theta, partial_rotary_factor, llama3_scaling}, head_dim, x.device()) *
         quadrant_radians;
     at::Tensor cs = at::cos(angle).to(at::kFloat);
     at::Tensor sn = at::sin(angle).to(at::kFloat);

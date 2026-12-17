@@ -11,6 +11,7 @@
 #include "pulsarlm/ops/cuda/gating.hpp"
 #include "pulsarlm/ops/cuda/hyper_connection.hpp"
 #include "pulsarlm/ops/cuda/rmsnorm.hpp"
+#include "pulsarlm/ops/rope.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -180,8 +181,6 @@ qwen4_exp::qwen4_exp(
 : config(config),
   comm(std::move(comm)),
   heads(config.n_heads, config.n_kv_heads, this->comm),
-  rope(qwen4_exp_rope(config)),
-  index_rope(qwen4_exp_index_rope(config)),
   page_size(page_size),
   max_decode_tokens(max_decode_tokens),
   embed_tokens(embedding_weight(weights, config.vocab_size, this->comm), this->comm),
@@ -219,6 +218,12 @@ qwen4_exp::qwen4_exp(
         local_value_heads * config.linear_value_head_dim;
     const at::Tensor permutation = qwen4_exp_rope_permutation(config, device);
     const at::Tensor index_permutation = qwen4_exp_index_rope_permutation(config, device);
+    const at::Tensor rope_turns = ops::make_rope_turns(qwen4_exp_rope(config), config.head_dim, device);
+    const at::Tensor index_rope_turns = ops::make_rope_turns(
+        qwen4_exp_index_rope(config),
+        config.indexer_head_dim,
+        device
+    );
 
     std::vector<std::uint32_t> kv_layout_ids;
     std::uint32_t layout_id_base = 0;
@@ -261,9 +266,9 @@ qwen4_exp::qwen4_exp(
                 qsa_attention attention(
                     layouts,
                     this->descriptors,
-                    this->rope,
+                    rope_turns,
                     1.0 / std::sqrt(static_cast<double>(config.head_dim)),
-                    this->index_rope,
+                    index_rope_turns,
                     1.0 / std::sqrt(static_cast<double>(config.indexer_head_dim)),
                     config.indexer_budget / config.indexer_compress_ratio,
                     max_decode_tokens,
