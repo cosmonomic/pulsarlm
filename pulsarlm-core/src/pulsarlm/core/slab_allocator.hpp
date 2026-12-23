@@ -331,12 +331,16 @@ class slab_allocator {
      */
     std::optional<std::vector<slab_remap_type>> plan_slab_remaps(const slab_id_range_type& slab_ids) const;
     /*!
-     * @brief Carries out one remap of the plan. When the source slab is mapped, remap_slab evicts the blocks at the
-     * position of the source slab and unmaps the source slab. Then remap_slab exchanges the source slab handle with
-     * the empty handle at the empty slab position, by std::swap, and maps the slab there.
+     * @brief Carries out one remap of the plan. When the source slab is mapped, remap_slab unmaps the source
+     * slab and evicts the blocks at the position of the source slab. Then remap_slab exchanges the source slab handle
+     * with the empty handle at the empty slab position, by std::swap, and maps the slab there.
      *
-     * When a driver call fails, remap_slab undoes this remap only. The position becomes empty again, and the slab
-     * goes back to the front of this->free_slabs when the slab is still usable.
+     * When the driver cannot unmap the source slab, the source slab stays mapped at the position of the source slab,
+     * remap_slab evicts no block, and the source slab goes to the back of this->free_slabs, so that the next
+     * allocation tries another free slab first.
+     *
+     * When a later driver call fails, remap_slab undoes this remap only. The position becomes empty again, and the
+     * slab goes back to the front of this->free_slabs when the slab is still usable.
      *
      * @return The result of the first driver call that failed, or CUDA_SUCCESS when no call failed.
      */
@@ -357,8 +361,9 @@ class slab_allocator {
      */
     void report_evictions(std::vector<ptr_range_type>& evicted_blocks);
     /*!
-     * @brief Unmaps the slab at slab position slab_id, and records that no slab is mapped at that position.
-     * @return The result of the unmap call.
+     * @brief Unmaps the slab at slab position slab_id, and records that no slab is mapped at that position. When the
+     * driver call fails, unmap_slab changes no state.
+     * @return The result of the driver call.
      */
     CUresult unmap_slab(std::size_t slab_id);
     /*!

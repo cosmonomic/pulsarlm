@@ -353,11 +353,14 @@ CUresult slab_allocator::unmap_slab(std::size_t slab_id) {
         static_cast<CUdeviceptr>(this->base_ptr + (slab_id << this->slab_shift)),
         std::size_t{1} << this->slab_shift
     );
+    if (result != CUDA_SUCCESS) {
+        return result;
+    }
     this->slab_handles[slab_id].is_mapped = false;
     size_class& pool = this->size_classes[slab_id / positions];
     pool.mapped_slabs--;
     pool.empty_slabs.push(static_cast<std::uint32_t>(slab_id % positions));
-    return result;
+    return CUDA_SUCCESS;
 }
 
 CUresult slab_allocator::map_slab(std::size_t slab_id) {
@@ -432,12 +435,13 @@ CUresult slab_allocator::remap_slab(const slab_remap_type& remap, std::vector<pt
     if (source_slab_id != slab_id) {
         this->free_slabs.erase(static_cast<std::uint32_t>(source_slab_id));
         if (this->slab_handles[source_slab_id].mapped()) {
-            this->evict_blocks(source_slab_id, evicted_blocks);
             const CUresult unmapped = this->unmap_slab(source_slab_id);
             if (unmapped != CUDA_SUCCESS) {
+                this->free_slabs.push_back(static_cast<std::uint32_t>(source_slab_id));
                 pool.empty_slabs.push(static_cast<std::uint32_t>(position));
                 return unmapped;
             }
+            this->evict_blocks(source_slab_id, evicted_blocks);
         }
         assert(!this->slab_handles[slab_id].handle_opt.has_value());
         std::swap(this->slab_handles[source_slab_id], this->slab_handles[slab_id]);
