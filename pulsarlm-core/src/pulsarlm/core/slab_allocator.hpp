@@ -73,7 +73,8 @@ class slab_allocator {
     struct allocation_error {
         enum class cause_type {
             /*!
-             * @brief No slab is free, because every slab contains a block that is allocated.
+             * @brief The pool has no freed block, and the allocator cannot create a new block. Either there are fewer
+             * free slabs than the new block needs, or the new block would end after the end of the pool.
              */
             no_free_slab,
             /*!
@@ -106,7 +107,8 @@ class slab_allocator {
      * consecutive blocks of one pool, and each evicted block is in exactly one call.
      *
      * @pre size is at most the largest size class.
-     * @return The allocated block, or an allocation_error when no slab is free or when a driver call fails.
+     * @return The allocated block, or an allocation_error when the allocator cannot create a new block or when a driver
+     * call fails.
      */
     allocation_result allocate(std::size_t size);
 
@@ -132,6 +134,7 @@ class slab_allocator {
      * @brief Frees the block at block_ptr. The content of the block stays intact until a later allocation reuses the
      * memory of the block.
      * @pre block_ptr is allocated.
+     * @pre No queued GPU work still reads or writes the block.
      */
     void free(ptr_type block_ptr);
 
