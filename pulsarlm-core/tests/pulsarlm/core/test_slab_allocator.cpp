@@ -1135,6 +1135,19 @@ TEST_CASE("a GPU reads a host block and writes a host block") {
     REQUIRE(host_contains_only(block, 4096, 0x55));
 }
 
+TEST_CASE("a host block has an address on the GPU") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = host_slab_bytes();
+    const std::vector<std::size_t> size_classes{4096};
+    slab_allocator slabs(host_device, size_classes, 2 * slab, record_eviction);
+    const ptr_type block = allocate(slabs, 4096);
+    cudaPointerAttributes attributes{};
+    REQUIRE(cudaPointerGetAttributes(&attributes, reinterpret_cast<const void*>(block)) == cudaSuccess);
+    REQUIRE(attributes.devicePointer != nullptr);
+}
+
 TEST_CASE("the statistics of a host allocator count its slabs") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
