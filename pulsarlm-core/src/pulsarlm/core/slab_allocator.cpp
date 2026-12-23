@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace pulsarlm::core {
 
@@ -370,10 +371,13 @@ CUresult slab_allocator::map_slab(std::size_t slab_id) {
     }
     slab.is_mapped = true;
     this->size_classes[slab_id >> (this->pool_shift - this->slab_shift)].mapped_slabs++;
-    CUmemAccessDesc access{};
-    access.location = memory_location(this->device);
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    return driver().cuMemSetAccess_(ptr, bytes, &access, 1);
+    std::vector<CUmemAccessDesc> access{{memory_location(this->device), CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+    if (this->device.is_cpu()) {
+        for (c10::DeviceIndex gpu = 0; gpu < c10::cuda::device_count(); gpu++) {
+            access.push_back({memory_location(at::Device(at::kCUDA, gpu)), CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
+        }
+    }
+    return driver().cuMemSetAccess_(ptr, bytes, access.data(), access.size());
 }
 
 std::optional<std::vector<slab_allocator::slab_remap_type>>

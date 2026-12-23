@@ -360,7 +360,7 @@ class slab_allocator {
     CUresult unmap_slab(std::size_t slab_id);
     /*!
      * @brief Maps the unmapped slab at slab position slab_id, and makes the slab readable and writable from
-     * this->device.
+     * this->device. When this->device is the CPU device, the slab is also readable and writable from every visible GPU.
      * @return The result of the first driver call that failed, or CUDA_SUCCESS when no call failed.
      */
     CUresult map_slab(std::size_t slab_id);
