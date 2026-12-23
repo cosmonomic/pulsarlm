@@ -81,6 +81,7 @@ template <typename function_type> class replaced_driver_function {
 
 using map_function = decltype(&cuMemMap);
 using set_access_function = decltype(&cuMemSetAccess);
+using unmap_function = decltype(&cuMemUnmap);
 
 inline map_function original_map = nullptr;
 inline std::size_t maps_before_failure = 0;
@@ -121,6 +122,17 @@ inline replaced_driver_function<set_access_function> fail_set_access() {
         c10::cuda::DriverAPI::get()->cuMemSetAccess_,
         failing_set_access
     );
+}
+
+inline CUresult failing_unmap(CUdeviceptr, std::size_t) {
+    return CUDA_ERROR_INVALID_VALUE;
+}
+
+/*!
+ * @brief Makes every cuMemUnmap call return CUDA_ERROR_INVALID_VALUE, until the returned object goes out of scope.
+ */
+inline replaced_driver_function<unmap_function> fail_unmap() {
+    return replaced_driver_function<unmap_function>(c10::cuda::DriverAPI::get()->cuMemUnmap_, failing_unmap);
 }
 
 }  // namespace pulsarlm::core::testing

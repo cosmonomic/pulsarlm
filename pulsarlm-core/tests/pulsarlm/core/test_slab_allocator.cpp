@@ -1004,6 +1004,53 @@ TEST_CASE("a failed map reports the blocks evicted before it, and puts back the 
     fill(*result.block, 2 * slab, 12);
 }
 
+TEST_CASE("a failed unmap evicts no block and leaves the slab for a later allocation") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> size_classes{slab / 4, slab};
+    slab_allocator slabs(device, size_classes, slab, record_eviction);
+    const ptr_type quarter = allocate(slabs, slab / 4);
+    slabs.free(quarter);
+    {
+        auto failing = fail_unmap();
+        REQUIRE(require_driver_error(slabs, slab, CUDA_ERROR_INVALID_VALUE).empty());
+    }
+    slab_allocator::statistics_type statistics = slabs.statistics();
+    REQUIRE(statistics.free_slabs == 1);
+    REQUIRE(statistics.pools[0].mapped_slabs == 1);
+    REQUIRE(statistics.pools[0].free_blocks == 4);
+    REQUIRE(slabs.reclaim(quarter));
+    fill(quarter, slab / 4, 13);
+    slabs.free(quarter);
+    recorded_allocation result = allocate_recorded(slabs, slab);
+    REQUIRE(result.block.has_value());
+    REQUIRE((runs(result.evicted_blocks) == block_runs{quarters_of(slabs.pool_ptr(0), slab), {*result.block}}));
+    fill(*result.block, slab, 14);
+}
+
+TEST_CASE("an allocation after a failed unmap takes another free slab first") {
+    if (c10::cuda::device_count() == 0) {
+        SKIP("no CUDA device");
+    }
+    const std::size_t slab = slab_bytes();
+    const std::vector<std::size_t> size_classes{slab / 4, slab / 2, slab};
+    slab_allocator slabs(device, size_classes, 2 * slab, record_eviction);
+    const ptr_type quarter = allocate(slabs, slab / 4);
+    const ptr_type half = allocate(slabs, slab / 2);
+    slabs.free(quarter);
+    slabs.free(half);
+    {
+        auto failing = fail_unmap();
+        require_driver_error(slabs, slab, CUDA_ERROR_INVALID_VALUE);
+    }
+    recorded_allocation result = allocate_recorded(slabs, slab);
+    REQUIRE(result.block.has_value());
+    const ptr_type halves = slabs.pool_ptr(1);
+    REQUIRE((runs(result.evicted_blocks) == block_runs{{halves, halves + slab / 2}, {*result.block}}));
+}
+
 TEST_CASE("statistics count the slabs and blocks of each pool as allocations take and free them") {
     if (c10::cuda::device_count() == 0) {
         SKIP("no CUDA device");
